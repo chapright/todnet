@@ -650,6 +650,11 @@ fn fxa_login_error_response(error: &foxy_auth::fxa::FxaError) -> Response {
 }
 
 async fn continue_login(s: &Arc<AppState>, email: &str, password: &str) -> Response {
+    // Counter-style telemetry: no email, password, token or body is logged.
+    foxy_core::log::info_at(
+        foxy_core::log::Layer::Security,
+        "sign-in attempt started",
+    );
     match foxy_auth::fxa::fxa_login(email, password).await {
         Ok(login) => {
             if login.verified || login.session_token.is_empty() {
@@ -670,6 +675,10 @@ async fn continue_login(s: &Arc<AppState>, email: &str, password: &str) -> Respo
             }
         }
         Err(foxy_auth::fxa::FxaError::Captcha(pending)) => {
+            foxy_core::log::info_at(
+                foxy_core::log::Layer::Security,
+                "interactive captcha presented to the user",
+            );
             let image = pending.image().to_string();
             s.inner.lock().captcha = Some(*pending);
             api_json(serde_json::json!({
@@ -715,6 +724,10 @@ async fn handle_login_captcha(
             continue_login(&s, req.email.trim(), &req.password).await
         }
         Ok(foxy_auth::fastly::Progress::Captcha(next)) => {
+            foxy_core::log::info_at(
+                foxy_core::log::Layer::Security,
+                "captcha answer accepted; a new image was requested",
+            );
             let image = next.image().to_string();
             s.inner.lock().captcha = Some(next);
             api_json(serde_json::json!({ "needsCaptcha": true, "captchaImage": image }))
