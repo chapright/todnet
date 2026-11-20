@@ -192,6 +192,28 @@ no Kotlin/Java code (`android:hasCode="false"`); everything is Rust.
 the folder to reset.
 Android uses the app-private `files/todnet` directory.
 
+## Development & verification
+
+`ROADMAP.md` tracks the improvement programme. Phases 0–5 are complete and
+include a **Windows-verified fail-closed TUN kill switch**:
+`tools/verify-killswitch.ps1` checks that the adapter and default route survive
+an edge failure and that an HTTP data probe gets no response while blocked.
+
+Run the local checks before a pull request:
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+node --test web/tests/*.test.mjs
+```
+
+CI (`.github/workflows/ci.yml`) runs these on every push, audits dependencies,
+smoke-tests the control plane, and produces signed artifacts on `v*` tags.
+Releases require the `TODNET_CERT_BASE64` and `TODNET_CERT_PASSWORD` secrets;
+local unsigned builds need `-AllowUnsigned` and must not be published.
+See `CONTRIBUTING.md` for the workflow and commit conventions.
+
 ## Disclaimer
 
 Unofficial client. Use with your own Firefox account under Mozilla's free
