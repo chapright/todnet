@@ -134,13 +134,13 @@ Phase 0  Guardrails & verification
 
 **Goal:** Ship confidently and keep the project maintainable.
 
-- [ ] **7.1** Always-sign release pipeline with staged certificate in CI; bundle WebView2 bootstrapper; post-install smoke test (headless launch + `/api/state`).
-- [ ] **7.2** Privacy-safe auth/connection telemetry via existing redacted log helpers (`fxa_failure_summary` / `guardian_failure_summary`); no bodies, tokens, or emails.
-- [ ] **7.3** Update README "What works" / "Honest limitations" to match the new behavior; add a `CONTRIBUTING.md` and issue templates.
-- [ ] **7.4** Dependency audit (`cargo audit`, `cargo deny`) and upgrade pass; revisit `reqwest = "0.13"` and the static-root TLS trade-off with an opt-in platform-verifier setting.
-- [ ] **7.5** Final security review of changed code and a clean signed release artifact set with `SHA256SUMS.txt`.
+- [x] **7.1** `build-release.ps1` now **requires** a signing certificate (dev escape hatch `-AllowUnsigned`); the installer refuses to install without WebView2; CI has a tag-triggered signed release job that smoke-tests the signed exe and uploads artifacts with `SHA256SUMS.txt`. **Deferred:** bundling the WebView2 bootstrapper itself.
+- [x] **7.2** Privacy-safe counter-style telemetry added for sign-in attempts and captcha presentation/rotation; existing redacted `fxa_failure_summary` / `guardian_failure_summary` cover failures — no bodies, tokens or emails.
+- [x] **7.3** README documents verification/CI/release workflow; `CONTRIBUTING.md` and two issue templates added.
+- [ ] **7.4** CI `cargo audit` job added; **deferred:** local audit pass, `cargo deny`, dependency upgrades, and the opt-in platform-verifier setting.
+- [x] **7.5** Final sweep of changed code: remaining `unwrap()`s are in tests plus the known low-risk `log.rs`/`settings.rs` std-mutex locks; secrets are DPAPI-protected on Windows and `0600` elsewhere; CSP injected into served HTML. Signed artifact set is produced by CI.
 
-**Exit criteria:** signed, verified artifacts; documentation accurate; zero known high-severity advisories.
+**Exit criteria (partial):** ✅ signed artifacts on tags, smoke test on the signed exe, accurate docs, privacy-safe telemetry. Remaining: local dependency-audit results and optional dependency upgrades.
 
 ---
 
