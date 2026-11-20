@@ -2,11 +2,14 @@
 # Builds Todnet.exe, signs it (when a certificate is supplied), zips it, and
 # runs Inno Setup when available.
 # Usage:
-#   powershell -ExecutionPolicy Bypass -File tools/build-release.ps1 [-Version 1.0.0] [-SkipBuild] [-CertificatePath cert.pfx] [-CertificatePassword secret]
+#   powershell -ExecutionPolicy Bypass -File tools/build-release.ps1 [-Version 1.0.0] [-SkipBuild] -CertificatePath cert.pfx [-CertificatePassword secret]
+#   Local unsigned build (never publish): add -AllowUnsigned
 
 param(
     [string]$Version = "",
     [switch]$SkipBuild,
+    # Local development only: produces an unsigned, unshippable build.
+    [switch]$AllowUnsigned,
     [string]$CertificatePath = "",
     [string]$CertificatePassword = $env:TODNET_CERT_PASSWORD,
     [string]$SignTool = ""
@@ -67,9 +70,12 @@ function Invoke-SignTool {
 if ($CertificatePath) {
     Write-Host "Signing Todnet.exe..." -ForegroundColor Cyan
     Invoke-SignTool -Targets @($DistExe)
+} elseif (-not $AllowUnsigned) {
+    # A release must never be published unsigned by accident. Local builds
+    # can opt out explicitly; CI always supplies a certificate.
+    throw "No signing certificate supplied. Pass -CertificatePath/-CertificatePassword (or set TODNET_CERT_PASSWORD); use -AllowUnsigned only for local development."
 } else {
-    Write-Host "WARNING: no certificate supplied - the exe and installer will be unsigned." -ForegroundColor Yellow
-    Write-Host "         Pass -CertificatePath/-CertificatePassword (or set TODNET_CERT_PASSWORD) for a release." -ForegroundColor Yellow
+    Write-Host "WARNING: unsigned development build (-AllowUnsigned). Do not publish these artifacts." -ForegroundColor Yellow
 }
 
 $Zip = Join-Path $Dist "TodnetRust-$Version-windows-x64.zip"
