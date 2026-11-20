@@ -1,0 +1,185 @@
+# Todnet Rust - Android APK exporter.
+# Requires: JDK 17+ on PATH, ANDROID_HOME set (SDK with platform + NDK),
+#           rustup target aarch64-linux-android installed, and a release
+#           keystore. The old debug-key fallback has been removed: a debug
+#           signed APK must never be shipped as a release.
+# Usage:
+#   powershell -ExecutionPolicy Bypass -File tools/build-apk.ps1 [-Version 1.0.0] [-Abi arm64-v8a]
+# Credentials can come from env vars instead of the command line:
+#   TODNET_ANDROID_KEYSTORE, TODNET_ANDROID_STORE_PASS, TODNET_ANDROID_KEY_PASS
+
+param(
+    [string]$Version = "",
+    [string]$Abi = "arm64-v8a",
+    [string]$Keystore = $env:TODNET_ANDROID_KEYSTORE,
+    [string]$StorePass = $env:TODNET_ANDROID_STORE_PASS,
+    [string]$KeyAlias = "todnet",
+    [string]$KeyPass = $env:TODNET_ANDROID_KEY_PASS
+)
+
+$ErrorActionPreference = "Stop"
+
+if (-not $env:ANDROID_HOME) {
+    throw "ANDROID_HOME is not set. Install Android cmdline-tools + NDK, then set ANDROID_HOME."
+}
+if (-not (Get-Command java -ErrorAction SilentlyContinue)) {
+    throw "java not found on PATH. Install JDK 17+."
+}
+if (-not $Keystore -or -not (Test-Path $Keystore)) {
+    throw "A release keystore is required. Pass -Keystore <path> or set TODNET_ANDROID_KEYSTORE."
+}
+if (-not $StorePass) { throw "Set -StorePass or TODNET_ANDROID_STORE_PASS." }
+if (-not $KeyPass) { $KeyPass = $StorePass }
+
+$Root = Split-Path -Parent $PSScriptRoot | Join-Path -ChildPath "." | Resolve-Path
+Set-Location $Root
+
+# One source of truth, matching build-release.ps1.
+$Cargo = Get-Content (Join-Path $Root "Cargo.toml") -Raw
+if (-not ($Cargo -match '(?m)^version\s*=\s*"([^"]+)"')) {
+    throw "Could not read the workspace version from Cargo.toml"
+}
+$ManifestVersion = $Matches[1]
+if (-not $Version) { $Version = $ManifestVersion }
+if ($Version -ne $ManifestVersion) {
+    throw "-Version $Version differs from Cargo.toml version $ManifestVersion. Update the manifest first."
+}
+$Parts = $Version.Split('.')
+function Get-Part([int]$Index) {
+    if ($Index -lt $Parts.Count -and $Parts[$Index] -match '^\d+$') { [int]$Parts[$Index] } else { 0 }
+}
+# 1.0.0 -> 1000, 1.2.3 -> 1023. Keeps the existing versionCode baseline.
+$VersionCode = (Get-Part 0) * 1000 + (Get-Part 1) * 10 + (Get-Part 2)
+
+$TargetConfig = @{
+    "arm64-v8a"   = @{ Target = "aarch64-linux-android"; Clang = "aarch64-linux-android" }
+    "armeabi-v7a" = @{ Target = "armv7-linux-androideabi"; Clang = "armv7a-linux-androideabi" }
+    "x86_64"      = @{ Target = "x86_64-linux-android"; Clang = "x86_64-linux-android" }
+}
+if (-not $TargetConfig.ContainsKey($Abi)) { throw "unknown ABI $Abi" }
+$Target = $TargetConfig[$Abi].Target
+$ClangPrefix = $TargetConfig[$Abi].Clang
+
+$NdkCandidates = Get-ChildItem (Join-Path $env:ANDROID_HOME "ndk") -Directory -ErrorAction SilentlyContinue
+$Ndk = $NdkCandidates | Where-Object {
+    Test-Path (Join-Path $_.FullName "toolchains\llvm\prebuilt\windows-x86_64\bin")
+} | Sort-Object Name -Descending | Select-Object -First 1
+if (-not $Ndk) { throw "No usable NDK found under $env:ANDROID_HOME\ndk" }
+$NdkHome = $Ndk.FullName
+
+$Toolchain = Join-Path $NdkHome "toolchains\llvm\prebuilt\windows-x86_64\bin"
+$Clang = Join-Path $Toolchain "${ClangPrefix}34-clang.cmd"
+if (-not (Test-Path $Clang)) { $Clang = Join-Path $Toolchain "${ClangPrefix}26-clang.cmd" }
+if (-not (Test-Path $Clang)) { throw "No Android clang wrapper found in $Toolchain for $Abi" }
+$EnvSuffix = $Target -replace '-','_'
+$env:ANDROID_NDK_HOME = $NdkHome
+$env:ANDROID_NDK = $NdkHome
+Set-Item "env:CC_$EnvSuffix" $Clang
+Set-Item "env:CXX_$EnvSuffix" $Clang
+Set-Item "env:AR_$EnvSuffix" (Join-Path $Toolchain "llvm-ar.exe")
+$LinkerVar = "CARGO_TARGET_$($EnvSuffix.ToUpper())_LINKER"
+Set-Item "env:$LinkerVar" $Clang
+Set-Item "env:CARGO_TARGET_$($EnvSuffix.ToUpper())_CC" $Clang
+Set-Item "env:CARGO_TARGET_$($EnvSuffix.ToUpper())_CXX" $Clang
+Set-Item "env:CARGO_TARGET_$($EnvSuffix.ToUpper())_AR" (Join-Path $Toolchain "llvm-ar.exe")
+Set-Item "env:CARGO_TARGET_$($EnvSuffix.ToUpper())_RANLIB" (Join-Path $Toolchain "llvm-ranlib.exe")
+
+Write-Host "Building libtodnet_android.so for $Target (NDK: $NdkHome)..." -ForegroundColor Cyan
+cargo build --release -p todnet-android --lib --target $Target
+if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+
+$SoSrc = Join-Path $Root "target\$Target\release\libtodnet_android.so"
+if (-not (Test-Path $SoSrc)) { throw "Missing $SoSrc" }
+
+$Dist = Join-Path $Root "dist"
+New-Item -ItemType Directory -Force -Path $Dist | Out-Null
+
+$BuildTools = Get-ChildItem (Join-Path $env:ANDROID_HOME "build-tools") -Directory -ErrorAction SilentlyContinue |
+    Where-Object { Test-Path (Join-Path $_.FullName "aapt2.exe") } |
+    Sort-Object Name -Descending | Select-Object -First 1
+if (-not $BuildTools) { throw "No usable build-tools (aapt2.exe) under $env:ANDROID_HOME\build-tools" }
+$BT = $BuildTools.FullName
+$aapt2 = Join-Path $BT "aapt2.exe"
+if (-not (Test-Path $aapt2)) { $aapt2 = Join-Path $BT "aapt2" }
+$zipalign = Join-Path $BT "zipalign.exe"
+if (-not (Test-Path $zipalign)) { $zipalign = Join-Path $BT "zipalign" }
+$apksigner = Join-Path $BT "apksigner.bat"
+if (-not (Test-Path $apksigner)) { $apksigner = Join-Path $BT "apksigner" }
+
+$Stage = Join-Path $Root "dist\apk-stage"
+New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $Stage "res") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $Stage "gen") | Out-Null
+
+$Manifest = @"
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.todnet.rust"
+    android:versionCode="$VersionCode"
+    android:versionName="$Version">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <application android:label="Todnet"
+        android:hasCode="false"
+        android:extractNativeLibs="true"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+        <activity android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:configChanges="orientation|keyboardHidden|screenSize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data android:name="android.app.lib_name" android:value="todnet_android" />
+        </activity>
+    </application>
+</manifest>
+"@
+$Manifest | Set-Content (Join-Path $Stage "AndroidManifest.xml") -Encoding utf8
+
+$Apk = Join-Path $Dist "TodnetRust-$Version-android-$Abi.apk"
+$Unsigned = Join-Path $Dist "TodnetRust-$Version-android-$Abi-unsigned.apk"
+if (Test-Path $Unsigned) { Remove-Item $Unsigned -Force }
+
+Write-Host "Linking APK..." -ForegroundColor Cyan
+$LibDir = Join-Path $Stage "lib\$Abi"
+New-Item -ItemType Directory -Force -Path $LibDir | Out-Null
+Copy-Item $SoSrc (Join-Path $LibDir "libtodnet_android.so") -Force
+& $aapt2 link -o $Unsigned -I (Join-Path $env:ANDROID_HOME "platforms\android-34\android.jar") --manifest (Join-Path $Stage "AndroidManifest.xml") --java (Join-Path $Stage "gen") --min-sdk-version 26 --target-sdk-version 34
+if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
+
+Write-Host "Adding native lib..." -ForegroundColor Cyan
+Add-Type -AssemblyName System.IO.Compression | Out-Null
+Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
+$zip = [System.IO.Compression.ZipFile]::Open($Unsigned, [System.IO.Compression.ZipArchiveMode]::Update)
+$entry = $zip.CreateEntry("lib/$Abi/libtodnet_android.so", [System.IO.Compression.CompressionLevel]::Optimal)
+$out = $entry.Open()
+$in = [System.IO.File]::OpenRead($SoSrc)
+$in.CopyTo($out)
+$in.Dispose()
+$out.Dispose()
+$zip.Dispose()
+
+Write-Host "Aligning..." -ForegroundColor Cyan
+$Aligned = Join-Path $Dist "TodnetRust-$Version-android-$Abi-aligned.apk"
+if (Test-Path $Aligned) { Remove-Item $Aligned -Force }
+& $zipalign -f 4 $Unsigned $Aligned
+if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
+
+Write-Host "Signing with the release keystore..." -ForegroundColor Cyan
+& $apksigner sign --ks $Keystore --ks-key-alias $KeyAlias --ks-pass "pass:$StorePass" --key-pass "pass:$KeyPass" $Aligned
+if ($LASTEXITCODE -ne 0) { throw "apksigner failed" }
+Copy-Item $Aligned $Apk -Force
+if (Test-Path "$Aligned.idsig") { Remove-Item "$Aligned.idsig" -Force }
+
+Write-Host "Verifying the APK..." -ForegroundColor Cyan
+& $apksigner verify --verbose $Apk
+if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed" }
+& $zipalign -c 4 $Apk
+if ($LASTEXITCODE -ne 0) { throw "zipalign verification failed" }
+
+Remove-Item $Aligned -Force
+Remove-Item $Unsigned -Force
+Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue
+Write-Host "Wrote $Apk" -ForegroundColor Green

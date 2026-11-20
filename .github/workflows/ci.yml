@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, tests)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: foxy-rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: foxy-rust
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --workspace
+
+  web:
+    name: Web UI regressions
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: foxy-rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Node regression tests
+        run: node --test web/tests/*.test.mjs
+
+  smoke:
+    name: Headless control-plane smoke test
+    runs-on: windows-latest
+    needs: rust
+    defaults:
+      run:
+        working-directory: foxy-rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: foxy-rust
+      - name: Build headless-capable binary
+        run: cargo build -p todnet-windows
+      - name: Smoke test
+        shell: pwsh
+        run: ./tools/smoke-test.ps1

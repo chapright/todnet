@@ -1,0 +1,8 @@
+/target/
+dist/*.zip
+dist/*.exe
+dist/*.apk
+dist/*.keystore
+dist/apk-stage/
+*.pdb
+.DS_Store

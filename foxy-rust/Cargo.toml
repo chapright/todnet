@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/foxy-core",
+    "crates/foxy-auth",
+    "crates/foxy-net",
+    "crates/foxy-api",
+    "apps/windows",
+    "apps/android",
+]
+default-members = [
+    "crates/foxy-core",
+    "crates/foxy-auth",
+    "crates/foxy-net",
+    "crates/foxy-api",
+    "apps/windows",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["Todnet Rust"]
+repository = "https://github.com/example/todnet-rust"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+anyhow = "1"
+thiserror = "2"
+bytes = "1"
+futures = "0.3"
+http = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "cookies"] }
+rustls = { version = "0.23", features = ["std", "ring"] }
+tokio-rustls = { version = "0.26", features = ["ring"] }
+webpki-roots = "0.26"
+h2 = "0.4"
+pbkdf2 = "0.12"
+hkdf = "0.12"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+base64 = "0.22"
+axum = { version = "0.8", features = ["macros"] }
+rust-embed = "8"
+dirs = "5"
+socket2 = "0.5"
+parking_lot = "0.12"
+uuid = { version = "1", features = ["v4"] }
+
+foxy-core = { path = "crates/foxy-core" }
+foxy-auth = { path = "crates/foxy-auth" }
+foxy-net = { path = "crates/foxy-net" }
+foxy-api = { path = "crates/foxy-api" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,991 @@
+//! MASQUE CONNECT over HTTP/2 to Mozilla's Fastly edges.
+//!
+//! Wire format matches Go `internal/engine/session.go` (`h2Session`):
+//! TLS to the edge with ALPN `h2`, then per-target
+//! `CONNECT http://<authority>` requests carrying
+//! `Proxy-Authorization: Bearer <proxy-pass>`; DATA frames in both
+//! directions are the raw TCP byte stream to the destination.
+//!
+//! HTTP/3 (QUIC) is not implemented in this Rust build: `transport = "h3"`
+//! reports an honest error, and `transport = "auto"` uses HTTP/2 (which is
+//! what Mozilla's edges accept for CONNECT on port 2499).
+
+use std::fmt;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+
+#[derive(thiserror::Error)]
+pub enum MasqueError {
+    #[error("proxy did not negotiate HTTP/2")]
+    Http2Unavailable,
+    #[error("proxy CONNECT failed: {status}")]
+    ConnectRejected { status: u16, body: String },
+    #[error("proxy CONNECT timed out after {0:?}")]
+    OpenTimeout(Duration),
+    #[error("no usable upstream proxy session")]
+    NoSession,
+    #[error("upstream proxy session became unhealthy: {0}")]
+    Unhealthy(String),
+    #[error("{0}")]
+    Other(#[from] anyhow::Error),
+}
+
+impl fmt::Debug for MasqueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MasqueError::Http2Unavailable => f.write_str("MasqueError::Http2Unavailable"),
+            MasqueError::ConnectRejected { status, .. } => f
+                .debug_struct("MasqueError::ConnectRejected")
+                .field("status", status)
+                .finish(),
+            MasqueError::OpenTimeout(duration) => f
+                .debug_tuple("MasqueError::OpenTimeout")
+                .field(duration)
+                .finish(),
+            MasqueError::NoSession => f.write_str("MasqueError::NoSession"),
+            MasqueError::Unhealthy(reason) => f
+                .debug_tuple("MasqueError::Unhealthy")
+                .field(reason)
+                .finish(),
+            MasqueError::Other(error) => f.debug_tuple("MasqueError::Other").field(error).finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EdgeAddr {
+    pub host: String,
+    pub port: u16,
+    pub ips: Vec<std::net::IpAddr>,
+}
+
+pub async fn normalize_proxy_url(host: &str) -> anyhow::Result<EdgeAddr> {
+    let host = host.trim();
+    anyhow::ensure!(!host.is_empty(), "empty proxy address");
+    let (hostname, port) = if let Some(rest) = host
+        .strip_prefix("https://")
+        .or_else(|| host.strip_prefix("http://"))
+    {
+        // strip path
+        let rest = rest.split('/').next().unwrap_or(rest);
+        split_host_port(rest, 443)?
+    } else if let Some(v6) = host.strip_prefix('[') {
+        // [ipv6]:port or [ipv6]
+        let end = v6
+            .find(']')
+            .ok_or_else(|| anyhow::anyhow!("invalid proxy address {host:?}"))?;
+        let ip = &v6[..end];
+        let rest = &v6[end + 1..];
+        let port = if let Some(port) = rest.strip_prefix(':') {
+            port.parse::<u16>().unwrap_or(443)
+        } else {
+            443
+        };
+        (ip.to_string(), port)
+    } else {
+        split_host_port(host, 443)?
+    };
+    // Resolve now, while no tunnel exists (used for rebuilds in TUN mode).
+    // Async resolution keeps a stalled resolver from blocking a Tokio worker.
+    let resolve_started = std::time::Instant::now();
+    let mut ips = match tokio::net::lookup_host((hostname.as_str(), port)).await {
+        Ok(addrs) => addrs.map(|a| a.ip()).collect::<Vec<_>>(),
+        Err(e) => {
+            foxy_core::log::debug_at(
+                foxy_core::log::Layer::Network,
+                format!("edge DNS host={hostname} failed: {e}"),
+            );
+            Vec::new()
+        }
+    };
+    // Prefer IPv4: a host with a blackholed IPv6 route otherwise pays the
+    // TCP timeout before the IPv4 address is tried.
+    ips.sort_by_key(|ip| if ip.is_ipv4() { 0 } else { 1 });
+    foxy_core::log::debug_at(
+        foxy_core::log::Layer::Network,
+        format!(
+            "edge DNS host={hostname} port={port} addresses={} resolve_ms={}",
+            ips.len(),
+            resolve_started.elapsed().as_millis()
+        ),
+    );
+    Ok(EdgeAddr {
+        host: hostname,
+        port,
+        ips,
+    })
+}
+
+/// Validate and canonicalize a destination authority before it is logged or
+/// sent to the edge. URI userinfo is rejected rather than forwarded, and
+/// IPv6 literals always use the bracketed authority form.
+fn canonical_authority(authority: &str) -> Result<String, MasqueError> {
+    let (host, port) = crate::bypass::split_authority(authority, 0)
+        .ok_or_else(|| MasqueError::Other(anyhow::anyhow!("invalid destination authority")))?;
+    if port == 0 {
+        return Err(MasqueError::Other(anyhow::anyhow!(
+            "invalid destination authority"
+        )));
+    }
+    if host.contains(':') {
+        Ok(format!("[{host}]:{port}"))
+    } else {
+        Ok(format!("{host}:{port}"))
+    }
+}
+
+fn split_host_port(s: &str, default: u16) -> anyhow::Result<(String, u16)> {
+    // Bare IPv6 without brackets is treated as a host on the default port.
+    if s.chars().filter(|c| *c == ':').count() > 1 && !s.starts_with('[') {
+        return Ok((s.to_string(), default));
+    }
+    if let Some((h, p)) = s.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            return Ok((h.to_string(), port));
+        }
+    }
+    Ok((s.to_string(), default))
+}
+
+struct H2Handle {
+    sender: h2::client::SendRequest<Bytes>,
+    alive: Arc<AtomicBool>,
+    token: Arc<parking_lot::Mutex<String>>,
+    in_flight: Arc<AtomicI64>,
+    /// Hard cap on simultaneously open CONNECT streams. A hostile local
+    /// client could otherwise open unlimited streams, each with a 1 MB H2
+    /// window, and exhaust memory or get the whole edge rate-limited.
+    capacity: Arc<tokio::sync::Semaphore>,
+    next_stream: AtomicU64,
+    proxy_host: String,
+    timeout: Duration,
+    conn_abort: tokio::task::AbortHandle,
+    keepalive_abort: tokio::task::AbortHandle,
+}
+
+impl H2Handle {
+    pub fn token(&self) -> String {
+        self.token.lock().clone()
+    }
+    pub fn set_token(&self, t: String) {
+        *self.token.lock() = t;
+    }
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+
+    /// Abort the HTTP/2 driver independently of the last `Arc` reference.
+    /// A pending CONNECT owns a session clone, so relying on `Drop` alone
+    /// can leave that CONNECT waiting forever after disconnect.
+    fn abort(&self) {
+        self.alive.store(false, Ordering::Relaxed);
+        self.keepalive_abort.abort();
+        self.conn_abort.abort();
+    }
+}
+
+/// Decrements the pending-CONNECT counter even when the setup future is
+/// cancelled by disconnect or a request timeout.
+struct InFlightGuard {
+    counter: Arc<AtomicI64>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[allow(dead_code)]
+pub struct MasqueSession {
+    handle: Arc<H2Handle>,
+    conn: tokio::task::JoinHandle<()>,
+    keepalive: tokio::task::JoinHandle<()>,
+    watch_dead: tokio::sync::watch::Receiver<bool>,
+    dead_tx: tokio::sync::watch::Sender<bool>,
+    /// The edge answered a CONNECT with 401/407: it no longer accepts the
+    /// proxy pass this session was built with. A replacement must fetch a
+    /// new pass instead of dialling with the rejected one.
+    pass_rejected: AtomicBool,
+}
+
+pub async fn dial_h2(
+    edge: &EdgeAddr,
+    bearer_token: &str,
+    timeout: Duration,
+) -> anyhow::Result<MasqueSession> {
+    let tls_config = {
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|e| anyhow::anyhow!("TLS12/13: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        Arc::new(cfg)
+    };
+
+    let timeout = if timeout.is_zero() {
+        Duration::from_secs(30)
+    } else {
+        timeout
+    };
+
+    // Try each known IP, then fall back to hostname resolution.
+    let mut addrs: Vec<std::net::SocketAddr> = edge
+        .ips
+        .iter()
+        .map(|ip| std::net::SocketAddr::new(*ip, edge.port))
+        .collect();
+    if addrs.is_empty() {
+        let lookup = tokio::net::lookup_host((edge.host.as_str(), edge.port))
+            .await
+            .map_err(|e| anyhow::anyhow!("resolve {}: {e}", edge.host))?;
+        addrs = crate::addressing::ipv4_first(lookup);
+    } else {
+        addrs = crate::addressing::ipv4_first(addrs);
+    }
+    anyhow::ensure!(!addrs.is_empty(), "no addresses for {}", edge.host);
+
+    let connector = tokio_rustls::client::TlsConnector::from(tls_config);
+    let server_name = rustls::pki_types::ServerName::try_from(edge.host.clone())
+        .map_err(|e| anyhow::anyhow!("invalid server name: {e}"))?;
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut tls_stream: Option<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> = None;
+    for addr in &addrs {
+        let tcp_started = std::time::Instant::now();
+        foxy_core::log::debug_at(
+            foxy_core::log::Layer::Transport,
+            format!("edge TCP connecting peer={addr} host={}", edge.host),
+        );
+        let attempt = async {
+            let tcp = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr))
+                .await
+                .map_err(|_| anyhow::anyhow!("tcp connect to {addr} timed out"))??;
+            let _ = tcp.set_nodelay(true);
+            let tls_started = std::time::Instant::now();
+            foxy_core::log::debug_at(
+                foxy_core::log::Layer::Presentation,
+                format!("TLS handshake starting host={} peer={addr}", edge.host),
+            );
+            let tls =
+                tokio::time::timeout(timeout, connector.clone().connect(server_name.clone(), tcp))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("TLS handshake to {} timed out", edge.host))?
+                    .map_err(|e| anyhow::anyhow!("TLS handshake: {e}"))?;
+            let negotiated = tls.get_ref().1.alpn_protocol().map(|p| p.to_vec());
+            foxy_core::log::debug_at(
+                foxy_core::log::Layer::Presentation,
+                format!(
+                    "TLS handshake complete host={} alpn={} duration_ms={}",
+                    edge.host,
+                    negotiated
+                        .as_ref()
+                        .map(|p| String::from_utf8_lossy(p).to_string())
+                        .unwrap_or_else(|| "none".into()),
+                    tls_started.elapsed().as_millis()
+                ),
+            );
+            Ok::<_, anyhow::Error>(tls)
+        };
+        match attempt.await {
+            Ok(t) => {
+                foxy_core::log::debug_at(
+                    foxy_core::log::Layer::Transport,
+                    format!(
+                        "edge TCP connected peer={addr} connect_ms={}",
+                        tcp_started.elapsed().as_millis()
+                    ),
+                );
+                tls_stream = Some(t);
+                break;
+            }
+            Err(e) => {
+                foxy_core::log::warn_at(
+                    foxy_core::log::Layer::Transport,
+                    format!(
+                        "edge TCP failed peer={addr} after_ms={} error={e}",
+                        tcp_started.elapsed().as_millis()
+                    ),
+                );
+                last_err = Some(e)
+            }
+        }
+    }
+    let tls = tls_stream.ok_or_else(|| {
+        last_err.unwrap_or_else(|| anyhow::anyhow!("could not connect to edge {}", edge.host))
+    })?;
+    let proto = tls.get_ref().1.alpn_protocol().map(|p| p.to_vec());
+    anyhow::ensure!(
+        proto.as_deref() == Some(b"h2"),
+        "{}",
+        MasqueError::Http2Unavailable
+    );
+
+    let h2_started = std::time::Instant::now();
+    foxy_core::log::debug_at(
+        foxy_core::log::Layer::Presentation,
+        format!("HTTP/2 handshake starting host={}", edge.host),
+    );
+    let (sender, mut connection) = h2::client::Builder::new()
+        .initial_window_size(1_000_000)
+        .max_header_list_size(16 * 1024)
+        .max_frame_size(16_384)
+        .handshake(tls)
+        .await
+        .map_err(|e| anyhow::anyhow!("HTTP/2 handshake: {e}"))?;
+    let ping_pong = connection.ping_pong();
+    foxy_core::log::debug_at(
+        foxy_core::log::Layer::Presentation,
+        format!(
+            "HTTP/2 handshake complete host={} duration_ms={}",
+            edge.host,
+            h2_started.elapsed().as_millis()
+        ),
+    );
+
+    let alive = Arc::new(AtomicBool::new(true));
+    let (dead_tx, dead_rx) = tokio::sync::watch::channel(false);
+    let conn_dead = dead_tx.clone();
+    let keepalive_dead = dead_tx.clone();
+    let alive2 = alive.clone();
+    let conn = tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let result = connection.await; // drive the connection
+                                       // h2's Debug/Display representations may contain raw remote debug
+                                       // bytes. Log only the protocol reason, never the opaque payload.
+        let outcome = match &result {
+            Ok(()) => "ok".to_string(),
+            Err(error) => format!("reason={:?}", error.reason()),
+        };
+        foxy_core::log::info_at(
+            foxy_core::log::Layer::Presentation,
+            format!(
+                "HTTP/2 edge connection closed duration_ms={} result={outcome}",
+                started.elapsed().as_millis(),
+            ),
+        );
+        alive2.store(false, Ordering::Relaxed);
+        let _ = conn_dead.send(true);
+    });
+    let conn_abort = conn.abort_handle();
+
+    // The edge closes an otherwise idle HTTP/2 connection after a few
+    // minutes. A protocol-level PING keeps the session alive without opening
+    // a fake CONNECT stream and without sending the proxy-pass bearer
+    // anywhere except the already selected Mozilla edge.
+    let keepalive_alive = alive.clone();
+    let keepalive_conn_abort = conn_abort.clone();
+    let keepalive = tokio::spawn(async move {
+        let Some(mut ping_pong) = ping_pong else {
+            return;
+        };
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        while keepalive_alive.load(Ordering::Relaxed) {
+            interval.tick().await;
+            if !keepalive_alive.load(Ordering::Relaxed) {
+                break;
+            }
+            match tokio::time::timeout(Duration::from_secs(10), ping_pong.ping(h2::Ping::opaque()))
+                .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    foxy_core::log::warn_at(
+                        foxy_core::log::Layer::Presentation,
+                        format!("HTTP/2 keepalive ping failed: reason={:?}", error.reason()),
+                    );
+                    keepalive_alive.store(false, Ordering::Relaxed);
+                    // A failed keepalive means the edge session is dead. Abort
+                    // the driver so established streams fail instead of
+                    // remaining parked on a black-holed connection.
+                    keepalive_conn_abort.abort();
+                    let _ = keepalive_dead.send(true);
+                    break;
+                }
+                Err(_) => {
+                    foxy_core::log::warn_at(
+                        foxy_core::log::Layer::Presentation,
+                        "HTTP/2 keepalive ping timed out".to_string(),
+                    );
+                    keepalive_alive.store(false, Ordering::Relaxed);
+                    keepalive_conn_abort.abort();
+                    let _ = keepalive_dead.send(true);
+                    break;
+                }
+            }
+        }
+    });
+    let keepalive_abort = keepalive.abort_handle();
+
+    let token = Arc::new(parking_lot::Mutex::new(bearer_token.to_string()));
+    let in_flight = Arc::new(AtomicI64::new(0));
+    Ok(MasqueSession {
+        handle: Arc::new(H2Handle {
+            sender,
+            alive,
+            token,
+            in_flight,
+            capacity: Arc::new(tokio::sync::Semaphore::new(128)),
+            next_stream: AtomicU64::new(1),
+            proxy_host: if edge.port == 443 {
+                edge.host.clone()
+            } else {
+                format!("{}:{}", edge.host, edge.port)
+            },
+            timeout,
+            conn_abort,
+            keepalive_abort,
+        }),
+        conn,
+        keepalive,
+        watch_dead: dead_rx,
+        dead_tx,
+        pass_rejected: AtomicBool::new(false),
+    })
+}
+
+impl MasqueSession {
+    /// Stop the HTTP/2 driver immediately and notify the engine watcher.
+    /// This does not depend on dropping the last session reference, so a
+    /// pending CONNECT cannot keep the old edge alive after disconnect.
+    pub fn close(&self) {
+        self.handle.abort();
+        let _ = self.dead_tx.send(true);
+    }
+
+    /// A receiver that changes when the edge session is no longer usable.
+    pub fn dead_receiver(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.watch_dead.clone()
+    }
+
+    pub fn update_token(&self, token: String) -> anyhow::Result<()> {
+        anyhow::ensure!(!token.trim().is_empty(), "empty proxy session token");
+        self.handle.set_token(token);
+        Ok(())
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.handle.is_alive()
+    }
+
+    /// True when the edge refused the proxy pass (HTTP 401/407 on CONNECT).
+    /// The rest of the session may still look healthy, but nothing can pass
+    /// through it, so the engine must replace it with a freshly issued pass.
+    pub fn pass_rejected(&self) -> bool {
+        self.pass_rejected.load(Ordering::Relaxed)
+    }
+
+    pub fn proxy_host(&self) -> &str {
+        &self.handle.proxy_host
+    }
+
+    /// Open a TCP tunnel to `authority` ("host:port") through the edge.
+    pub async fn open_tunnel(
+        &self,
+        authority: &str,
+        flow_id: u64,
+    ) -> Result<TunnelConn, MasqueError> {
+        if !self.is_alive() {
+            return Err(MasqueError::NoSession);
+        }
+        // Wait for a slot rather than opening an unbounded number of streams.
+        // The permit is owned so the TunnelConn can hold it until it closes.
+        let _permit = self
+            .handle
+            .capacity
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| MasqueError::Unhealthy("CONNECT capacity closed".to_string()))?;
+        let authority = canonical_authority(authority)?;
+        let stream_id = self.handle.next_stream.fetch_add(1, Ordering::Relaxed);
+        let in_flight = self.handle.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        let _in_flight_guard = InFlightGuard {
+            counter: self.handle.in_flight.clone(),
+        };
+        if in_flight > 48 {
+            foxy_core::log::throttled_at(
+                foxy_core::log::Layer::Session,
+                &format!("queue:{}", self.handle.proxy_host),
+                format!(
+                    "flow={flow_id} upstream has {in_flight} CONNECT streams open; new tunnels are likely queued by the edge's concurrency limit (proxy={})",
+                    self.handle.proxy_host
+                ),
+            );
+        }
+        self.open_tunnel_inner(&authority, stream_id, flow_id, _permit)
+            .await
+    }
+
+    async fn open_tunnel_inner(
+        &self,
+        authority: &str,
+        stream_id: u64,
+        flow_id: u64,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<TunnelConn, MasqueError> {
+        let token = self.handle.token();
+        let started = std::time::Instant::now();
+        foxy_core::log::debug_at(
+            foxy_core::log::Layer::Session,
+            format!(
+                "flow={flow_id} stream={stream_id} MASQUE CONNECT request target={authority} proxy={} in_flight={}",
+                self.handle.proxy_host,
+                self.handle.in_flight.load(Ordering::Relaxed)
+            ),
+        );
+        let timeout = self.handle.timeout;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut sender = self.handle.sender.clone();
+        sender = tokio::time::timeout_at(deadline, sender.ready())
+            .await
+            .map_err(|_| MasqueError::OpenTimeout(timeout))?
+            .map_err(|e| MasqueError::Other(anyhow::anyhow!("h2 not ready: {e}")))?;
+
+        let authority = authority.to_string();
+        let proxy_host = self.handle.proxy_host.clone();
+        let request = http::Request::builder()
+            .method("CONNECT")
+            .version(http::Version::HTTP_2)
+            .uri(format!("http://{authority}"))
+            .header("Proxy-Authorization", format!("Bearer {token}"))
+            .body(())
+            .map_err(|e| MasqueError::Other(anyhow::anyhow!("build CONNECT: {e}")))?;
+
+        let send = async {
+            sender
+                .send_request(request, false)
+                .map_err(|e| MasqueError::Other(anyhow::anyhow!("send CONNECT: {e}")))
+        };
+        let (response_fut, send_stream) = tokio::time::timeout_at(deadline, send)
+            .await
+            .map_err(|_| MasqueError::OpenTimeout(timeout))??;
+        let response = tokio::time::timeout_at(deadline, response_fut)
+            .await
+            .map_err(|_| MasqueError::OpenTimeout(timeout))?
+            .map_err(|e| MasqueError::Other(anyhow::anyhow!("CONNECT response: {e}")))?;
+        let status = response.status();
+        foxy_core::log::debug_at(
+            foxy_core::log::Layer::Session,
+            format!(
+                "flow={flow_id} stream={stream_id} MASQUE CONNECT response target={authority} status={} duration_ms={}",
+                status.as_u16(),
+                started.elapsed().as_millis()
+            ),
+        );
+        if !status.is_success() {
+            // 401/407 means the edge no longer accepts the proxy pass this
+            // session was dialled with — usually because the pass expired
+            // while the session stayed up. Retrying the same token would keep
+            // failing until the user switched locations, so mark the whole
+            // session for replacement and let the engine fetch a fresh pass.
+            if matches!(status.as_u16(), 401 | 407) {
+                self.pass_rejected.store(true, Ordering::Relaxed);
+                foxy_core::log::throttled_at(
+                    foxy_core::log::Layer::Session,
+                    &format!("pass-rejected:{}", self.handle.proxy_host),
+                    format!(
+                        "the edge refused the proxy pass (status={status}); replacing the upstream session"
+                    ),
+                );
+                // The session is unusable for every destination, not just this
+                // one, so wake the engine's replacement path now.
+                let _ = self.dead_tx.send(true);
+            }
+            let mut body = response.into_body();
+            let mut text = Vec::new();
+            loop {
+                let chunk = tokio::time::timeout_at(deadline, body.data())
+                    .await
+                    .map_err(|_| MasqueError::OpenTimeout(timeout))?;
+                let Some(chunk) = chunk else {
+                    break;
+                };
+                match chunk {
+                    Ok(bytes) => {
+                        let remaining = 2048usize.saturating_sub(text.len());
+                        if remaining == 0 {
+                            break;
+                        }
+                        text.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+                    }
+                    Err(_) => break,
+                }
+            }
+            let body = String::from_utf8_lossy(&text).trim().to_string();
+            return Err(MasqueError::ConnectRejected {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let waited = started.elapsed();
+        if waited > Duration::from_secs(3) {
+            foxy_core::log::debug_at(
+                foxy_core::log::Layer::Session,
+                format!(
+                    "flow={flow_id} stream={stream_id} CONNECT {authority} accepted after {waited:?} (inFlight={in_flight2})",
+                    in_flight2 = self.handle.in_flight.load(Ordering::Relaxed)
+                ),
+            );
+        }
+        let _ = proxy_host;
+        Ok(TunnelConn {
+            send_stream,
+            recv_stream: response.into_body(),
+            buf: None,
+            send_target: 0,
+            _permit: Some(permit),
+        })
+    }
+}
+
+impl Drop for MasqueSession {
+    fn drop(&mut self) {
+        self.handle.abort();
+        let _ = self.dead_tx.send(true);
+    }
+}
+
+/// Raw TCP stream over one HTTP/2 CONNECT stream.
+pub struct TunnelConn {
+    send_stream: h2::SendStream<Bytes>,
+    recv_stream: h2::RecvStream,
+    buf: Option<Bytes>,
+    /// The total number of bytes requested from the HTTP/2 send window for
+    /// the write currently in progress. `h2::SendStream::reserve_capacity`
+    /// treats this as a total, not an increment.
+    send_target: usize,
+    /// Holds one slot of the upstream CONNECT semaphore until this tunnel
+    /// closes, so capacity is bounded by live tunnels, not by accepted ones.
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl TunnelConn {
+    pub fn fail(&mut self, _reason: h2::Reason) {
+        self.send_stream.send_reset(h2::Reason::INTERNAL_ERROR);
+    }
+
+    /// Return exactly the receive-window capacity for bytes copied to the
+    /// caller. A partially consumed DATA frame keeps its tail buffered, and
+    /// the remaining capacity is released when that tail is consumed.
+    fn release_consumed(&mut self, bytes: usize) -> std::io::Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.recv_stream
+            .flow_control()
+            .release_capacity(bytes)
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    format!("could not release HTTP/2 receive capacity: {e}"),
+                )
+            })
+    }
+}
+
+impl tokio::io::AsyncRead for TunnelConn {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(data) = this.buf.take() {
+            let n = data.len().min(buf.remaining());
+            if n > 0 {
+                buf.put_slice(&data[..n]);
+                this.release_consumed(n)?;
+            }
+            if n < data.len() {
+                // Re-queue the tail by copying into a smaller Bytes.
+                this.buf = Some(data.slice(n..));
+            }
+            return Poll::Ready(Ok(()));
+        }
+        match this.recv_stream.poll_data(cx) {
+            Poll::Ready(Some(Ok(data))) => {
+                let len = data.len();
+                let n = len.min(buf.remaining());
+                if n > 0 {
+                    buf.put_slice(&data[..n]);
+                    this.release_consumed(n)?;
+                }
+                if n < len {
+                    this.buf = Some(data.slice(n..));
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Some(Err(error))) => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                format!("HTTP/2 stream failed: {:?}", error.reason()),
+            ))),
+            Poll::Ready(None) => Poll::Ready(Ok(())), // EOF
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for TunnelConn {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let requested = buf.len();
+        if this.send_target != requested
+            && (this.send_target != 0 || this.send_stream.capacity() < requested)
+        {
+            // h2 interprets the argument as the total requested capacity,
+            // not as an increment. Requesting only `target - current` could
+            // leave the stream permanently short of the bytes being written.
+            this.send_stream.reserve_capacity(requested);
+            this.send_target = requested;
+        }
+
+        if this.send_target != 0 {
+            loop {
+                let available = this.send_stream.capacity();
+                if available > 0 {
+                    break;
+                }
+                match this.send_stream.poll_capacity(cx) {
+                    Poll::Ready(Some(Ok(capacity))) => {
+                        // h2 may assign only a partial window. Sending that
+                        // prefix is valid and lets the caller retry; waiting
+                        // for the entire requested amount can stall forever
+                        // when the peer advertises a smaller stream window.
+                        if capacity > 0 {
+                            break;
+                        }
+                    }
+                    Poll::Ready(Some(Err(_))) | Poll::Ready(None) => {
+                        this.send_target = 0;
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "h2 stream closed",
+                        )));
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+        }
+        let available = this.send_stream.capacity();
+        if available == 0 {
+            return Poll::Pending;
+        }
+        let n = requested.min(available);
+        let chunk = Bytes::copy_from_slice(&buf[..n]);
+        match this.send_stream.send_data(chunk, false) {
+            Ok(()) => {
+                this.send_target = 0;
+                Poll::Ready(Ok(n))
+            }
+            Err(_) => {
+                this.send_target = 0;
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "h2 stream closed",
+                )))
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let _ = this.send_stream.send_data(Bytes::new(), true);
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn tunnel_conn_does_not_wait_when_send_capacity_is_available() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (mut client, client_connection) = h2::client::handshake(client_io).await.unwrap();
+        let client_task = tokio::spawn(async move {
+            let _ = client_connection.await;
+        });
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+        let server_task = tokio::spawn(async move {
+            let mut server = h2::server::handshake(server_io).await.unwrap();
+            let (_request, mut respond) = server.accept().await.unwrap().unwrap();
+            let response = http::Response::builder().status(200).body(()).unwrap();
+            let _response_body = respond.send_response(response, false).unwrap();
+            tokio::select! {
+                _ = done_rx => {}
+                result = std::future::poll_fn(|cx| server.poll_closed(cx)) => {
+                    let _ = result;
+                }
+            }
+        });
+
+        let request = http::Request::builder()
+            .method("CONNECT")
+            .uri("https://example.test:443")
+            .header("host", "example.test:443")
+            .body(())
+            .unwrap();
+        let (response, mut send_stream) = client.send_request(request, false).unwrap();
+
+        // Assign some send capacity before the first write. The old code
+        // called poll_capacity even when this capacity was already enough;
+        // with no pending reservation that wait never completed.
+        send_stream.reserve_capacity(1024);
+        let assigned = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            std::future::poll_fn(|cx| match send_stream.poll_capacity(cx) {
+                Poll::Ready(Some(Ok(capacity))) => Poll::Ready(capacity),
+                Poll::Ready(Some(Err(error))) => panic!("capacity failed: {error}"),
+                Poll::Ready(None) => panic!("stream closed while waiting for capacity"),
+                Poll::Pending => Poll::Pending,
+            })
+            .await
+        })
+        .await
+        .expect("send capacity was not assigned");
+        assert!(assigned > 0);
+
+        let response = response.await.unwrap();
+        let mut tunnel = TunnelConn {
+            send_stream,
+            recv_stream: response.into_body(),
+            buf: None,
+            send_target: 0,
+            _permit: None,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tunnel.write_all(b"hello"),
+        )
+        .await
+        .expect("first tunnel write stalled")
+        .unwrap();
+
+        let _ = done_tx.send(());
+        server_task.await.unwrap();
+        client_task.abort();
+    }
+
+    /// A fake edge that answers every CONNECT with `status` and reports the
+    /// `proxy-authorization` header each request carried.
+    async fn fake_edge(
+        status: u16,
+    ) -> (
+        MasqueSession,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (sender, client_connection) = h2::client::handshake(client_io).await.unwrap();
+        let conn = tokio::spawn(async move {
+            let _ = client_connection.await;
+        });
+        let (header_tx, header_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let mut server = h2::server::handshake(server_io).await.unwrap();
+            while let Some(accepted) = server.accept().await {
+                let Ok((request, mut respond)) = accepted else {
+                    break;
+                };
+                let auth = request
+                    .headers()
+                    .get("proxy-authorization")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                let _ = header_tx.send(auth);
+                let response = http::Response::builder().status(status).body(()).unwrap();
+                let _ = respond.send_response(response, status != 200);
+            }
+        });
+        let keepalive = tokio::spawn(async {});
+        let (dead_tx, dead_rx) = tokio::sync::watch::channel(false);
+        let session = MasqueSession {
+            handle: Arc::new(H2Handle {
+                sender,
+                alive: Arc::new(AtomicBool::new(true)),
+                token: Arc::new(parking_lot::Mutex::new("old".to_string())),
+                in_flight: Arc::new(AtomicI64::new(0)),
+                capacity: Arc::new(tokio::sync::Semaphore::new(128)),
+                next_stream: AtomicU64::new(1),
+                proxy_host: "edge.test:2499".to_string(),
+                timeout: Duration::from_secs(5),
+                conn_abort: conn.abort_handle(),
+                keepalive_abort: keepalive.abort_handle(),
+            }),
+            conn,
+            keepalive,
+            watch_dead: dead_rx,
+            dead_tx,
+            pass_rejected: AtomicBool::new(false),
+        };
+        (session, header_rx, server)
+    }
+
+    #[tokio::test]
+    async fn a_renewed_pass_reaches_the_session_that_is_already_up() {
+        let (session, mut seen, server) = fake_edge(200).await;
+        let first = session.open_tunnel("example.test:443", 1).await;
+        assert!(first.is_ok(), "first CONNECT failed: {:?}", first.err());
+        assert_eq!(seen.recv().await.unwrap(), "Bearer old");
+
+        // Renewal must update the live session (Go `adopt` -> `UpdateToken`).
+        // Only renewing the stored pass left every CONNECT answered 401 from
+        // the old expiry onwards while the UI showed the later one.
+        session.update_token("new".to_string()).unwrap();
+        let second = session.open_tunnel("example.test:443", 2).await;
+        assert!(second.is_ok(), "second CONNECT failed: {:?}", second.err());
+        assert_eq!(seen.recv().await.unwrap(), "Bearer new");
+        assert!(!session.pass_rejected());
+
+        session.close();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_refused_pass_marks_the_session_and_wakes_the_engine() {
+        let (session, mut seen, server) = fake_edge(401).await;
+        let mut dead = session.dead_receiver();
+        let refused = session.open_tunnel("example.test:443", 1).await;
+        assert!(
+            matches!(
+                refused,
+                Err(MasqueError::ConnectRejected { status: 401, .. })
+            ),
+            "expected a refused CONNECT"
+        );
+        assert_eq!(seen.recv().await.unwrap(), "Bearer old");
+        // Without this the engine would wait for an idle close that may never
+        // come, and the tunnel would look connected while nothing passes.
+        assert!(session.pass_rejected());
+        assert!(*dead.borrow_and_update());
+
+        session.close();
+        server.abort();
+    }
+}

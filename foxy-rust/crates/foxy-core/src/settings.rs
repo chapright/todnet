@@ -1,0 +1,335 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use crate::appdir;
+
+/// Persisted user configuration. JSON field names match Go `store.Settings`
+/// exactly so an existing `%APPDATA%\Todnet\settings.json` is read as-is.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: String,    // "system" | "light" | "dark"
+    pub language: String, // "en" | "fa"
+    #[serde(rename = "countryCode")]
+    pub country_code: String,
+    #[serde(rename = "cityCode")]
+    pub city_code: String,
+    pub transport: String, // "auto" | "h2" | "h3"
+    #[serde(rename = "verifyExit")]
+    pub verify_exit: bool,
+    #[serde(rename = "socksPort")]
+    pub socks_port: u16,
+    #[serde(rename = "httpPort")]
+    pub http_port: u16,
+    #[serde(rename = "setSystemProxy")]
+    pub set_system_proxy: bool,
+    #[serde(rename = "tunMode")]
+    pub tun_mode: bool,
+    #[serde(rename = "directFallback")]
+    pub direct_fallback: bool,
+    /// Block traffic instead of falling back to direct access if the tunnel
+    /// fails. In TUN mode the adapter and its routes stay up but no packets
+    /// are forwarded; in proxy mode the system proxy is left pointing at the
+    /// now-dead local listeners.
+    #[serde(rename = "killSwitch", default)]
+    pub kill_switch: bool,
+    #[serde(rename = "bypassDomains")]
+    pub bypass_domains: Vec<String>,
+    #[serde(rename = "launchAtStartup")]
+    pub launch_at_startup: bool,
+    #[serde(rename = "startMinimized")]
+    pub start_minimized: bool,
+    #[serde(rename = "verboseLogs")]
+    pub verbose_logs: bool,
+    /// Persist the complete application log to `app.log` automatically.
+    /// Defaults to enabled so profiles created by older builds keep the
+    /// diagnostics they already had.
+    #[serde(rename = "saveLogsToFile", default = "default_save_logs_to_file")]
+    pub save_logs_to_file: bool,
+    #[serde(rename = "autoConnect")]
+    pub auto_connect: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: "system".into(),
+            language: "en".into(),
+            country_code: String::new(),
+            city_code: String::new(),
+            transport: "auto".into(),
+            verify_exit: true,
+            socks_port: 1080,
+            http_port: 8080,
+            set_system_proxy: true,
+            tun_mode: false,
+            direct_fallback: false,
+            kill_switch: false,
+            bypass_domains: vec![],
+            launch_at_startup: false,
+            start_minimized: false,
+            verbose_logs: false,
+            save_logs_to_file: default_save_logs_to_file(),
+            auto_connect: false,
+        }
+    }
+}
+
+fn default_save_logs_to_file() -> bool {
+    true
+}
+
+/// Thin wrapper kept for API compatibility (`store::Defaults()` in Go).
+pub struct Defaults;
+
+pub const MAX_BYPASS_DOMAINS: usize = 100;
+pub const MAX_BYPASS_DOMAIN_LEN: usize = 200;
+
+pub fn clean_bypass_domains(inp: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(inp.len().min(MAX_BYPASS_DOMAINS));
+    for raw in inp {
+        let p = raw.trim().to_string();
+        if p.is_empty() || p.len() > MAX_BYPASS_DOMAIN_LEN {
+            continue;
+        }
+        out.push(p);
+        if out.len() >= MAX_BYPASS_DOMAINS {
+            break;
+        }
+    }
+    out
+}
+
+pub struct Store {
+    path: PathBuf,
+    cur: Mutex<Settings>,
+    load_err: Mutex<Option<String>>,
+}
+
+impl Store {
+    pub fn new() -> anyhow::Result<Self> {
+        let base = appdir::dir()?;
+        let path = base.join("settings.json");
+        let s = Self {
+            path,
+            cur: Mutex::new(Settings::default()),
+            load_err: Mutex::new(None),
+        };
+        s.load();
+        Ok(s)
+    }
+
+    pub fn with_path(path: PathBuf) -> Self {
+        let s = Self {
+            path,
+            cur: Mutex::new(Settings::default()),
+            load_err: Mutex::new(None),
+        };
+        s.load();
+        s
+    }
+
+    fn load(&self) {
+        let data = match std::fs::read(&self.path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                // A permissions or I/O failure must not silently leave
+                // defaults in memory that a later save would write over the
+                // user's real settings.
+                let message = format!("reading {}: {e}", self.path.display());
+                *self.load_err.lock().unwrap() = Some(message.clone());
+                crate::log::error_at(crate::log::Layer::Application, message);
+                return;
+            }
+        };
+        // Skip UTF-8 BOM, matching Go.
+        let data = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&data);
+        match serde_json::from_slice::<Settings>(data) {
+            Ok(parsed) => {
+                let defaults = Settings::default();
+                let merged = Settings {
+                    theme: pick_theme(&parsed.theme),
+                    language: pick_language(&parsed.language),
+                    country_code: parsed.country_code.clone(),
+                    city_code: parsed.city_code.clone(),
+                    transport: pick_transport(&parsed.transport),
+                    verify_exit: parsed.verify_exit,
+                    socks_port: if parsed.socks_port > 0 {
+                        parsed.socks_port
+                    } else {
+                        defaults.socks_port
+                    },
+                    http_port: if parsed.http_port > 0 {
+                        parsed.http_port
+                    } else {
+                        defaults.http_port
+                    },
+                    set_system_proxy: parsed.set_system_proxy,
+                    tun_mode: parsed.tun_mode,
+                    direct_fallback: parsed.direct_fallback,
+                    kill_switch: parsed.kill_switch,
+                    bypass_domains: clean_bypass_domains(&parsed.bypass_domains),
+                    launch_at_startup: parsed.launch_at_startup,
+                    start_minimized: parsed.start_minimized,
+                    verbose_logs: parsed.verbose_logs,
+                    save_logs_to_file: parsed.save_logs_to_file,
+                    auto_connect: parsed.auto_connect,
+                };
+                *self.cur.lock().unwrap() = merged;
+            }
+            Err(e) => {
+                *self.load_err.lock().unwrap() =
+                    Some(format!("reading {}: {e}", self.path.display()));
+            }
+        }
+    }
+
+    pub fn get(&self) -> Settings {
+        self.cur.lock().unwrap().clone()
+    }
+
+    pub fn load_error(&self) -> Option<String> {
+        self.load_err.lock().unwrap().clone()
+    }
+
+    pub fn dir(&self) -> PathBuf {
+        self.path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub fn save(&self, next: Settings) -> anyhow::Result<()> {
+        let mut next = next;
+        anyhow::ensure!(
+            next.socks_port >= 1,
+            "SOCKS5 port must be between 1 and 65535"
+        );
+        anyhow::ensure!(
+            next.http_port >= 1,
+            "HTTP proxy port must be between 1 and 65535"
+        );
+        anyhow::ensure!(
+            next.socks_port != next.http_port,
+            "SOCKS5 and HTTP proxy ports must differ"
+        );
+        anyhow::ensure!(
+            ["system", "light", "dark"].contains(&next.theme.as_str()),
+            "theme must be system, light or dark"
+        );
+        anyhow::ensure!(
+            ["", "en", "fa"].contains(&next.language.as_str()),
+            "language must be en or fa"
+        );
+        if next.language.is_empty() {
+            next.language = "en".into();
+        }
+        anyhow::ensure!(
+            ["auto", "h2", "h3"].contains(&next.transport.as_str()),
+            "transport must be auto, h2 or h3"
+        );
+        // A direct fallback would bypass the kill switch as soon as the
+        // upstream session drops. Persist a coherent configuration instead of
+        // relying on every caller to check the combination.
+        if next.kill_switch {
+            next.direct_fallback = false;
+        }
+        next.bypass_domains = clean_bypass_domains(&next.bypass_domains);
+
+        let data = serde_json::to_string_pretty(&next)?;
+        let data = format!("{data}\n");
+        crate::atomic::write(&self.path, data.as_bytes())?;
+        *self.cur.lock().unwrap() = next;
+        Ok(())
+    }
+}
+
+fn pick_theme(t: &str) -> String {
+    match t {
+        "light" | "dark" => t.to_string(),
+        _ => "system".to_string(),
+    }
+}
+fn pick_language(l: &str) -> String {
+    match l {
+        "fa" => "fa".to_string(),
+        _ => "en".to_string(),
+    }
+}
+fn pick_transport(t: &str) -> String {
+    match t {
+        "h2" | "h3" | "auto" => t.to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_without_save_logs_to_file_defaults_to_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        let mut legacy = serde_json::to_value(Settings::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("saveLogsToFile");
+        std::fs::write(&path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+        let store = Store::with_path(path);
+        assert!(store.get().save_logs_to_file);
+        assert!(store.load_error().is_none());
+    }
+
+    #[test]
+    fn explicit_save_logs_to_file_false_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        let mut settings = serde_json::to_value(Settings::default()).unwrap();
+        settings["saveLogsToFile"] = serde_json::Value::Bool(false);
+        std::fs::write(&path, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
+
+        let store = Store::with_path(path);
+        assert!(!store.get().save_logs_to_file);
+        assert!(store.load_error().is_none());
+    }
+
+    #[test]
+    fn partial_legacy_profile_merges_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        // A profile written by an older build may only contain a few keys.
+        std::fs::write(
+            &path,
+            r#"{"theme":"dark","language":"fa","socksPort":1081}"#,
+        )
+        .unwrap();
+
+        let store = Store::with_path(path);
+        let settings = store.get();
+        assert_eq!(settings.theme, "dark");
+        assert_eq!(settings.language, "fa");
+        assert_eq!(settings.socks_port, 1081);
+        // Missing fields fall back to defaults instead of rejecting the file.
+        assert_eq!(settings.http_port, 8080);
+        assert_eq!(settings.transport, "auto");
+        assert!(store.load_error().is_none());
+    }
+
+    #[test]
+    fn kill_switch_disables_direct_fallback_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::with_path(dir.path().join("settings.json"));
+        let settings = Settings {
+            kill_switch: true,
+            direct_fallback: true,
+            ..Settings::default()
+        };
+        store.save(settings).unwrap();
+        assert!(store.get().kill_switch);
+        assert!(!store.get().direct_fallback);
+    }
+}

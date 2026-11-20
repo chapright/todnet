@@ -1,0 +1,47 @@
+[package]
+name = "todnet-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "Todnet"
+path = "src/main.rs"
+
+[dependencies]
+foxy-core.workspace = true
+foxy-auth.workspace = true
+foxy-net.workspace = true
+foxy-api.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+tao = { version = "0.37" }
+wry = { version = "0.57" }
+tray-icon = { version = "0.26" }
+muda = { version = "0.21" }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_Networking_WinInet",
+    "Win32_System_LibraryLoader",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+] }
+# .ico decoding for the window/taskbar/tray icons (the game-less embeds in
+# `assets/` are complete .ico files).
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+
+[build-dependencies]
+# Embeds the app icon and the VERSIONINFO block (product name, company,
+# version, original filename) into Todnet.exe. Beside the Explorer icon this
+# identity is what AV machine-learning scanners read as provenance; without
+# it an unsigned binary with no resources is exactly what they flag.
+winresource = "0.1"

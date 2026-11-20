@@ -1,0 +1,1038 @@
+//! Windows shell: single instance, tray, autostart, window behaviour.
+//!
+//! The WebView window itself is `tao` + `wry` (WebView2). Title-bar
+//! hooks use the `windows` crate, mirroring Go `internal/win`. The frame
+//! is gone (the interface draws its own title bar), so the page asks for
+//! the system's move and size loops through the `/api/window` hooks.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use foxy_api::server::{AppState, HostHooks, ResizeEdge, WindowAction, WindowReply, WindowRequest};
+use foxy_core::settings::Store;
+use foxy_net::engine::Engine;
+use tao::platform::windows::WindowExtWindows;
+
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Set once a quit has been requested (API `/api/quit` or tray menu).
+static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// The modal move/size loop blocks the event-loop thread, so a quit arriving
+/// mid-drag would otherwise be ignored until the mouse is released. This
+/// watchdog ends the modal loop by posting WM_CANCELMODE to our own HWND.
+fn cancel_mode_on_quit(hwnd: HWND) -> std::sync::mpsc::Sender<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    // HWND wraps a raw pointer and is not Send; carry the handle as isize.
+    let raw = hwnd.0 as isize;
+    std::thread::spawn(move || loop {
+        if QUIT_REQUESTED.load(Ordering::SeqCst) {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw as *mut _)),
+                    WM_CANCELMODE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+            return;
+        }
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    });
+    tx
+}
+
+/// A native-window command sent from the HTTP worker to Tao's owner thread.
+/// Win32's move/size loops must run on the thread that owns the HWND, and
+/// the capture release has to happen there as well.
+enum NativeWindowEvent {
+    Command {
+        request: WindowRequest,
+        reply: std::sync::mpsc::SyncSender<Result<WindowReply, String>>,
+    },
+    /// The page has painted its first frame (or the fallbacks fired): the
+    /// window was created hidden so the user never sees the empty surface
+    /// between creation and the first paint.
+    Reveal,
+}
+
+/// Tear the tunnel down, drop the port file and end the process.
+///
+/// `tao::EventLoop::run` never returns (it calls `process::exit` on
+/// `ControlFlow::Exit`), so shutdown has to happen here, on the app's
+/// runtime, before the loop is torn down.
+pub fn request_quit(engine: &Arc<Engine>, rt: &tokio::runtime::Handle, own_addr: &str) {
+    if QUIT_REQUESTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let eng = engine.clone();
+    let own_addr = own_addr.to_string();
+    // Must run on the app runtime: the proxy tasks live there.
+    rt.spawn(async move {
+        if tokio::time::timeout(std::time::Duration::from_secs(8), eng.disconnect())
+            .await
+            .is_err()
+        {
+            foxy_core::log::warn_at(
+                foxy_core::log::Layer::Platform,
+                "tunnel disconnect timed out while shutting down; system state may need cleanup",
+            );
+        }
+        // Only drop the port file if it still points at *our* listener:
+        // another Todnet build may share %APPDATA% and own it now.
+        let path = foxy_core::appdir::path("port");
+        if let Ok(cur) = std::fs::read_to_string(&path) {
+            if cur.trim() == own_addr {
+                let _ = std::fs::remove_file(&path);
+                foxy_api::server::remove_api_token_file();
+            }
+        }
+        foxy_core::log::info_at(foxy_core::log::Layer::Platform, "Todnet exiting");
+        std::process::exit(0);
+    });
+}
+
+pub fn enable_dpi_awareness() {
+    unsafe {
+        if let Err(e) = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        ) {
+            foxy_core::log::warn_at(
+                foxy_core::log::Layer::Platform,
+                format!("could not enable per-monitor DPI awareness: {e}"),
+            );
+        }
+    }
+}
+
+pub struct InstanceGuard {
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Wait for the lock, which an elevated restart needs: the old process is
+/// still tearing itself down when the new one starts. Mirrors Go's
+/// `AcquireSingleInstanceWait`.
+pub fn acquire_single_instance_wait(wait: std::time::Duration) -> Option<InstanceGuard> {
+    use windows::core::w;
+    use windows::Win32::System::Threading::CreateMutexW;
+    unsafe {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            let r = CreateMutexW(None, false, w!("Local\\Todnet.SingleInstance.9f2c"));
+            if r.is_err() {
+                foxy_core::log::error_at(
+                    foxy_core::log::Layer::Platform,
+                    format!("could not open the single-instance mutex: {r:?}"),
+                );
+                return None;
+            }
+            let handle = r.unwrap();
+            let code = windows::Win32::Foundation::GetLastError();
+            if code.0 != 183 {
+                foxy_core::log::info_at(
+                    foxy_core::log::Layer::Platform,
+                    "acquired the single-instance lock",
+                );
+                return Some(InstanceGuard { handle });
+            }
+            // ERROR_ALREADY_EXISTS: another process holds the lock.
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+            if std::time::Instant::now() >= deadline {
+                foxy_core::log::warn_at(
+                    foxy_core::log::Layer::Platform,
+                    "timed out waiting for the single-instance lock",
+                );
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    }
+}
+
+/// Ask an already-running copy to show its window, when we cannot take the
+/// single-instance lock ourselves. Best effort.
+pub async fn focus_existing_instance() -> bool {
+    let path = foxy_core::appdir::path("port");
+    let Ok(data) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let addr = data.trim();
+    if addr.is_empty() {
+        return false;
+    }
+    // The control server is loopback-only. Talking to it must not depend on
+    // (or be diverted by) whatever system proxy the app has just installed.
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    // A second copy has to prove it is us, not a page that found the port.
+    let token = std::fs::read_to_string(foxy_core::appdir::path(foxy_api::server::API_TOKEN_FILE))
+        .unwrap_or_default();
+    let token = token.trim().to_string();
+    let mut request = client.post(format!("http://{addr}/api/show"));
+    if !token.is_empty() {
+        request = request.header(foxy_api::server::API_TOKEN_HEADER, token.clone());
+    }
+    let result =
+        tokio::time::timeout(std::time::Duration::from_secs(2), request.body("{}").send()).await;
+    let shown = match result {
+        Ok(Ok(response)) => response.status().is_success(),
+        Ok(Err(e)) => {
+            foxy_core::log::debug_at(
+                foxy_core::log::Layer::Platform,
+                format!("could not reach the existing instance: {e}"),
+            );
+            false
+        }
+        Err(_) => {
+            foxy_core::log::debug_at(
+                foxy_core::log::Layer::Platform,
+                "the show request to the existing instance timed out",
+            );
+            false
+        }
+    };
+    if !shown {
+        return false;
+    }
+    // A stale port file may point at an unrelated service that happens to
+    // answer /api/show. Prove the peer is really our control server before
+    // claiming another Todnet instance is running.
+    let mut state_request = client.get(format!("http://{addr}/api/state"));
+    if !token.is_empty() {
+        state_request = state_request.header(foxy_api::server::API_TOKEN_HEADER, token);
+    }
+    let valid = tokio::time::timeout(std::time::Duration::from_secs(2), state_request.send())
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .and_then(|r| r.status().is_success().then_some(()))
+        .is_some();
+    if !valid {
+        foxy_core::log::warn_at(
+            foxy_core::log::Layer::Platform,
+            "port/api-token files look stale; not reporting another running instance",
+        );
+    }
+    valid
+}
+
+/// Start another copy of the app through the UAC prompt. Mirrors Go's
+/// `RelaunchElevated`: the caller is expected to exit afterwards.
+pub fn relaunch_elevated(args: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let exe = std::env::current_exe().map_err(|e| format!("locating the executable: {e}"))?;
+    let exe_w: Vec<u16> = exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let args_w: Vec<u16> = std::ffi::OsStr::new(args)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let r = unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            PCWSTR(exe_w.as_ptr()),
+            PCWSTR(args_w.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecute returns a value greater than 32 on success.
+    if (r.0 as usize) <= 32 {
+        if (r.0 as usize) == 5 {
+            foxy_core::log::warn_at(
+                foxy_core::log::Layer::Platform,
+                "the administrator prompt was cancelled",
+            );
+            return Err("the administrator prompt was cancelled".to_string());
+        }
+        foxy_core::log::error_at(
+            foxy_core::log::Layer::Platform,
+            format!("starting the elevated copy failed (code {})", r.0 as usize),
+        );
+        return Err(format!(
+            "starting the elevated copy failed (code {})",
+            r.0 as usize
+        ));
+    }
+    foxy_core::log::info_at(
+        foxy_core::log::Layer::Platform,
+        "the elevated copy was launched",
+    );
+    Ok(())
+}
+
+/// WebView2 is a runtime dependency, but the installer does not bootstrap it.
+/// Detect a missing runtime before building the WebView so the user gets a
+/// clear message instead of an app window that never appears.
+pub fn webview2_available() -> bool {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+    const KEY: windows::core::PCWSTR =
+        w!("Software\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}");
+    const KEY_WOW64: windows::core::PCWSTR =
+        w!("Software\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}");
+    // EdgeUpdate registers WebView2 in the 32-bit view on many systems, even
+    // for 64-bit hosts, so check both paths before declaring it missing.
+    for (root, key) in [
+        (HKEY_LOCAL_MACHINE, KEY),
+        (HKEY_LOCAL_MACHINE, KEY_WOW64),
+        (HKEY_CURRENT_USER, KEY),
+        (HKEY_CURRENT_USER, KEY_WOW64),
+    ] {
+        let mut handle = HKEY::default();
+        if unsafe { RegOpenKeyExW(root, key, None, KEY_READ, &mut handle) }.is_ok() {
+            unsafe {
+                let _ = RegCloseKey(handle);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+pub fn message_box(text: &str, title: &str) {
+    use std::os::windows::ffi::OsStrExt;
+    unsafe {
+        let t: Vec<u16> = std::ffi::OsStr::new(text).encode_wide().collect();
+        let ti: Vec<u16> = std::ffi::OsStr::new(title).encode_wide().collect();
+        let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            None,
+            windows::core::PCWSTR(t.as_ptr()),
+            windows::core::PCWSTR(ti.as_ptr()),
+            windows::Win32::UI::WindowsAndMessaging::MB_OK
+                | windows::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
+        );
+    }
+}
+
+/// Old builds wrote the Run entry under different names. Remove them so an
+/// upgrade cannot start two copies at sign-in.
+pub fn remove_legacy_autostart() {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::*;
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut out = HKEY::default();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_WRITE,
+            &mut out,
+        )
+    }
+    .is_err()
+    {
+        return;
+    }
+    for name in ["Foxy", "FoxyRust", "TodnetRust"] {
+        let n: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = RegDeleteValueW(out, PCWSTR(n.as_ptr()));
+        }
+    }
+    unsafe {
+        let _ = RegCloseKey(out);
+    }
+}
+
+pub fn set_launch_at_startup(enabled: bool) -> std::io::Result<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::*;
+    let exe = std::env::current_exe().map_err(|e| {
+        foxy_core::log::error_at(
+            foxy_core::log::Layer::Platform,
+            format!("could not locate the executable for autostart: {e}"),
+        );
+        std::io::Error::other(e)
+    })?;
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut out = HKEY::default();
+    let r = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_WRITE,
+            &mut out,
+        )
+    };
+    if r.is_err() {
+        foxy_core::log::error_at(
+            foxy_core::log::Layer::Platform,
+            format!("could not open the autostart registry key: {r:?}"),
+        );
+        return Err(std::io::Error::other(format!("RegOpenKeyExW: {r:?}")));
+    }
+    let result = (|| -> std::io::Result<()> {
+        if enabled {
+            // Match the installer's Run value exactly so either writer can
+            // replace the other without leaving two different commands.
+            let v: Vec<u16> = format!("\"{}\" --minimized", exe.display())
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let bytes: Vec<u8> = v.iter().flat_map(|u| u.to_le_bytes()).collect();
+            let n: Vec<u16> = "Todnet".encode_utf16().chain(std::iter::once(0)).collect();
+            let r = unsafe { RegSetValueExW(out, PCWSTR(n.as_ptr()), None, REG_SZ, Some(&bytes)) };
+            if r.is_err() {
+                foxy_core::log::error_at(
+                    foxy_core::log::Layer::Platform,
+                    format!("could not write the autostart registry value: {r:?}"),
+                );
+                return Err(std::io::Error::other(format!("RegSetValueExW: {r:?}")));
+            }
+        } else {
+            let n: Vec<u16> = "Todnet".encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                let _ = RegDeleteValueW(out, PCWSTR(n.as_ptr()));
+            }
+        }
+        Ok(())
+    })();
+    unsafe {
+        let _ = RegCloseKey(out);
+    }
+    if result.is_ok() {
+        foxy_core::log::info_at(
+            foxy_core::log::Layer::Platform,
+            format!("launch-at-startup setting changed enabled={enabled}"),
+        );
+    }
+    result
+}
+
+pub fn broadcast_settings_change() {
+    use windows::Win32::Networking::WinInet::InternetSetOptionW;
+    unsafe {
+        if let Err(e) = InternetSetOptionW(None, 37, Some(std::ptr::null::<std::ffi::c_void>()), 0)
+        {
+            foxy_core::log::warn_at(
+                foxy_core::log::Layer::Platform,
+                format!("WinINET did not accept the settings refresh: {e}"),
+            );
+        }
+        if let Err(e) = InternetSetOptionW(None, 39, Some(std::ptr::null::<std::ffi::c_void>()), 0)
+        {
+            foxy_core::log::warn_at(
+                foxy_core::log::Layer::Platform,
+                format!("WinINET did not accept the settings change: {e}"),
+            );
+        }
+    }
+}
+
+/// Restore a maximized window under the pointer before a drag starts.
+///
+/// The system's restore-on-drag assumes a system caption and frame. This
+/// window has neither, so the restore is calculated here: the pointer keeps
+/// the same relative position in the restored title bar and the window stays
+/// inside the monitor's work area.
+fn restore_maximized_under_cursor(hwnd: HWND) -> std::io::Result<()> {
+    unsafe {
+        if !IsZoomed(hwnd).as_bool() {
+            return Ok(());
+        }
+
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        GetWindowPlacement(hwnd, &mut placement)?;
+
+        let mut maximized = RECT::default();
+        GetWindowRect(hwnd, &mut maximized)?;
+
+        let mut cursor = POINT::default();
+        GetCursorPos(&mut cursor)?;
+
+        let normal = placement.rcNormalPosition;
+        let mut normal_width = normal.right - normal.left;
+        let mut normal_height = normal.bottom - normal.top;
+        let maximized_width = maximized.right - maximized.left;
+        let maximized_height = maximized.bottom - maximized.top;
+        if normal_width <= 0 || normal_height <= 0 || maximized_width <= 0 || maximized_height <= 0
+        {
+            return Ok(());
+        }
+
+        // Clamp the restored rectangle to the work area of the monitor under
+        // the pointer. Without this, a secondary monitor above or left of the
+        // primary one can put the restored window partly off-screen. Shrink
+        // an old normal size that is larger than that work area as well.
+        let mut work_area = None;
+        {
+            use windows::Win32::Graphics::Gdi::{
+                GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+            };
+            let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                let work = info.rcWork;
+                normal_width = normal_width.min((work.right - work.left).max(1));
+                normal_height = normal_height.min((work.bottom - work.top).max(1));
+                work_area = Some(work);
+            }
+        }
+
+        let mut left = cursor.x
+            - ((cursor.x - maximized.left) as i64 * normal_width as i64 / maximized_width as i64)
+                as i32;
+        let mut top = cursor.y
+            - ((cursor.y - maximized.top) as i64 * normal_height as i64 / maximized_height as i64)
+                as i32;
+        if let Some(work) = work_area {
+            left = left.clamp(work.left, (work.right - normal_width).max(work.left));
+            top = top.clamp(work.top, (work.bottom - normal_height).max(work.top));
+        }
+
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        SetWindowPos(
+            hwnd,
+            None,
+            left,
+            top,
+            normal_width,
+            normal_height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+    }
+    Ok(())
+}
+
+/// Map the browser's resize edge to Tao's platform-neutral direction.
+fn resize_direction(edge: ResizeEdge) -> tao::window::ResizeDirection {
+    use tao::window::ResizeDirection;
+    match edge {
+        ResizeEdge::Left => ResizeDirection::West,
+        ResizeEdge::Right => ResizeDirection::East,
+        ResizeEdge::Top => ResizeDirection::North,
+        ResizeEdge::TopLeft => ResizeDirection::NorthWest,
+        ResizeEdge::TopRight => ResizeDirection::NorthEast,
+        ResizeEdge::Bottom => ResizeDirection::South,
+        ResizeEdge::BottomLeft => ResizeDirection::SouthWest,
+        ResizeEdge::BottomRight => ResizeDirection::SouthEast,
+    }
+}
+
+/// Windows 11 rounds top-level windows by default; ask for it explicitly,
+/// without the frame to carry the shape it still follows the window.
+/// Ignored on Windows 10.
+pub fn supports_rounded_corners() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::*;
+    let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let n: Vec<u16> = "CurrentBuildNumber"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut out = HKEY::default();
+    let r = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_READ,
+            &mut out,
+        )
+    };
+    if r.is_err() {
+        return false;
+    }
+    let mut data = [0u8; 32];
+    let mut len = data.len() as u32;
+    let r = unsafe {
+        RegQueryValueExW(
+            out,
+            PCWSTR(n.as_ptr()),
+            None,
+            None,
+            Some(data.as_mut_ptr()),
+            Some(&mut len as *mut _),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(out);
+    }
+    let (r, len) = (r, len);
+    if r.is_err() {
+        return false;
+    }
+    let alloc = (len.min(data.len() as u32) as usize) / 2;
+    let text = String::from_utf16_lossy(unsafe {
+        std::slice::from_raw_parts(data.as_ptr() as *const u16, alloc)
+    });
+    text.trim()
+        .parse::<u32>()
+        .map_or(true, |build| build >= 22000)
+}
+
+/// Apply the Windows 11 rounded window shape. A no-op when Windows cannot.
+fn apply_rounded_corners(hwnd: HWND) {
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DWM_WINDOW_CORNER_PREFERENCE,
+    };
+    if !supports_rounded_corners() {
+        return;
+    }
+    unsafe {
+        let pref = DWM_WINDOW_CORNER_PREFERENCE(DWMWCP_ROUND.0);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+    }
+}
+
+fn execute_window_command(
+    window: &tao::window::Window,
+    state: &Arc<AppState>,
+    request: WindowRequest,
+) -> Result<WindowReply, String> {
+    let action = request.action;
+    foxy_core::log::debug_at(
+        foxy_core::log::Layer::Platform,
+        format!("native window action requested={action:?}"),
+    );
+
+    let hwnd = HWND(window.hwnd() as *mut _);
+    let native_maximized = || unsafe { IsZoomed(hwnd).as_bool() };
+    match action {
+        WindowAction::Minimize => window.set_minimized(true),
+        WindowAction::Maximize => window.set_maximized(true),
+        WindowAction::Unmaximize | WindowAction::Restore => window.set_maximized(false),
+        WindowAction::ToggleMaximize => window.set_maximized(!native_maximized()),
+        WindowAction::Close => window.set_visible(false),
+        WindowAction::Drag => {
+            restore_maximized_under_cursor(hwnd).map_err(|e| {
+                foxy_core::log::error_at(
+                    foxy_core::log::Layer::Platform,
+                    format!("could not restore the maximized window before dragging: {e}"),
+                );
+                format!("restoring the maximized window failed: {e}")
+            })?;
+            let _cancel_guard = cancel_mode_on_quit(hwnd);
+            window.drag_window().map_err(|e| {
+                foxy_core::log::error_at(
+                    foxy_core::log::Layer::Platform,
+                    format!("could not start the native move loop: {e}"),
+                );
+                format!("starting the native move loop failed: {e}")
+            })?;
+        }
+        WindowAction::Resize => {
+            let edge = request
+                .edge
+                .ok_or_else(|| "a resize action needs an edge".to_string())?;
+            if !native_maximized() {
+                let _cancel_guard = cancel_mode_on_quit(hwnd);
+                window
+                    .drag_resize_window(resize_direction(edge))
+                    .map_err(|e| {
+                        foxy_core::log::error_at(
+                            foxy_core::log::Layer::Platform,
+                            format!("could not start the native resize loop: {e}"),
+                        );
+                        format!("starting the native resize loop failed: {e}")
+                    })?;
+            }
+        }
+    }
+
+    let maximized = native_maximized();
+    state
+        .window_maximized
+        .store(maximized, std::sync::atomic::Ordering::Relaxed);
+    foxy_core::log::debug_at(
+        foxy_core::log::Layer::Platform,
+        format!("native window action completed={action:?} maximized={maximized}"),
+    );
+    Ok(WindowReply {
+        ok: true,
+        maximized,
+    })
+}
+
+pub fn run_window(
+    url: &str,
+    settings: &Store,
+    engine: &Arc<Engine>,
+    state: &Arc<AppState>,
+    minimized: bool,
+    hooks: &HostHooks,
+    _version: &str,
+) -> anyhow::Result<()> {
+    use tao::event::{Event, WindowEvent};
+    use tao::event_loop::{ControlFlow, EventLoopBuilder};
+    use tao::window::WindowBuilder;
+    use wry::WebViewBuilder;
+
+    if !webview2_available() {
+        foxy_core::log::error_at(
+            foxy_core::log::Layer::Platform,
+            "Microsoft WebView2 Runtime is not installed",
+        );
+        return Err(anyhow::anyhow!(
+            "Microsoft WebView2 Runtime is not installed. Install it from https://developer.microsoft.com/microsoft-edge/webview2/ and start Todnet again."
+        ));
+    }
+
+    let start_hidden = minimized || settings.get().start_minimized;
+    let rt = tokio::runtime::Handle::current();
+    // "127.0.0.1:PORT" of our own control server, used to avoid deleting
+    // another instance's port file on quit. The query part of the URL is
+    // thrown away, so growth there (native=1, rounded=1) stays harmless.
+    let own_addr = url
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or(url)
+        .to_string();
+    let event_loop = EventLoopBuilder::<NativeWindowEvent>::with_user_event().build();
+    let window_proxy = event_loop.create_proxy();
+    let window = WindowBuilder::new()
+        .with_title("Todnet")
+        .with_inner_size(tao::dpi::LogicalSize::new(1000.0, 720.0))
+        // The frame is gone: the interface draws its own title bar (and the
+        // WebView covers the whole client area), so a native caption would
+        // show up as a second one above it.
+        .with_decorations(false)
+        .with_min_inner_size(tao::dpi::LogicalSize::new(760.0, 560.0))
+        // Never show the bare window: it is uncovered once the page has
+        // painted (`Reveal`), or by one of its fallbacks. `start_hidden`
+        // (tray start / start minimized) keeps it hidden until asked for.
+        .with_visible(false)
+        .build(&event_loop)
+        .map_err(|e| {
+            foxy_core::log::error_at(
+                foxy_core::log::Layer::Platform,
+                format!("could not create the native application window: {e}"),
+            );
+            e
+        })?;
+    apply_rounded_corners(HWND(window.hwnd() as *mut _));
+
+    // Icons: window (title bar / Alt-Tab small), taskbar (big) and the
+    // tray later in `tray::create_tray` share the one embedded fox.
+    if let Some(icon) = crate::icons::window_icon(crate::icons::APP_ICON, 32) {
+        window.set_taskbar_icon(Some(icon));
+    }
+    if let Some(icon) = crate::icons::window_icon(crate::icons::APP_ICON, 16) {
+        window.set_window_icon(Some(icon));
+    }
+
+    let hwnd = window.hwnd();
+    // Captured by value in the `on_show` hook instead of reconstructing an
+    // AppState from a raw pointer. The hook outlives this borrow safely.
+    let window_handle = Arc::new(std::sync::Mutex::new(Some(hwnd as usize)));
+    state.window_maximized.store(
+        unsafe { IsZoomed(HWND(hwnd as *mut _)).as_bool() },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+
+    // Keep WebView2's profile next to settings, not beside the exe (which
+    // is read-only under Program Files).
+    let profile = foxy_core::appdir::path("webview2");
+    let _ = std::fs::create_dir_all(&profile);
+    // SAFETY: set before the webview is created, on the main thread.
+    unsafe {
+        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &profile);
+    }
+
+    // The surface between window creation and the page's first paint. It is
+    // the interface's own background (`--bg` in tokens.css), so the window
+    // never flashes white in dark mode or black in light mode.
+    let backdrop: wry::RGBA = match settings.get().theme.as_str() {
+        "light" => (0xFB, 0xF7, 0xF4, 0xFF),
+        "dark" => (0x0E, 0x0C, 0x0B, 0xFF),
+        _ if system_uses_dark_theme() => (0x0E, 0x0C, 0x0B, 0xFF),
+        _ => (0xFB, 0xF7, 0xF4, 0xFF),
+    };
+    // The page is the authority on when it is worth showing, but a script
+    // error must not leave the window invisible: a finished page load is the
+    // first fallback, and the timer below is the last one.
+    let reveal_proxy = window_proxy.clone();
+    let _webview = WebViewBuilder::new()
+        .with_url(url)
+        .with_devtools(cfg!(debug_assertions))
+        .with_background_color(backdrop)
+        .with_on_page_load_handler(move |event, _url| {
+            if matches!(event, wry::PageLoadEvent::Finished) {
+                let _ = reveal_proxy.send_event(NativeWindowEvent::Reveal);
+            }
+        })
+        .build(&window)
+        .map_err(|e| {
+            foxy_core::log::error_at(
+                foxy_core::log::Layer::Platform,
+                format!("could not create the WebView2 host: {e}"),
+            );
+            anyhow::anyhow!("webview: {e}")
+        })?;
+
+    // Tray: polled from the event loop, no user-event channel needed.
+    let mut tray = crate::tray::create_tray(engine, url)?;
+
+    foxy_core::log::info_at(
+        foxy_core::log::Layer::Platform,
+        "native window and WebView2 host are ready",
+    );
+
+    {
+        *hooks.on_launch_at_startup.lock() = Some(Box::new(|enabled| {
+            set_launch_at_startup(enabled).map_err(|e| e.to_string())
+        }));
+    }
+    // Title-bar hooks: forward the request to Tao's owner thread. Calling
+    // Win32 directly from the Axum worker leaves WebView2's mouse capture
+    // active, so Windows never enters the modal move/size loop.
+    {
+        let proxy = window_proxy.clone();
+        *hooks.on_window.lock() = Some(Box::new(move |request| {
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            proxy
+                .send_event(NativeWindowEvent::Command {
+                    request,
+                    reply: reply_tx,
+                })
+                .map_err(|_| "the native window event loop has stopped".to_string())?;
+            reply_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .map_err(|_| "the native window action timed out".to_string())?
+        }));
+    }
+    {
+        let handle_slot = window_handle.clone();
+        *hooks.on_show.lock() = Some(Box::new(move || unsafe {
+            let handle = handle_slot.lock().ok().and_then(|slot| *slot);
+            if let Some(h) = handle {
+                let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+                );
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+            }
+        }));
+    }
+    {
+        // `/api/ready` is posted by the page from its first frame; this is
+        // the signal that uncovers the window.
+        let proxy = window_proxy.clone();
+        *hooks.on_ready.lock() = Some(Box::new(move || {
+            let _ = proxy.send_event(NativeWindowEvent::Reveal);
+        }));
+        *hooks.on_quit.lock() = Some(Box::new({
+            let engine = engine.clone();
+            let rt = rt.clone();
+            let own_addr = own_addr.clone();
+            move || request_quit(&engine, &rt, &own_addr)
+        }));
+        *hooks.on_elevate.lock() = Some(Box::new({
+            let engine = engine.clone();
+            let rt = rt.clone();
+            let own_addr = own_addr.clone();
+            move || {
+                // Elevated already: the caller checks that first, so reaching
+                // here means raise-and-restart, like the Go build.
+                relaunch_elevated("-wait-instance")?;
+                // Give the elevated copy a moment to claim the single-instance
+                // lock before we drop it and the tunnel.
+                let engine = engine.clone();
+                let rt2 = rt.clone();
+                let own_addr = own_addr.clone();
+                rt.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    request_quit(&engine, &rt2, &own_addr);
+                });
+                Ok(())
+            }
+        }));
+    }
+
+    let mut revealed = false;
+    if !start_hidden {
+        // Last resort: a page that never reports itself ready (a script error,
+        // or a renderer that refuses to paint while hidden) must still get a
+        // window, and the themed background is already in place.
+        let proxy = window_proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let _ = proxy.send_event(NativeWindowEvent::Reveal);
+        });
+    }
+    let engine = engine.clone();
+    let state_arc = state.clone();
+    event_loop.run(move |event, _, control_flow| {
+        // Wake periodically so tray clicks (delivered on muda's own
+        // channel) and `/api/quit` are noticed even without window events.
+        *control_flow = ControlFlow::WaitUntil(
+            std::time::Instant::now() + std::time::Duration::from_millis(150),
+        );
+        if QUIT_REQUESTED.load(Ordering::SeqCst) {
+            *control_flow = ControlFlow::Exit;
+            return;
+        }
+        // Poll the tray every turn (menu + icon clicks).
+        // The web UI posts notices through /api/tray-notice; consume them on
+        // the tray-owning thread instead of leaving them as dead state.
+        {
+            let notice = state_arc.tray_notice.lock().clone();
+            if !notice.0.is_empty() {
+                crate::tray::notify(&tray, &notice.0, &notice.1);
+                *state_arc.tray_notice.lock() = (String::new(), String::new());
+            }
+        }
+        let show = || window.set_visible(true);
+        if crate::tray::poll_events(&mut tray, &engine, &state_arc, &rt, &show) {
+            request_quit(&engine, &rt, &own_addr);
+            *control_flow = ControlFlow::Exit;
+            return;
+        }
+        match event {
+            Event::UserEvent(NativeWindowEvent::Command { request, reply }) => {
+                let modal = request.action.is_modal();
+                if modal {
+                    // The modal move/size loop can last seconds. Acknowledge
+                    // the HTTP call first so /api/window does not time out and
+                    // the UI does not retry a drag that already succeeded.
+                    let maximized = unsafe { IsZoomed(HWND(hwnd as *mut _)).as_bool() };
+                    let _ = reply.send(Ok(WindowReply {
+                        ok: true,
+                        maximized,
+                    }));
+                }
+                let result = execute_window_command(&window, &state_arc, request);
+                if !modal {
+                    let _ = reply.send(result);
+                }
+            }
+            Event::UserEvent(NativeWindowEvent::Reveal) => {
+                if !revealed && !start_hidden {
+                    revealed = true;
+                    foxy_core::log::debug_at(
+                        foxy_core::log::Layer::Platform,
+                        "native window revealed after the page's first frame",
+                    );
+                    window.set_visible(true);
+                }
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::CloseRequested,
+                ..
+            } if window_id == window.id() => {
+                foxy_core::log::debug_at(
+                    foxy_core::log::Layer::Platform,
+                    "native close request received; hiding the window to the tray",
+                );
+                window.set_visible(false);
+                crate::tray::notify(
+                    &tray,
+                    "Todnet is still running",
+                    "Your tunnel stays on. Use the notification area icon to reopen or quit.",
+                );
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Resized(_),
+                ..
+            } if window_id == window.id() => {
+                let maximized = unsafe { IsZoomed(HWND(hwnd as *mut _)).as_bool() };
+                foxy_core::log::debug_at(
+                    foxy_core::log::Layer::Platform,
+                    format!("native window resized maximized={maximized}"),
+                );
+                state_arc
+                    .window_maximized
+                    .store(maximized, std::sync::atomic::Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    });
+}
+
+#[allow(dead_code)]
+pub fn system_uses_dark_theme() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::*;
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut out = HKEY::default();
+    let r = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_READ,
+            &mut out,
+        )
+    };
+    if r.is_err() {
+        return false;
+    }
+    let n: Vec<u16> = "AppsUseLightTheme"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut data = [0u8; 4];
+    let mut len = 4u32;
+    let r = unsafe {
+        RegQueryValueExW(
+            out,
+            PCWSTR(n.as_ptr()),
+            None,
+            None,
+            Some(data.as_mut_ptr()),
+            Some(&mut len as *mut _),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(out);
+    }
+    if r.is_err() {
+        return false;
+    }
+    u32::from_le_bytes(data) == 0
+}

@@ -1,0 +1,1087 @@
+//! TUN mode (Windows, administrator only).
+//!
+//! Mirrors Go `internal/tun`: a virtual adapter carries every IPv4 packet the
+//! machine sends, a userspace TCP/IP stack (`ipstack`) terminates TCP, and
+//! every connection is dialled through the live MASQUE session. DNS is the
+//! one UDP protocol the tunnel cannot carry, so it is answered by a
+//! DNS-over-HTTPS relay that runs *inside* the tunnel; every other UDP
+//! datagram is refused with an ICMP port-unreachable so clients fall back to
+//! TCP at once.
+//!
+//! The adapter driver is WireGuard's signed `wintun.dll`, embedded and
+//! unpacked by absolute path (like the Go build). Asking the loader for a
+//! bare "wintun.dll" is not safe: the system search order ends in PATH, where
+//! something like Cloudflare WARP ships its own `wintun.dll`, and
+//! wintun-bindings refuses to load anyone else's signature.
+//!
+//! On non-Windows builds this is a stub that returns an honest error: the
+//! Android build currently ships proxy mode only (no VpnService TUN).
+
+use std::sync::Arc;
+
+use crate::engine::Dialer;
+use crate::stats::Stats;
+
+#[cfg(target_os = "windows")]
+use tokio::io::AsyncWrite;
+
+#[cfg(target_os = "windows")]
+pub mod dns;
+#[cfg(target_os = "windows")]
+pub mod icmp;
+#[cfg(target_os = "windows")]
+pub mod netcfg;
+
+/// WireGuard's own signed driver, bundled with this client.
+#[cfg(target_os = "windows")]
+const WINTUN_DLL: &[u8] = include_bytes!("../../assets/wintun_amd64.dll");
+
+#[cfg(target_os = "windows")]
+fn ensure_wintun_dll() -> Result<std::path::PathBuf, String> {
+    // Where settings live; the unpacked dll sits beside them, so an exe
+    // under read-only Program Files is fine. The Go app unpacks to the
+    // same file, so the two builds can share it.
+    let path = foxy_core::appdir::path("wintun.dll");
+    if std::fs::metadata(&path)
+        .map(|m| m.len() == WINTUN_DLL.len() as u64)
+        .unwrap_or(false)
+    {
+        return Ok(path);
+    }
+
+    let tmp = path.with_extension("dll.new");
+    std::fs::write(&tmp, WINTUN_DLL).map_err(|e| {
+        foxy_core::log::error_at(
+            foxy_core::log::Layer::DataLink,
+            format!("could not unpack wintun.dll: {e}"),
+        );
+        format!("unpacking wintun.dll: {e}")
+    })?;
+    if std::fs::rename(&tmp, &path).is_err() {
+        // Another instance may have the DLL loaded, which locks the file.
+        // An existing copy is almost certainly the same build.
+        let _ = std::fs::remove_file(&tmp);
+        if path.exists() {
+            return Ok(path);
+        }
+        foxy_core::log::error_at(
+            foxy_core::log::Layer::DataLink,
+            "could not install wintun.dll",
+        );
+        return Err("installing wintun.dll".to_string());
+    }
+    Ok(path)
+}
+
+pub struct TunHandle {
+    adapter_name: String,
+    adapter_ip: String,
+    task: Option<tokio::task::JoinHandle<()>>,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    #[cfg(target_os = "windows")]
+    routes: Arc<parking_lot::Mutex<Vec<netcfg::Route>>>,
+    #[cfg(target_os = "windows")]
+    if_index: u32,
+    /// Default routes on other adapters, removed while the kill switch is
+    /// active and restored when the block is lifted.
+    #[cfg(target_os = "windows")]
+    suppressed_routes: parking_lot::Mutex<Vec<netcfg::DefaultRoute>>,
+    /// Keeps the Wintun adapter session alive while forwarding is stopped.
+    ///
+    /// The forwarder owns the device reader and writer; when it returns, both
+    /// are dropped, `Session::drop` calls `WintunEndSession`, the last
+    /// `Arc<Adapter>` goes away and Windows removes the interface *and its
+    /// routes*. Holding one writer handle here is what makes the kill switch
+    /// fail closed: the adapter stays registered and the default route keeps
+    /// pointing at it, while `forward_loop` drains and drops every packet.
+    #[cfg(target_os = "windows")]
+    #[allow(dead_code)] // held for its Drop side effect, by design
+    adapter_keepalive: Arc<parking_lot::Mutex<tun::DeviceWriter>>,
+    /// Set by `stop_forwarding()` so the forwarder drains and drops packets
+    /// without ever exiting — exiting would close the Wintun adapter.
+    #[cfg(target_os = "windows")]
+    drain: Arc<std::sync::atomic::AtomicBool>,
+    /// Set by `close()` so the forwarder knows this is a real teardown and not
+    /// the kill switch's drain-and-drop state.
+    #[cfg(target_os = "windows")]
+    closing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl TunHandle {
+    pub fn name(&self) -> &str {
+        &self.adapter_name
+    }
+    pub fn ipv4(&self) -> &str {
+        &self.adapter_ip
+    }
+
+    /// Stop carrying packets while leaving the adapter, address and routes in
+    /// force. Used by the kill switch: packets enter the adapter and are
+    /// dropped rather than falling back to the physical link.
+    pub fn stop_forwarding(&self) {
+        #[cfg(target_os = "windows")]
+        {
+            // Do NOT signal the shutdown watch here. The forwarder task owns
+            // the device reader/writer; ending it closes the Wintun adapter
+            // and removes the routes, which is exactly what a kill switch
+            // must never do. Instead flip the drain flag: the task stays
+            // alive and discards every packet it accepts.
+            self.drain.store(true, std::sync::atomic::Ordering::SeqCst);
+            foxy_core::log::warn_at(
+                foxy_core::log::Layer::DataLink,
+                "tun: kill switch requested — keeping adapter up and draining packets",
+            );
+            // Remove other adapters' default routes. Without this, a machine
+            // with a second VPN or a low-metric DHCP route can send traffic
+            // around the draining adapter even though our route is still up.
+            let competing = netcfg::competing_default_routes(self.if_index);
+            if !competing.is_empty() {
+                let mut saved = self.suppressed_routes.lock();
+                for route in &competing {
+                    foxy_core::log::warn_at(
+                        foxy_core::log::Layer::Network,
+                        format!(
+                            "tun: kill switch suppressing default route on interface {} via {}",
+                            route.if_index, route.gateway
+                        ),
+                    );
+                    route.suppress();
+                    saved.push(route.clone());
+                }
+            }
+        }
+    }
+
+    pub async fn close(mut self) {
+        // In blocked mode the forwarder deliberately never returns (it keeps
+        // draining the adapter's read ring), so abort it immediately rather
+        // than waiting for the usual graceful two-second shutdown.
+        #[cfg(target_os = "windows")]
+        let already_stopped = self.drain.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(target_os = "windows"))]
+        let already_stopped = *self.shutdown.borrow();
+        #[cfg(target_os = "windows")]
+        self.closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.shutdown.send(true);
+        if let Some(mut task) = self.task.take() {
+            if already_stopped {
+                task.abort();
+                let _ = task.await;
+            } else {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut task).await;
+                if !task.is_finished() {
+                    // A timed-out forwarder must not keep the adapter, DNS
+                    // relay or tunnel flows alive after disconnect.
+                    task.abort();
+                    let _ = task.await;
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // Restore any default routes suppressed by the kill switch before
+            // removing our own, so the machine is never left with no route.
+            let suppressed = std::mem::take(&mut *self.suppressed_routes.lock());
+            for route in suppressed.iter().rev() {
+                route.restore();
+            }
+            // The routes go first: while the default route still points at
+            // the adapter, the machine has no way out.
+            let routes = std::mem::take(&mut *self.routes.lock());
+            for r in routes.iter().rev() {
+                r.remove();
+            }
+            netcfg::flush_dns();
+            foxy_core::log::info_at(foxy_core::log::Layer::DataLink, "tun: adapter removed");
+        }
+    }
+}
+
+impl Drop for TunHandle {
+    /// Last-resort cleanup if a handle is dropped without `close()` (a panic
+    /// during connect, or a forgotten disconnect). `close()` empties the
+    /// route and task fields first, so the normal path does nothing here.
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(task) = self.task.take() {
+                task.abort();
+            }
+            let suppressed = std::mem::take(&mut *self.suppressed_routes.lock());
+            for route in suppressed.iter().rev() {
+                route.restore();
+            }
+            let routes = std::mem::take(&mut *self.routes.lock());
+            if !routes.is_empty() {
+                for route in routes.iter().rev() {
+                    route.remove();
+                }
+                netcfg::flush_dns();
+                foxy_core::log::warn_at(
+                    foxy_core::log::Layer::DataLink,
+                    "tun: adapter handle dropped without close; routes removed as a fallback",
+                );
+            }
+        }
+    }
+}
+
+/// Starts the virtual adapter and the userspace stack behind it.
+///
+/// `edge_ips` are the addresses of the VPN edge itself. They keep a host
+/// route on the physical link, or the tunnel's own traffic would be routed
+/// straight back into the adapter.
+#[cfg(target_os = "windows")]
+pub async fn start_tun(
+    dialer: Arc<Dialer>,
+    stats: Arc<Stats>,
+    edge_ips: Vec<std::net::IpAddr>,
+    kill_switch: bool,
+) -> Result<TunHandle, String> {
+    use std::time::Duration;
+
+    if !is_elevated() {
+        foxy_core::log::warn_at(
+            foxy_core::log::Layer::Platform,
+            "TUN mode requires administrator rights; use proxy mode or restart as administrator",
+        );
+        return Err(
+            "TUN mode requires administrator rights; run Todnet as administrator or use proxy mode"
+                .to_string(),
+        );
+    }
+
+    let dll = ensure_wintun_dll()?;
+    let mut config = tun::Configuration::default();
+    // Load the driver we unpacked, not whatever "wintun.dll" the system
+    // search order happens to find on PATH.
+    config.platform_config(|p| {
+        p.wintun_file(dll.as_os_str().to_owned());
+    });
+    config.tun_name(netcfg::ADAPTER_NAME);
+    config.address(netcfg::IPV4_ADDRESS);
+    config.netmask(netcfg::IPV4_MASK);
+    config.mtu(netcfg::MTU);
+    // The Go build runs a 4 MiB ring (0x400000).
+    config.ring_capacity(0x400000);
+    config.up();
+
+    let dev = tun::create_as_async(&config).map_err(|e| {
+        foxy_core::log::error_at(
+            foxy_core::log::Layer::DataLink,
+            format!("could not create the TUN adapter: {e}"),
+        );
+        format!("creating TUN adapter: {e}")
+    })?;
+    // The interface index comes from the adapter handle, so it names the
+    // exact adapter this process created. A friendly name can be ambiguous
+    // when another virtual adapter carries the same one.
+    let if_index = wait_for_tun_index(&dev, Duration::from_secs(8))
+        .await
+        .map_err(|e| {
+            foxy_core::log::error_at(
+                foxy_core::log::Layer::DataLink,
+                format!("the virtual adapter did not become ready: {e}"),
+            );
+            e
+        })?;
+    let (writer, reader) = dev.split().map_err(|e| {
+        foxy_core::log::error_at(
+            foxy_core::log::Layer::DataLink,
+            format!("could not split the TUN device: {e}"),
+        );
+        format!("splitting the TUN device: {e}")
+    })?;
+
+    let routes = Arc::new(parking_lot::Mutex::new(Vec::<netcfg::Route>::new()));
+    let bypass_hosts = dialer.bypass_hosts();
+    if let Err(e) = configure_network(&routes, &edge_ips, &bypass_hosts, if_index).await {
+        foxy_core::log::error_at(
+            foxy_core::log::Layer::Network,
+            format!("could not configure the TUN adapter: {e}"),
+        );
+        netcfg::unblock_ipv6();
+        for r in routes.lock().iter().rev() {
+            r.remove();
+        }
+        return Err(e);
+    }
+
+    // Read the resolver back instead of trusting that netsh took. Windows can
+    // keep the previous list, and a stale resolver is invisible until names
+    // start failing: every lookup would then be answered by the physical
+    // adapter's DNS while the log claims the tunnel owns it. netsh returns
+    // before the change is always visible, so a single read can be a false
+    // alarm.
+    let want: std::net::IpAddr = netcfg::DNS_ADDRESS.into();
+    let resolver = wait_for_resolver(if_index, want, Duration::from_secs(2)).await;
+    if resolver.is_empty() {
+        foxy_core::log::warn_at(
+            foxy_core::log::Layer::Network,
+            format!(
+                "tun: Windows reports no resolver on {:?} — lookups will fall back to the physical adapter's DNS",
+                netcfg::ADAPTER_NAME
+            ),
+        );
+    } else if !resolver.contains(&want) {
+        foxy_core::log::warn_at(
+            foxy_core::log::Layer::Network,
+            format!(
+                "tun: Windows kept {resolver:?} as the resolver on {:?} instead of {} — DNS is NOT going through the tunnel",
+                netcfg::ADAPTER_NAME,
+                netcfg::DNS_ADDRESS
+            ),
+        );
+    } else {
+        foxy_core::log::info_at(
+            foxy_core::log::Layer::Network,
+            format!(
+                "tun: Windows confirms {:?} resolves through {}",
+                netcfg::ADAPTER_NAME,
+                netcfg::DNS_ADDRESS
+            ),
+        );
+    }
+    // With the kill switch on, a resolver that is not ours is a DNS leak:
+    // lookups would leave through the physical adapter while the UI reports
+    // a protected connection. Refuse the connect rather than warn.
+    if kill_switch && !resolver.contains(&want) {
+        netcfg::unblock_ipv6();
+        for r in routes.lock().iter().rev() {
+            r.remove();
+        }
+        foxy_core::log::error_at(
+            foxy_core::log::Layer::Network,
+            format!(
+                "tun: refusing to connect with the kill switch on: Windows did not adopt resolver {} on {:?} (got {resolver:?})",
+                netcfg::DNS_ADDRESS,
+                netcfg::ADAPTER_NAME
+            ),
+        );
+        return Err(format!(
+            "DNS would leak through the physical adapter; cannot enable the kill switch with resolver {resolver:?}"
+        ));
+    }
+    foxy_core::log::info_at(
+        foxy_core::log::Layer::Network,
+        format!("tun: resolvers in force: {}", netcfg::resolver_table()),
+    );
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let drain = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dns = Arc::new(dns::DnsRelay::new(dialer.clone()));
+    let raw = Arc::new(RawEmitter::new(writer));
+    let device = SharedDevice::new(reader, raw.writer());
+    let mut stack_config = ipstack::IpStackConfig::default();
+    stack_config.mtu = netcfg::MTU;
+    stack_config.udp_timeout = Duration::from_secs(30);
+    let stack = ipstack::IpStack::new(stack_config, device);
+    let has_bypass = dialer.has_bypass();
+
+    // Keep a writer handle in the TunHandle so the adapter survives the
+    // forwarder stopping (kill switch). Order matters: raw is moved below.
+    let adapter_keepalive = raw.writer();
+    let forwarder = forward_loop(
+        stack,
+        dialer,
+        stats,
+        dns.clone(),
+        raw,
+        shutdown_rx,
+        drain.clone(),
+        closing.clone(),
+    );
+    let task = tokio::spawn(forwarder);
+
+    foxy_core::log::info_at(
+        foxy_core::log::Layer::DataLink,
+        format!(
+            "TUN adapter {} up at {}/15 (TCP + DNS relay)",
+            netcfg::ADAPTER_NAME,
+            netcfg::IPV4_ADDRESS
+        ),
+    );
+
+    if has_bypass {
+        // The stack sees only destination IPs, so bypass names are pinned to
+        // the addresses they resolved to when the adapter came up. Domains
+        // that move between IPs (CDNs) may need a reconnect to pick that up.
+        foxy_core::log::info_at(
+            foxy_core::log::Layer::Application,
+            "tun: bypass domains are pinned by IP at connect time; reconnect to refresh their addresses",
+        );
+    }
+
+    Ok(TunHandle {
+        adapter_name: netcfg::ADAPTER_NAME.to_string(),
+        adapter_ip: format!("{}/15", netcfg::IPV4_ADDRESS),
+        task: Some(task),
+        shutdown: shutdown_tx,
+        routes,
+        if_index,
+        suppressed_routes: parking_lot::Mutex::new(Vec::new()),
+        adapter_keepalive,
+        drain,
+        closing,
+    })
+}
+
+/// Configures the adapter's address, resolver and routes.
+#[cfg(target_os = "windows")]
+async fn configure_network(
+    routes: &Arc<parking_lot::Mutex<Vec<netcfg::Route>>>,
+    edge_ips: &[std::net::IpAddr],
+    bypass_hosts: &[String],
+    if_index: u32,
+) -> Result<(), String> {
+    // The adapter carries IPv4 only. Earlier builds tried to block IPv6 with
+    // a Windows Firewall rule, but the rule is rejected by the firewall
+    // engine on some machines and produced no tunnel at all. Keep cleaning
+    // up any rule an earlier build left behind, but do not create one:
+    // IPv6 bypass remains an honest, documented limitation.
+    foxy_core::log::info_at(
+        foxy_core::log::Layer::Network,
+        "tun: IPv6 is not carried by this adapter; IPv6 traffic may bypass the tunnel",
+    );
+
+    // Pin the edge to the physical gateway before the default route moves,
+    // otherwise the tunnel's own packets would be routed into the tunnel.
+    let gateway = match netcfg::physical_gateway(netcfg::ADAPTER_NAME) {
+        Ok(g) => Some(g),
+        Err(e) => {
+            foxy_core::log::warn_at(
+                foxy_core::log::Layer::Physical,
+                format!("tun: could not find the physical default gateway: {e}"),
+            );
+            None
+        }
+    };
+    if let Some((gw, gw_idx)) = gateway {
+        for ip in edge_ips {
+            let Some(v4) = ip_v4(*ip) else { continue };
+            match netcfg::add_host_route(v4, gw, gw_idx) {
+                Ok(r) => {
+                    routes.lock().push(r);
+                    foxy_core::log::info_at(
+                        foxy_core::log::Layer::Network,
+                        format!("tun: keeping {v4} on the physical interface ({gw})"),
+                    );
+                }
+                Err(e) => foxy_core::log::warn_at(
+                    foxy_core::log::Layer::Network,
+                    format!("tun: could not add the edge host route: {e}"),
+                ),
+            }
+        }
+    }
+
+    // Resolve bypass domains while the machine still uses its own resolver,
+    // then pin those addresses to the physical gateway. TUN packets are bare
+    // IPs, so host names cannot be matched at packet time.
+    if let Some((gw, gw_idx)) = gateway {
+        let pinned = netcfg::pin_bypass_hosts(bypass_hosts, gw, gw_idx).await;
+        if !pinned.is_empty() {
+            let n = pinned.len();
+            routes.lock().extend(pinned);
+            foxy_core::log::info_at(
+                foxy_core::log::Layer::Network,
+                format!("tun: pinned {n} bypass-host addresses off the tunnel"),
+            );
+        }
+    }
+
+    netcfg::set_address(
+        netcfg::ADAPTER_NAME,
+        netcfg::IPV4_ADDRESS,
+        netcfg::IPV4_MASK,
+        netcfg::MTU,
+        netcfg::DNS_ADDRESS,
+    )
+    .await
+    .map_err(|e| {
+        foxy_core::log::error_at(
+            foxy_core::log::Layer::Network,
+            format!("could not configure the adapter address and resolver: {e}"),
+        );
+        e
+    })?;
+
+    let def = netcfg::add_default_route(if_index).map_err(|e| {
+        foxy_core::log::error_at(
+            foxy_core::log::Layer::Network,
+            format!("could not add the TUN default route: {e}"),
+        );
+        e
+    })?;
+    routes.lock().push(def);
+    netcfg::flush_dns();
+    foxy_core::log::info_at(
+        foxy_core::log::Layer::Network,
+        format!(
+            "tun: default route now points at {:?} ({}/15, mtu {})",
+            netcfg::ADAPTER_NAME,
+            netcfg::IPV4_ADDRESS,
+            netcfg::MTU
+        ),
+    );
+
+    // Local traffic must never enter the tunnel. The physical interface only
+    // carries its own subnet, so a corporate 10.x host, a NAS on 192.168.x or
+    // the router's admin page would otherwise be sent to the edge — which
+    // answers 502 "Destination IP Prohibited" and looks like a broken tunnel.
+    if let Some((gw, gw_idx)) = gateway {
+        let (rs, errs) = netcfg::add_bypass_routes(gw, gw_idx);
+        // Keep the routes that were installed even when some failed: they all
+        // need removing when the tunnel goes down.
+        if !rs.is_empty() {
+            let n = rs.len();
+            let summary = netcfg::local_ranges_summary(&rs);
+            routes.lock().extend(rs);
+            foxy_core::log::info_at(
+                foxy_core::log::Layer::Network,
+                format!("tun: {n} local ranges stay off the tunnel ({summary})"),
+            );
+        }
+        for e in errs {
+            foxy_core::log::warn_at(
+                foxy_core::log::Layer::Network,
+                format!("tun: could not preserve a local route: {e}"),
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn ip_v4(ip: std::net::IpAddr) -> Option<std::net::Ipv4Addr> {
+    match ip {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    }
+}
+
+/// Polls until Windows has registered the adapter.
+#[cfg(target_os = "windows")]
+async fn wait_for_tun_index(
+    dev: &tun::AsyncDevice,
+    timeout: std::time::Duration,
+) -> Result<u32, String> {
+    use tun::AbstractDevice;
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(idx) = dev.tun_index() {
+            if idx > 0 {
+                let idx = idx as u32;
+                // The network stack needs a moment to list the adapter.
+                if netcfg::adapter_by_index(idx).is_some() {
+                    return Ok(idx);
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("the virtual adapter did not appear in the network list".to_string());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Polls until the adapter reports `want` as a resolver, or the deadline
+/// passes.
+#[cfg(target_os = "windows")]
+async fn wait_for_resolver(
+    if_index: u32,
+    want: std::net::IpAddr,
+    timeout: std::time::Duration,
+) -> Vec<std::net::IpAddr> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let got = netcfg::dns_servers_of_index(if_index);
+        if got.contains(&want) || std::time::Instant::now() >= deadline {
+            return got;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub async fn start_tun(
+    _dialer: Arc<Dialer>,
+    _stats: Arc<Stats>,
+    _edge_ips: Vec<std::net::IpAddr>,
+    _kill_switch: bool,
+) -> Result<TunHandle, String> {
+    Err("TUN mode is not available in this build; use proxy mode".to_string())
+}
+
+/* ---------------- the userspace stack ---------------- */
+
+/// The adapter, with its writer shared between the stack and the raw
+/// (ICMP) path. Wintun's send ring has a single writer, so every write goes
+/// through one mutex.
+#[cfg(target_os = "windows")]
+struct SharedDevice {
+    reader: tun::DeviceReader,
+    writer: Arc<parking_lot::Mutex<tun::DeviceWriter>>,
+}
+
+#[cfg(target_os = "windows")]
+impl SharedDevice {
+    fn new(reader: tun::DeviceReader, writer: Arc<parking_lot::Mutex<tun::DeviceWriter>>) -> Self {
+        Self { reader, writer }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl tokio::io::AsyncRead for SharedDevice {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl tokio::io::AsyncWrite for SharedDevice {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let mut guard = self.writer.lock();
+        std::pin::Pin::new(&mut *guard).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let mut guard = self.writer.lock();
+        std::pin::Pin::new(&mut *guard).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let mut guard = self.writer.lock();
+        std::pin::Pin::new(&mut *guard).poll_shutdown(cx)
+    }
+}
+
+/// Writes raw IPv4 packets straight to the adapter, bypassing the stack.
+/// Used for the ICMP refusals.
+#[cfg(target_os = "windows")]
+struct RawEmitter {
+    writer: Arc<parking_lot::Mutex<tun::DeviceWriter>>,
+}
+
+#[cfg(target_os = "windows")]
+impl RawEmitter {
+    fn new(writer: tun::DeviceWriter) -> Self {
+        Self {
+            writer: Arc::new(parking_lot::Mutex::new(writer)),
+        }
+    }
+
+    fn writer(&self) -> Arc<parking_lot::Mutex<tun::DeviceWriter>> {
+        self.writer.clone()
+    }
+
+    fn emit(&self, packet: &[u8]) {
+        let mut guard = self.writer.lock();
+        if let Err(e) = write_all_now(&mut guard, packet) {
+            foxy_core::log::debug_at(
+                foxy_core::log::Layer::DataLink,
+                format!("tun: could not write a raw packet: {e}"),
+            );
+        }
+    }
+}
+
+/// `DeviceWriter` completes every write synchronously — the wintun send ring
+/// never blocks — so one packet can be written with a no-op waker.
+#[cfg(target_os = "windows")]
+fn write_all_now(writer: &mut tun::DeviceWriter, packet: &[u8]) -> std::io::Result<()> {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut written = 0usize;
+    while written < packet.len() {
+        match Pin::new(&mut *writer).poll_write(&mut cx, &packet[written..]) {
+            Poll::Ready(Ok(0)) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "the adapter accepted no bytes",
+                ))
+            }
+            Poll::Ready(Ok(n)) => written += n,
+            Poll::Ready(Err(e)) => return Err(e),
+            Poll::Pending => return Err(std::io::Error::other("the adapter write would block")),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn noop_waker() -> std::task::Waker {
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+
+    fn raw() -> RawWaker {
+        RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+    fn clone(_: *const ()) -> RawWaker {
+        raw()
+    }
+    fn noop(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+
+    // SAFETY: the vtable never dereferences the data pointer.
+    unsafe { Waker::from_raw(raw()) }
+}
+
+/// Accepts the flows the stack terminates and hands each one to its own task.
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)] // explicit shutdown / drain / closing flags
+async fn forward_loop(
+    mut stack: ipstack::IpStack,
+    dialer: Arc<Dialer>,
+    stats: Arc<Stats>,
+    dns: Arc<dns::DnsRelay>,
+    raw: Arc<RawEmitter>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    drain: Arc<std::sync::atomic::AtomicBool>,
+    closing: Arc<std::sync::atomic::AtomicBool>,
+) {
+    // Every flow and the resolver warm-up belong to this task's lifetime.
+    // A JoinSet makes disconnect cancellation explicit: dropping the set
+    // aborts the children instead of leaving resolver tunnels behind.
+    let mut children = tokio::task::JoinSet::new();
+    let warm_dns = dns.clone();
+    children.spawn(async move { warm_dns.warm().await });
+
+    // A heartbeat rather than one line per connection: the log ring is
+    // short, and the useful fact is "is traffic flowing?", not every flow.
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+    ticker.tick().await; // the first tick fires immediately
+    let mut last = (-1i64, 0i64, 0i64, 0i64, 0i64);
+    let mut blocked = false;
+    loop {
+        if closing.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        if drain.load(std::sync::atomic::Ordering::SeqCst) {
+            // Kill switch: never return from this task. Returning would drop
+            // the device reader/writer and close the Wintun adapter, removing
+            // the default route and letting traffic fall back to the physical
+            // link. The adapter stays up but nothing is forwarded.
+            if !blocked {
+                children.abort_all();
+                blocked = true;
+                foxy_core::log::warn_at(
+                    foxy_core::log::Layer::DataLink,
+                    "tun: kill switch active — adapter and routes stay up, packets are dropped",
+                );
+            }
+            while children.try_join_next().is_some() {}
+            match stack.accept().await {
+                Ok(_) => {} // dropped: no dial, no write back to the adapter
+                Err(e) => {
+                    foxy_core::log::debug_at(
+                        foxy_core::log::Layer::DataLink,
+                        format!("tun: blocked stack read failed: {e}"),
+                    );
+                    // Avoid a busy loop if the stack has stopped delivering.
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+            continue;
+        }
+        tokio::select! {
+            _ = ticker.tick() => {
+                while children.try_join_next().is_some() {}
+                let (active, total, up, down) = stats.snapshot();
+                let (queries, answered, failed, hits) = dns.snapshot();
+                let now = (total, up, down, queries, failed);
+                if now != last {
+                    foxy_core::log::info_at(
+                        foxy_core::log::Layer::Transport,
+                        format!(
+                            "tun: {total} connection(s), {active} active, up {up} B, down {down} B"
+                        ),
+                    );
+                    foxy_core::log::info_at(
+                        foxy_core::log::Layer::Network,
+                        format!(
+                            "tun dns: {queries} query, {answered} answered, {failed} failed, {hits} cached"
+                        ),
+                    );
+                    last = now;
+                }
+            }
+            // `shutdown` is now only signalled by a real disconnect. The kill
+            // switch uses the drain flag above and never ends this task.
+            _ = shutdown.changed() => break,
+            res = stack.accept() => {
+                // Reap finished children on every accept, not only on the
+                // 30 s heartbeat: high churn could otherwise leave thousands
+                // of completed JoinHandles alive between ticks.
+                while children.try_join_next().is_some() {}
+                match res {
+                    Ok(ipstack::IpStackStream::Tcp(tcp)) => {
+                        let dialer = dialer.clone();
+                        let stats = stats.clone();
+                        let dns = dns.clone();
+                        children.spawn(async move { handle_tcp(tcp, dialer, stats, dns).await; });
+                    }
+                    Ok(ipstack::IpStackStream::Udp(udp)) => {
+                        let dns = dns.clone();
+                        let raw = raw.clone();
+                        children.spawn(async move { handle_udp(udp, dns, raw).await; });
+                    }
+                    // ICMP and the other protocols the tunnel does not carry.
+                    Ok(ipstack::IpStackStream::UnknownTransport(_)) => {}
+                    Ok(ipstack::IpStackStream::UnknownNetwork(_)) => {}
+                    Err(e) => {
+                        foxy_core::log::error_at(
+                            foxy_core::log::Layer::Network,
+                            format!("tun: the IP stack stopped: {e}"),
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    children.abort_all();
+    while children.join_next().await.is_some() {}
+}
+
+/// Carries one TCP connection from the adapter into the tunnel.
+#[cfg(target_os = "windows")]
+async fn handle_tcp(
+    tcp: ipstack::IpStackTcpStream,
+    dialer: Arc<Dialer>,
+    stats: Arc<Stats>,
+    dns: Arc<dns::DnsRelay>,
+) {
+    use std::time::Duration;
+
+    let flow_id = foxy_core::log::next_flow_id();
+    let client = tcp.local_addr();
+    let dest = tcp.peer_addr();
+
+    // DNS over TCP is the length-prefixed form of the same relay.
+    if dest.port() == 53 {
+        foxy_core::log::debug_at(
+            foxy_core::log::Layer::Transport,
+            format!("flow={flow_id} accepted DNS-over-TCP from {client}"),
+        );
+        dns::serve_tcp(tcp, dns).await;
+        return;
+    }
+
+    foxy_core::log::debug_at(
+        foxy_core::log::Layer::Transport,
+        format!("flow={flow_id} accepted TCP from {client} to {dest}"),
+    );
+    let authority = authority_of(dest);
+    let started = std::time::Instant::now();
+    // Always through the tunnel: the destination is an IP, and a direct dial
+    // would be captured by the tunnel's own default route.
+    let upstream = match tokio::time::timeout(
+        Duration::from_secs(40),
+        dialer.dial_tunnel_flow(authority.clone(), flow_id),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            foxy_core::log::throttled_at(
+                foxy_core::log::Layer::Session,
+                &format!("dial:{authority}:{e}"),
+                format!(
+                    "flow={flow_id} tun: cannot reach {authority} (from {client}): {}",
+                    explain_dial_error(&e)
+                ),
+            );
+            return;
+        }
+        Err(_) => {
+            foxy_core::log::throttled_at(
+                foxy_core::log::Layer::Session,
+                &format!("dial:{authority}:timeout"),
+                format!(
+                    "flow={flow_id} tun: cannot reach {authority} (from {client}): timed out opening the tunnel through the VPN server"
+                ),
+            );
+            return;
+        }
+    };
+
+    // RAII guard: cancelling the flow task mid-splice must not leave the
+    // active-connection counter permanently elevated.
+    let _connection = stats.connection();
+    let (up, down) = splice(tcp, upstream, stats.clone()).await;
+    foxy_core::log::debug_at(
+        foxy_core::log::Layer::Transport,
+        format!(
+            "flow={flow_id} tun: {authority} closed after {:?} (up {up} B, down {down} B)",
+            started.elapsed()
+        ),
+    );
+}
+
+/// Copies in both directions, counting the bytes the way the Go build does:
+/// `up` is what the machine sent, `down` is what it received.
+#[cfg(target_os = "windows")]
+async fn splice(
+    client: ipstack::IpStackTcpStream,
+    upstream: crate::engine::AnyStream,
+    stats: Arc<Stats>,
+) -> (u64, u64) {
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let (mut up_read, mut up_write) = tokio::io::split(upstream);
+
+    // Keep both copies in this task. Spawning them would leave detached
+    // tasks behind when the TUN forwarder is aborted during disconnect.
+    // The counting writer updates the shared totals after each successful
+    // write, so an open TUN connection shows live traffic in the Home view.
+    let up_stats = stats.clone();
+    let up = async {
+        crate::stats::copy_counted(
+            &mut client_read,
+            &mut up_write,
+            &up_stats,
+            crate::stats::ByteDirection::Up,
+        )
+        .await
+        .unwrap_or(0)
+    };
+
+    let down_stats = stats.clone();
+    let down = async {
+        crate::stats::copy_counted(
+            &mut up_read,
+            &mut client_write,
+            &down_stats,
+            crate::stats::ByteDirection::Down,
+        )
+        .await
+        .unwrap_or(0)
+    };
+
+    let (up_n, down_n) = tokio::join!(up, down);
+    (up_n, down_n)
+}
+
+/// Handles one UDP flow: DNS is relayed, everything else is refused.
+#[cfg(target_os = "windows")]
+async fn handle_udp(
+    mut udp: ipstack::IpStackUdpStream,
+    dns: Arc<dns::DnsRelay>,
+    raw: Arc<RawEmitter>,
+) {
+    use tokio::io::AsyncReadExt;
+
+    let flow_id = foxy_core::log::next_flow_id();
+    let dest = udp.peer_addr();
+    if dest.port() == 53 {
+        foxy_core::log::debug_at(
+            foxy_core::log::Layer::Network,
+            format!("flow={flow_id} accepted DNS-over-UDP to {dest}"),
+        );
+        // Split the UDP stream before handing it to the resolver. A pending
+        // read must never hold the lock needed to write the corresponding
+        // answer; otherwise one query waits until another query arrives.
+        let (reader, writer) = tokio::io::split(udp);
+        let writer = Arc::new(tokio::sync::Mutex::new(writer));
+        dns::serve_udp(reader, writer, dns).await;
+        return;
+    }
+
+    // The tunnel carries TCP only. Refuse the datagram with an ICMP
+    // port-unreachable: the client fails the socket at once and retries over
+    // TCP, instead of waiting out a QUIC handshake timeout and reporting a
+    // network error.
+    let client = udp.local_addr();
+    foxy_core::log::debug_at(
+        foxy_core::log::Layer::Network,
+        format!("flow={flow_id} refusing unsupported UDP flow {client} -> {dest}"),
+    );
+    let mut buf = [0u8; 2048];
+    loop {
+        let n = match udp.read(&mut buf).await {
+            Ok(n) => n,
+            Err(_) => return,
+        };
+        if n == 0 {
+            return;
+        }
+        if let (Some(server), Some(client_ip)) = (ip_v4(dest.ip()), ip_v4(client.ip())) {
+            let packet = icmp::port_unreachable(server, client_ip, client.port(), dest.port());
+            raw.emit(&packet);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn authority_of(addr: std::net::SocketAddr) -> String {
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) => format!("{ip}:{}", addr.port()),
+        std::net::IpAddr::V6(ip) => format!("[{ip}]:{}", addr.port()),
+    }
+}
+
+/// Turns the edge's HTTP status into something a user can act on.
+/// "502 Bad Gateway: Destination IP Prohibited" is Fastly's egress policy
+/// refusing a destination — nothing about the local machine is wrong.
+#[cfg(target_os = "windows")]
+fn explain_dial_error(err: &str) -> String {
+    if err.contains("Destination IP Prohibited") {
+        "the VPN server refuses to route to it (its egress blocks that address)".to_string()
+    } else if err.contains("Destination Port Prohibited") {
+        "the VPN server does not carry that port".to_string()
+    } else if err.contains("502") || err.contains("503") {
+        format!("the VPN server could not reach it: {err}")
+    } else if err.contains("timeout") || err.contains("deadline") {
+        "timed out opening the tunnel through the VPN server".to_string()
+    } else {
+        err.to_string()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_elevated() -> bool {
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        let cur = GetCurrentProcess();
+        let ok = OpenProcessToken(cur, TOKEN_QUERY, &mut token);
+        if ok.is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret = 0u32;
+        let r = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut std::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret,
+        );
+        let _ = windows::Win32::Foundation::CloseHandle(token);
+        r.is_ok() && elevation.TokenIsElevated != 0
+    }
+}

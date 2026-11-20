@@ -1,0 +1,126 @@
+﻿# Todnet Rust - Windows release exporter.
+# Builds Todnet.exe, signs it (when a certificate is supplied), zips it, and
+# runs Inno Setup when available.
+# Usage:
+#   powershell -ExecutionPolicy Bypass -File tools/build-release.ps1 [-Version 1.0.0] [-SkipBuild] [-CertificatePath cert.pfx] [-CertificatePassword secret]
+
+param(
+    [string]$Version = "",
+    [switch]$SkipBuild,
+    [string]$CertificatePath = "",
+    [string]$CertificatePassword = $env:TODNET_CERT_PASSWORD,
+    [string]$SignTool = ""
+)
+
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent $PSScriptRoot | Join-Path -ChildPath "." | Resolve-Path
+Set-Location $Root
+
+# One source of truth: the workspace manifest. An explicit -Version that
+# disagrees with the binary's CARGO_PKG_VERSION is a release bug, not a rename.
+$Cargo = Get-Content (Join-Path $Root "Cargo.toml") -Raw
+if (-not ($Cargo -match '(?m)^version\s*=\s*"([^"]+)"')) {
+    throw "Could not read the workspace version from Cargo.toml"
+}
+$ManifestVersion = $Matches[1]
+if (-not $Version) { $Version = $ManifestVersion }
+if ($Version -ne $ManifestVersion) {
+    throw "-Version $Version differs from Cargo.toml version $ManifestVersion. Update the manifest first."
+}
+
+$Dist = Join-Path $Root "dist"
+New-Item -ItemType Directory -Force -Path $Dist | Out-Null
+
+if (-not $SkipBuild) {
+    Write-Host "Building Todnet.exe (release)..." -ForegroundColor Cyan
+    cargo build --release -p todnet-windows
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+}
+
+$Exe = Join-Path $Root "target\release\Todnet.exe"
+if (-not (Test-Path $Exe)) {
+    throw "Missing $Exe - run without -SkipBuild first."
+}
+
+Write-Host "Copying to dist..." -ForegroundColor Cyan
+$DistExe = Join-Path $Dist "Todnet.exe"
+Copy-Item -Force $Exe $DistExe
+
+function Invoke-SignTool {
+    param([string[]]$Targets)
+    if (-not $CertificatePath) { return }
+    if (-not $CertificatePassword) { throw "Certificate password is required for signing" }
+    $tool = $SignTool
+    if (-not $tool) {
+        $candidates = @(
+            "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0.22621.0\x64\signtool.exe"
+            "${env:ProgramFiles(x86)}\Windows Kits\10\bin\x64\signtool.exe"
+        )
+        $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+        if ($found) { $tool = $found }
+    }
+    if (-not $tool) { throw "signtool.exe not found; pass -SignTool <path>" }
+    & $tool sign /f $CertificatePath /p $CertificatePassword /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $Targets
+    if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed" }
+}
+
+if ($CertificatePath) {
+    Write-Host "Signing Todnet.exe..." -ForegroundColor Cyan
+    Invoke-SignTool -Targets @($DistExe)
+} else {
+    Write-Host "WARNING: no certificate supplied - the exe and installer will be unsigned." -ForegroundColor Yellow
+    Write-Host "         Pass -CertificatePath/-CertificatePassword (or set TODNET_CERT_PASSWORD) for a release." -ForegroundColor Yellow
+}
+
+$Zip = Join-Path $Dist "TodnetRust-$Version-windows-x64.zip"
+if (Test-Path $Zip) { Remove-Item $Zip -Force }
+Compress-Archive -Force -Path @(
+    $DistExe,
+    (Join-Path $Root "README.md")
+) -DestinationPath $Zip
+Write-Host "Wrote $Zip" -ForegroundColor Green
+
+$Iss = Join-Path $Root "installer\Todnet.iss"
+$iscc = Get-Command iscc -ErrorAction SilentlyContinue
+if (-not $iscc) {
+    foreach ($candidate in @(
+        "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+        "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe"
+    )) {
+        if (Test-Path $candidate) { $iscc = Get-Item $candidate; break }
+    }
+}
+if ($iscc) {
+    Write-Host "Running Inno Setup..." -ForegroundColor Cyan
+    $isccExe = if ($iscc -is [System.Management.Automation.CommandInfo]) { $iscc.Source } else { $iscc.FullName }
+    & $isccExe "/DMyAppVersion=$Version" $Iss
+    if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+    $Setup = Join-Path $Dist "TodnetRust-$Version-setup.exe"
+    if ($CertificatePath -and (Test-Path $Setup)) {
+        Write-Host "Signing installer..." -ForegroundColor Cyan
+        Invoke-SignTool -Targets @($Setup)
+    }
+    Write-Host "Installer written to dist/" -ForegroundColor Green
+} else {
+    Write-Host "Inno Setup not found - skipping installer (zip still exported)." -ForegroundColor Yellow
+}
+
+# Only checksum this release's artifacts. Never publish a private key, and
+# never include stale files left in dist by an earlier build.
+$ReleaseFiles = @("Todnet.exe", "TodnetRust-$Version-windows-x64.zip")
+if (Test-Path (Join-Path $Dist "TodnetRust-$Version-setup.exe")) {
+    $ReleaseFiles += "TodnetRust-$Version-setup.exe"
+}
+$sumFile = Join-Path $Dist "SHA256SUMS.txt"
+$lines = foreach ($name in $ReleaseFiles) {
+    $full = Join-Path $Dist $name
+    if (Test-Path $full) {
+        $h = (Get-FileHash $full -Algorithm SHA256).Hash.ToLower()
+        "$h  $name"
+    }
+}
+# UTF-8 without a BOM: sha256sum -c must work on the first line too.
+[System.IO.File]::WriteAllLines($sumFile, $lines, (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "Wrote $sumFile" -ForegroundColor Green
+Write-Host "Done." -ForegroundColor Green
