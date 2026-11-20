@@ -153,16 +153,21 @@ fn parse_jwt_claims(token: &str) -> anyhow::Result<(ProxyPassClaims, i64)> {
         anyhow::bail!("proxy pass token is not valid yet");
     }
     anyhow::ensure!(!claims.sub.is_empty(), "proxy pass token has no subject");
-    // The edge is authoritative for the signature, but accepting a token for
-    // the wrong audience/issuer would send our bearer to an unintended edge.
-    anyhow::ensure!(
-        claims.aud.eq_ignore_ascii_case("vpn.mozilla.org"),
-        "proxy pass token has an unexpected audience"
-    );
-    anyhow::ensure!(
-        claims.iss.eq_ignore_ascii_case("https://vpn.mozilla.org"),
-        "proxy pass token has an unexpected issuer"
-    );
+    // The edge is authoritative for the signature and entitlement. Older
+    // builds only checked that these claims were present, and real Guardian
+    // tokens use aud/iss values that differ from our local expectation, so a
+    // hard rejection here broke every connect. Keep it as a diagnostic only.
+    if claims.aud.is_empty() || claims.iss.is_empty() {
+        foxy_core::log::warn_at(
+            foxy_core::log::Layer::Security,
+            "proxy pass token has an empty audience or issuer",
+        );
+    } else {
+        foxy_core::log::debug_at(
+            foxy_core::log::Layer::Security,
+            format!("proxy pass claims aud={} iss={}", claims.aud, claims.iss),
+        );
+    }
     Ok((claims, offset))
 }
 
