@@ -22,7 +22,7 @@ Phase 0  Guardrails & verification
 
 **Goal:** Make the P0 bugs observable and prevent regressions before changing behavior.
 
-- [x] **0.1** Verification harness prepared: `tools/verify-killswitch.ps1` checks that the adapter/default route survive and that a raw TCP connection fails while blocked. **Still needs a run on a Windows host with Wintun + admin rights** — that result decides the exact fix in 1.1.
+- [x] **0.1** Verification harness prepared and **run repeatedly on Windows**: `tools/verify-killswitch.ps1` checks adapter/default-route survival and (after finding the TCP-handshake false positive) actual data flow. It caught three successive kill-switch failures; final run passes all checks.
 - [x] **0.2** Regression tests added (all confirmed red against current code before being parked):
   - Rust: `secrets.rs::failed_replacement_never_deletes_the_existing_secret` (`#[ignore]`, Phase 2.1) and `server.rs::concurrent_refreshes_share_one_rotation` (`#[ignore]`, Phase 2.2), both with injectable seams added to production code (`save_with`, `ensure_valid_auth_with`).
   - Web: `web/tests/regressions.test.mjs` — i18n `$` interpolation, `applyLocale()` return value, banner idempotency, `html()` sink (skipped with phase reasons; run with `node --test web/tests/*.test.mjs`).
@@ -31,7 +31,7 @@ Phase 0  Guardrails & verification
 - [x] **0.4** `foxy_core::log::install_panic_hook()` added and wired into both shells; unit test verifies the panic reaches the log ring.
 - [x] **0.5** Personal song-list files moved to `personal/song-lists/` outside `foxy-rust/`.
 
-**Exit criteria:** CI green; 0.2 tests reproduce each bug (verified, parked until their fix phase); 0.1 harness ready (manual run pending).
+**Exit criteria:** ✅ CI green; regression tests reproduced each bug and were later enabled and fixed in Phases 2/4; kill-switch harness ran on Windows and now passes.
 
 ---
 
@@ -109,7 +109,7 @@ Phase 0  Guardrails & verification
 - [x] **5.7** Token injection now handles `<head ...>` case-insensitively and HTML-escapes the value; strict `Content-Security-Policy` added to served HTML (verified in a real browser with zero console errors); server-list port/city validation added. **Deferred:** buffered log writes.
 - [x] **5.8** Added regression tests for token injection (attributes + escaping) and partial legacy settings. **Deferred:** heavy multi-client stress suite.
 
-**Exit criteria (mostly met):** ✅ bounded CONNECT capacity, no poison panics, lossless legacy settings, transactional autostart, Drop cleanup, non-blocking route subprocesses, CSP verified in browser. Remaining: registry I/O off-executor and a heavy stress suite.
+**Exit criteria:** ✅ bounded CONNECT capacity, no poison panics, lossless legacy settings, transactional autostart, Drop cleanup, non-blocking route subprocesses, CSP verified in browser. Kill switch **re-verified on Windows after Phase 5** (`PASS: adapter / route / no data response / blocked=true`). Remaining: registry I/O off-executor and a heavy stress suite.
 
 ---
 
