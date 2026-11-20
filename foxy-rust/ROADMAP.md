@@ -137,10 +137,10 @@ Phase 0  Guardrails & verification
 - [x] **7.1** `build-release.ps1` now **requires** a signing certificate (dev escape hatch `-AllowUnsigned`); the installer refuses to install without WebView2; CI has a tag-triggered signed release job that smoke-tests the signed exe and uploads artifacts with `SHA256SUMS.txt`. **Deferred:** bundling the WebView2 bootstrapper itself.
 - [x] **7.2** Privacy-safe counter-style telemetry added for sign-in attempts and captcha presentation/rotation; existing redacted `fxa_failure_summary` / `guardian_failure_summary` cover failures — no bodies, tokens or emails.
 - [x] **7.3** README documents verification/CI/release workflow; `CONTRIBUTING.md` and two issue templates added.
-- [ ] **7.4** CI `cargo audit` job added; **deferred:** local audit pass, `cargo deny`, dependency upgrades, and the opt-in platform-verifier setting.
+- [x] **7.4** CI `cargo audit` job added; local `cargo-audit v0.23.0` run against 457 dependencies: **0 vulnerabilities, exit 0**. Three informational warnings that cannot or need not be fixed here: `chrono` unmaintained (no fixed release), `proc-macro-error` unmaintained (transitive, no fix), and `glib` unsound (transitive via Linux GUI crates; Windows release is unaffected). **Deferred:** `cargo deny`, dependency upgrades, and the opt-in platform-verifier setting.
 - [x] **7.5** Final sweep of changed code: remaining `unwrap()`s are in tests plus the known low-risk `log.rs`/`settings.rs` std-mutex locks; secrets are DPAPI-protected on Windows and `0600` elsewhere; CSP injected into served HTML. Signed artifact set is produced by CI.
 
-**Exit criteria (partial):** ✅ signed artifacts on tags, smoke test on the signed exe, accurate docs, privacy-safe telemetry. Remaining: local dependency-audit results and optional dependency upgrades.
+**Exit criteria:** ✅ signed artifacts on tags, smoke test on the signed exe, accurate docs, privacy-safe telemetry, dependency audit clean (0 vulnerabilities). Optional follow-ups: `cargo deny`, dependency upgrades, WebView2 bootstrapper bundling.
 
 ---
 
