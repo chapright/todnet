@@ -58,3 +58,58 @@ jobs:
       - name: Smoke test
         shell: pwsh
         run: ./tools/smoke-test.ps1
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: foxy-rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit dependencies
+        run: cargo audit
+
+  release:
+    name: Signed Windows release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    needs: [rust, web, smoke, audit]
+    defaults:
+      run:
+        working-directory: foxy-rust
+    env:
+      TODNET_CERT_PASSWORD: ${{ secrets.TODNET_CERT_PASSWORD }}
+      TODNET_CERT_BASE64: ${{ secrets.TODNET_CERT_BASE64 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: foxy-rust
+      - name: Decode signing certificate
+        shell: pwsh
+        run: |
+          if (-not $env:TODNET_CERT_BASE64 -or -not $env:TODNET_CERT_PASSWORD) {
+            throw "TODNET_CERT_BASE64 and TODNET_CERT_PASSWORD secrets are required for a signed release"
+          }
+          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\todnet-cert.pfx", [Convert]::FromBase64String($env:TODNET_CERT_BASE64))
+      - name: Build and sign release artifacts
+        shell: pwsh
+        run: ./tools/build-release.ps1 -CertificatePath "$env:RUNNER_TEMP\todnet-cert.pfx"
+      - name: Smoke test the signed executable
+        shell: pwsh
+        run: ./tools/smoke-test.ps1 -Exe ./dist/Todnet.exe
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: todnet-windows-release
+          path: |
+            foxy-rust/dist/Todnet.exe
+            foxy-rust/dist/TodnetRust-*-windows-x64.zip
+            foxy-rust/dist/TodnetRust-*-setup.exe
+            foxy-rust/dist/SHA256SUMS.txt
+          if-no-files-found: error
