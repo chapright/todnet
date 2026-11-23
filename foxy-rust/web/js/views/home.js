@@ -6,7 +6,18 @@ import { t, getLocale } from '../i18n.js';
 import { icon } from '../icons.js';
 import { h, button, iconButton, flagChip, copyValue, ring, segmented, segmentedSet, skeleton } from '../components/ui.js';
 import { toast } from '../components/overlay.js';
+import { recentSessions } from '../history.js';
 import { describeState, describeError, formatBytes, formatDuration, formatDate, countryName, ltrIsolate, preferredLocation } from '../describeState.js';
+
+// The hero says what matters to a person, not the engine's state name.
+// The title bar keeps the shorter state.* words.
+const HERO_LABEL = {
+  disconnected: 'home.headline.disconnected',
+  connecting: 'state.connecting',
+  connected: 'home.headline.connected',
+  disconnecting: 'state.disconnecting',
+  error: 'state.error',
+};
 
 const ORB = 232;
 const R = 104;
@@ -25,8 +36,74 @@ export function createHome(app) {
     h('span', { trustedHtml: icon('alert', { size: 13 }) }),
     h('span', { text: t('home.bypass') }),
   ]);
-  const modePill = h('span', { class: 'pill', id: 'modePill', hidden: true });
   const transportPill = h('span', { class: 'pill', id: 'transportPill', hidden: true });
+
+  // --- mode switcher ---
+  // The proxy / TUN choice used to live in Settings. It is a decision you
+  // make before connecting, so it belongs next to the Connect button.
+  const modeElevate = button({
+    label: t('settings.tunNotice.action'),
+    variant: 'ghost',
+    size: 'sm',
+    onClick: async () => {
+      modeElevate.disabled = true;
+      try { await app.elevate(); } catch { modeElevate.disabled = false; }
+    },
+  });
+  const modeHint = h('div', { class: 'home-mode-hint', hidden: true });
+  const modeSwitch = segmented({
+    label: t('settings.tunMode'),
+    value: 'proxy',
+    options: [['proxy', t('settings.proxy')], ['tun', t('settings.tun')]],
+    onChange: (v) => setMode(v),
+  });
+  const modeBar = h('div', { class: 'home-mode-bar' }, [
+    h('span', { class: 'home-mode-label', text: t('settings.tunMode') }),
+    modeSwitch,
+    modeHint,
+  ]);
+
+  let modeSaving = false;
+  async function setMode(value) {
+    if (modeSaving) return;
+    const current = ((app.settings() || {}).tunMode ? 'tun' : 'proxy');
+    if (value === current) return;
+    modeSaving = true;
+    try {
+      await app.saveSetting({ tunMode: value === 'tun' });
+      segmentedSet(modeSwitch, value);
+    } catch {
+      segmentedSet(modeSwitch, current);
+      toast(t('settings.saveFailed'), { kind: 'error' });
+    } finally {
+      modeSaving = false;
+      renderModeHint();
+    }
+  }
+
+  let modeHintKey = '';
+  function renderModeHint() {
+    const cfg = (app.state() || {}).settings || app.settings() || {};
+    const st = app.state() || {};
+    const wantTun = !!cfg.tunMode;
+    const elevated = !!st.elevated;
+    const busy = !!(st.status && (st.status.state === 'connected' || st.status.state === 'connecting'));
+    const key = wantTun && !elevated ? 'admin' : busy ? 'next' : '';
+    // The 1 Hz poll must not rebuild the hint (and replace its button) while
+    // the user is about to press it.
+    if (key === modeHintKey) return;
+    modeHintKey = key;
+    if (wantTun && !elevated) {
+      modeHint.hidden = false;
+      modeHint.replaceChildren(h('span', { text: t('home.mode.needsAdmin') }), modeElevate);
+    } else if (busy) {
+      modeHint.hidden = false;
+      modeHint.replaceChildren(h('span', { text: t('home.mode.nextConnection') }));
+    } else {
+      modeHint.hidden = true;
+      modeHint.replaceChildren();
+    }
+  }
   // The tiles hold what the tunnel is doing. They are only there to be
   // looked at, so they can be put away.
   const tilesBtn = iconButton({
@@ -38,7 +115,7 @@ export function createHome(app) {
   const top = h('div', { class: 'home-top' }, [
     h('div', { class: 'home-badges' }, [bypass]),
     h('span', { class: 'grow' }),
-    h('div', { class: 'home-pills' }, [modePill, transportPill]),
+    h('div', { class: 'home-pills' }, [transportPill]),
     tilesBtn,
   ]);
 
@@ -91,13 +168,25 @@ export function createHome(app) {
     orbBtn,
   ]);
 
-  const headline = h('h1', { class: 'stage-headline', id: 'stageHeadline', text: t('state.disconnected') });
+  const headline = h('h1', { class: 'stage-headline', id: 'stageHeadline', text: t('home.headline.disconnected') });
   const subline = h('p', { class: 'stage-sub', id: 'stageSub' });
   // The exit address is repeated on the stage so the proof that the tunnel
   // works is visible even when the card below has been pushed off screen
   // by a narrow window.
   const stageExit = h('div', { class: 'stage-exit', id: 'stageExit', hidden: true });
-  const stageBody = h('div', { class: 'stage-body' }, [orb, headline, subline, stageExit]);
+  const routeDest = h('span', { class: 'route-dest', id: 'routeDest' }, [
+    h('span', { text: t('home.location.auto') }),
+  ]);
+  const route = h('div', { class: 'route-pill', id: 'routePill', 'aria-hidden': 'true' }, [
+    h('span', { class: 'route-end' }, [
+      h('span', { trustedHtml: icon('user', { size: 13 }) }),
+      h('span', { text: t('home.route.thisPc') }),
+    ]),
+    h('span', { class: 'route-line' }),
+    routeDest,
+  ]);
+
+  const stageBody = h('div', { class: 'stage-body' }, [route, orb, headline, subline, stageExit]);
 
   const primary = button({ label: t('home.connect'), variant: 'primary', size: 'lg' });
   primary.id = 'primaryAction';
@@ -110,6 +199,7 @@ export function createHome(app) {
     h('div', { class: 'ambient', 'aria-hidden': 'true' }, [h('span', { class: 'mesh' })]),
     stageBody,
     actions,
+    modeBar,
   ]);
 
   // --- exit IP ---
@@ -206,9 +296,81 @@ export function createHome(app) {
     h('div', { class: 'signin-foot' }, [language]),
   ]);
 
-  const stack = h('div', { class: 'home-stack' }, [exitCard, sessionCard, allowCard, detailCard]);
+  // A plain-language checklist of what the tunnel actually protects.
+  // Every value is derived from state the app already has.
+  const protectionRows = {};
+  const protectionCard = h('div', { class: 'card home-card protection-card' }, [
+    h('div', { class: 'card-head' }, [
+      h('span', { class: 'card-label', text: t('home.protection.title') }),
+      h('span', { class: 'shield-mini', trustedHtml: icon('shield-check', { size: 15 }) }),
+    ]),
+    h('div', { class: 'protection-list' },
+      ['encrypted', 'dns', 'kill', 'ipv6'].map((key) => {
+        const value = h('span', { class: 'protection-value', text: '—' });
+        protectionRows[key] = value;
+        return h('div', { class: 'protection-row' }, [
+          h('span', { class: 'protection-dot', 'aria-hidden': 'true' }),
+          h('span', { class: 'protection-name', text: t('home.protection.' + key) }),
+          value,
+        ]);
+      })),
+  ]);
+
+  let protectionKey = '';
+  function updateProtection(status, settings) {
+    const key = [status.state, status.mode, settings.killSwitch, status.ipv6Unprotected].join('|');
+    if (key === protectionKey) return;
+    protectionKey = key;
+    const tun = status.mode === 'tun';
+    const on = status.state === 'connected';
+    const values = {
+      encrypted: on ? t('home.protection.on') : t('home.protection.off'),
+      dns: !on ? t('home.protection.off') : tun ? t('home.protection.viaTunnel') : t('home.protection.viaServer'),
+      kill: settings.killSwitch ? t('home.protection.on') : t('home.protection.off'),
+      ipv6: status.ipv6Unprotected ? t('home.protection.notCarried') : t('home.protection.on'),
+    };
+    for (const [name, node] of Object.entries(protectionRows)) {
+      setText(node, values[name]);
+      const row = node.parentElement;
+      const warn = name === 'ipv6' && status.ipv6Unprotected;
+      row.classList.toggle('is-warn', !!warn);
+      row.classList.toggle('is-on', on && !warn);
+    }
+  }
+
+  let historyKey = '';
+  function updateHistory(status) {
+    const sessions = status.state === 'disconnected' ? recentSessions(5) : [];
+    if (!sessions.length) {
+      historySection.hidden = true;
+      historyKey = '';
+      return;
+    }
+    historySection.hidden = false;
+    const key = sessions.map((s) => s.endedAt).join('|');
+    if (key === historyKey) return;
+    historyKey = key;
+    const list = historySection.querySelector('#historyList');
+    list.replaceChildren(...sessions.map((s) => {
+      const duration = s.endedAt && s.startedAt ? formatDuration(s.endedAt - s.startedAt) : '';
+      return h('div', { class: 'history-row' }, [
+        h('span', { class: 'history-flag' }, s.countryCode ? [flagChip(s.countryCode)] : []),
+        h('span', { class: 'history-name', text: s.countryName || s.countryCode || t('home.location.auto') }),
+        h('span', { class: 'history-duration', text: duration }),
+        h('span', { class: 'history-data', text: t('home.history.data', {
+          up: formatBytes(s.bytesUp || 0), down: formatBytes(s.bytesDown || 0),
+        }) }),
+      ]);
+    }));
+  }
+
+  const stack = h('div', { class: 'home-stack' }, [protectionCard, exitCard, sessionCard, allowCard, detailCard]);
   const grid = h('div', { class: 'home-grid' }, [stage, stack]);
-  inner.append(top, grid);
+  const historySection = h('div', { class: 'home-history', hidden: true }, [
+    h('div', { class: 'home-history-title', text: t('home.history.title') }),
+    h('div', { class: 'home-history-list', id: 'historyList' }),
+  ]);
+  inner.append(top, grid, historySection);
   root.append(inner);
 
   // --- local state ---
@@ -242,7 +404,7 @@ export function createHome(app) {
   // The screen changes shape with the account: no account means the
   // sign-in and nothing else.
   function render() {
-    inner.replaceChildren(...(signedOut ? [signin] : [top, grid]));
+    inner.replaceChildren(...(signedOut ? [signin] : [top, grid, historySection]));
   }
 
   function setOrbState(tone) {
@@ -300,6 +462,12 @@ export function createHome(app) {
       flagChip(code, { auto: !code || code === 'REC' }),
       h('span', { class: 'truncate', text: name }),
       h('span', { class: 'chev', trustedHtml: icon('chev-down', { size: 14 }) }),
+    );
+    // The route pill is decorative; the same information is announced in
+    // text elsewhere. Update it only when the chosen location changes.
+    routeDest.replaceChildren(
+      flagChip(code, { auto: !code || code === 'REC' }),
+      h('span', { text: name }),
     );
   }
 
@@ -380,22 +548,72 @@ export function createHome(app) {
     drawnMax = upMax + downMax;
     legend.hidden = false;
     const w = 300;
-    const hgt = 34;
+    const hgt = 44;
     const step = w / Math.max(1, samples.length - 1);
-    const point = (v, i, top) => [i * step, hgt - (v / top) * (hgt - 6) - 3];
-    const path = (key, top) => samples
-      .map((s, i) => { const p = point(s[key], i, top); return `${i ? 'L' : 'M'}${p[0].toFixed(1)},${p[1].toFixed(1)}`; })
-      .join(' ');
+    const point = (v, i, top) => [i * step, hgt - (v / Math.max(1, top)) * (hgt - 8) - 4];
+    // Catmull-Rom to cubic bezier: a smooth curve through every real sample,
+    // no invented data. The values themselves are never interpolated in the
+    // readout, only the drawing between them.
+    const path = (key, top) => {
+      const pts = samples.map((s, i) => point(s[key], i, top));
+      if (pts.length < 2) return '';
+      let d = `M${pts[0][0].toFixed(1)},${pts[0][1].toFixed(1)}`;
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        const p0 = pts[i - 1] || pts[i];
+        const p1 = pts[i];
+        const p2 = pts[i + 1];
+        const p3 = pts[i + 2] || p2;
+        const c1x = p1[0] + (p2[0] - p0[0]) / 6;
+        const c1y = p1[1] + (p2[1] - p0[1]) / 6;
+        const c2x = p2[0] - (p3[0] - p1[0]) / 6;
+        const c2y = p2[1] - (p3[1] - p1[1]) / 6;
+        d += ` C${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`;
+      }
+      return d;
+    };
     const upLine = upMax > 0 ? path('up', upMax) : '';
     const downLine = downMax > 0 ? path('down', downMax) : '';
-    // The strokes are not scaled with the drawing: the chart is stretched
-    // to fill the card, and a scaled stroke turns a 1.6px line into a
-    // 7px slab.
-    const parts = [`<svg viewBox="0 0 ${w} ${hgt}" preserveAspectRatio="none">`];
-    if (downLine) parts.push(`<path class="line down" vector-effect="non-scaling-stroke" d="${downLine}"/>`);
-    if (upLine) parts.push(`<path class="line" vector-effect="non-scaling-stroke" d="${upLine}"/>`);
+    const area = (line) => line ? `${line} L${w},${hgt} L0,${hgt} Z` : '';
+    // All interpolated markup is numeric path data from our own samples; it
+    // still goes through the one trusted markup channel, never innerHTML.
+    const parts = [
+      `<svg viewBox="0 0 ${w} ${hgt}" preserveAspectRatio="none" aria-hidden="true">`,
+      '<defs>',
+      '<linearGradient id="spark-up" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--chart-up)" stop-opacity=".30"/><stop offset="1" stop-color="var(--chart-up)" stop-opacity="0"/></linearGradient>',
+      '<linearGradient id="spark-down" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--chart-down)" stop-opacity=".22"/><stop offset="1" stop-color="var(--chart-down)" stop-opacity="0"/></linearGradient>',
+      '</defs>',
+    ];
+    if (downLine) {
+      parts.push(`<path class="area down" d="${area(downLine)}" fill="url(#spark-down)"/>`);
+      parts.push(`<path class="line down" vector-effect="non-scaling-stroke" d="${downLine}"/>`);
+    }
+    if (upLine) {
+      parts.push(`<path class="area" d="${area(upLine)}" fill="url(#spark-up)"/>`);
+      parts.push(`<path class="line" vector-effect="non-scaling-stroke" d="${upLine}"/>`);
+    }
+    parts.push('<line class="spark-scrub" x1="0" y1="0" x2="0" y2="' + hgt + '" vector-effect="non-scaling-stroke"/>');
     parts.push('</svg>');
-    sparkHost.innerHTML = parts.join('');
+    parts.push('<span class="spark-tip" hidden></span>');
+    sparkHost.replaceChildren(h('span', { trustedHtml: parts.join('') }));
+
+    // Hover/touch scrubber: shows the exact rate at that sample. Rebuilt only
+    // with the chart, so the 1 Hz poll never reattaches listeners.
+    const svg = sparkHost.querySelector('svg');
+    const scrub = sparkHost.querySelector('.spark-scrub');
+    const tip = sparkHost.querySelector('.spark-tip');
+    const move = (e) => {
+      const rect = svg.getBoundingClientRect();
+      const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const idx = Math.min(samples.length - 1, Math.round(x * (samples.length - 1)));
+      const s = samples[idx];
+      scrub.setAttribute('x1', String((idx / Math.max(1, samples.length - 1)) * w));
+      scrub.setAttribute('x2', String((idx / Math.max(1, samples.length - 1)) * w));
+      tip.hidden = false;
+      tip.textContent = `${formatBytes(s.up)}/s up · ${formatBytes(s.down)}/s down`;
+      tip.style.insetInlineStart = (x * 100).toFixed(1) + '%';
+    };
+    svg.addEventListener('pointermove', move);
+    svg.addEventListener('pointerleave', () => { tip.hidden = true; });
   }
 
   function update(state, prev) {
@@ -449,7 +667,8 @@ export function createHome(app) {
     // It used to say the generic "Could not connect" here, so the specific
     // reason existed only in the banner (and disappeared when it was closed).
     stage.classList.toggle('has-exit-error', exitFailed);
-    setText(headline, exitFailed ? t('home.exit.failedTitle') : (failure ? failure.title : desc.label));
+    const heroKey = st.blocked ? 'home.headline.blocked' : (HERO_LABEL[st.state] || 'home.headline.disconnected');
+    setText(headline, exitFailed ? t('home.exit.failedTitle') : (failure ? failure.title : t(heroKey)));
     // Choosing another location cannot refill an allowance, so the exhausted
     // state does not offer one (audit X-05).
     locChip.hidden = !!(failure && failure.code === 'allowance');
@@ -479,8 +698,10 @@ export function createHome(app) {
 
     // protection notices
     bypass.hidden = !(state.settings && state.settings.directFallback);
-    modePill.hidden = st.state !== 'connected' || !st.mode;
-    if (!modePill.hidden) setText(modePill, st.mode === 'tun' ? t('state.mode.tun') : t('state.mode.proxy'));
+    // The switcher is the single place to read and change the mode; no
+    // passive pill duplicates it.
+    segmentedSet(modeSwitch, (state.settings && state.settings.tunMode) ? 'tun' : 'proxy');
+    renderModeHint();
     transportPill.hidden = st.state !== 'connected' || !st.transport;
     if (!transportPill.hidden) {
       // The pill used to print the machine token ("h2") while Settings said
@@ -490,9 +711,11 @@ export function createHome(app) {
     }
     // The row carries the toggle, so it stays while the toggle is on
     // screen.
-    top.hidden = bypass.hidden && modePill.hidden && transportPill.hidden && tilesBtn.hidden;
+    top.hidden = bypass.hidden && transportPill.hidden && tilesBtn.hidden;
 
     updateLocationChip(st, state.settings, state.locations);
+    updateProtection(st, state.settings || {});
+    updateHistory(st);
 
     // exit IP
     const ip = st.exitIp || '';

@@ -14,12 +14,35 @@ export function createSettings(app) {
   const inner = h('div', { class: 'view-inner' });
   const col = h('div', { class: 'settings-col' });
 
-  const head = h('div', { class: 'view-head' }, [
+  const settingsSearch = h('input', {
+    class: 'input settings-search',
+    type: 'search',
+    placeholder: t('settings.search'),
+    'aria-label': t('settings.search'),
+  });
+  const head = h('div', { class: 'view-head settings-head' }, [
     h('div', {}, [
       h('h1', { class: 'view-title', text: t('settings.title') }),
       h('p', { class: 'view-sub', text: t('settings.sub') }),
     ]),
+    settingsSearch,
   ]);
+
+  settingsSearch.addEventListener('input', () => {
+    const q = settingsSearch.value.trim().toLowerCase();
+    const groups = col.querySelectorAll('.card.group');
+    for (const group of groups) {
+      let shown = 0;
+      for (const setting of group.querySelectorAll('.setting')) {
+        const match = !q || (setting.dataset.search || '').includes(q);
+        setting.hidden = !match;
+        if (match) shown += 1;
+      }
+      const headEl = group.querySelector('.group-head');
+      if (headEl) headEl.hidden = shown === 0;
+      group.hidden = shown === 0;
+    }
+  });
 
   // One polite live region for the whole view: "Saved" is announced once,
   // not per control, and the visible chip is the per-row confirmation.
@@ -53,6 +76,7 @@ export function createSettings(app) {
     }
     const ctl = h('div', { class: 'setting-control' }, [control]);
     const el = h('div', { class: 'setting' + (disabled ? ' is-disabled' : '') }, [main, ctl]);
+    el.dataset.search = (label + ' ' + (desc || '')).toLowerCase();
     if (note) el.append(note);
     // A row can carry a live hint under its description: the port rows
     // need to say that a change only takes effect on the next connection.
@@ -149,32 +173,8 @@ export function createSettings(app) {
     onChange: (v) => save({ killSwitch: v }, 'killSwitch', revertSwitch(killSwitch, !v)),
   });
 
-  const tunMode = segmented({
-    label: t('settings.tunMode'),
-    value: 'proxy',
-    options: [['proxy', t('settings.proxy')], ['tun', t('settings.tun')]],
-    onChange: async (v) => {
-      const ok = await save({ tunMode: v === 'tun' }, 'tunMode', () => segmentedSet(tunMode, v === 'tun' ? 'proxy' : 'tun'));
-      if (ok) renderNotices();
-    },
-  });
-
-  const tunNotice = h('div', { class: 'setting-notice', hidden: true }, [
-    h('div', {}, [
-      h('div', { class: 'label', text: t('settings.tunNotice.title') }),
-      h('div', { class: 'desc', text: t('settings.tunNotice.text') }),
-    ]),
-  ]);
-  const elevateBtn = button({
-    label: t('settings.tunNotice.action'),
-    variant: 'primary',
-    size: 'sm',
-    onClick: async () => {
-      elevateBtn.disabled = true;
-      try { await app.elevate(); } catch { elevateBtn.disabled = false; }
-    },
-  });
-  tunNotice.append(elevateBtn);
+  // The proxy / TUN switcher lives on the Home view now: it is a choice you
+  // make before connecting, next to the Connect button.
 
   const connectionGroup = h('div', { class: 'card group' }, [
     h('div', { class: 'group-head' }, [
@@ -183,8 +183,6 @@ export function createSettings(app) {
     ]),
     h('div', { class: 'group-body' }, [
       row({ key: 'transport', label: t('settings.transport'), desc: t('settings.transportDesc'), control: transport }),
-      row({ key: 'tunMode', label: t('settings.tunMode'), desc: t('settings.tunModeDesc'), control: tunMode }),
-      tunNotice,
       row({ key: 'verifyExit', label: t('settings.verifyExit'), desc: t('settings.verifyExitDesc'), control: verifyExit }),
       row({ key: 'autoConnect', label: t('settings.autoConnect'), desc: t('settings.autoConnectDesc'), control: autoConnect }),
       row({
@@ -408,18 +406,33 @@ export function createSettings(app) {
 
   /* ---------------- appearance ---------------- */
 
-  const theme = segmented({
-    label: t('settings.theme'),
-    value: 'system',
-    options: [['system', t('settings.system')], ['light', t('settings.light')], ['dark', t('settings.dark')]],
-    // The theme is set by the shell, which paints it with a reveal. The
-    // row still confirms the save, like every other row in the panel.
-    onChange: async (v) => {
+  // Appearance is a visual decision, so the theme picker uses three small
+  // previews instead of a text segmented control.
+  const themeCards = h('div', { class: 'theme-cards', role: 'group', 'aria-label': t('settings.theme') });
+  const themeButtons = {};
+  const setThemeCards = (value) => {
+    for (const [name, btn] of Object.entries(themeButtons)) {
+      btn.setAttribute('aria-pressed', String(name === value));
+    }
+  };
+  for (const [value, label] of [
+    ['system', t('settings.system')],
+    ['light', t('settings.light')],
+    ['dark', t('settings.dark')],
+  ]) {
+    const card = h('button', { class: 'theme-card', type: 'button', 'aria-pressed': 'false', 'data-value': value }, [
+      h('span', { class: 'theme-preview ' + value, 'aria-hidden': 'true' }, [h('i'), h('i'), h('i')]),
+      h('span', { class: 'theme-label', text: label }),
+    ]);
+    card.addEventListener('click', async () => {
       const before = (app.settings() || {}).theme || 'system';
-      const ok = await save({ theme: v }, 'theme', () => segmentedSet(theme, before));
-      if (ok) app.setTheme(v);
-    },
-  });
+      if (value === before) return;
+      const ok = await save({ theme: value }, 'theme', () => setThemeCards(before));
+      if (ok) app.setTheme(value);
+    });
+    themeButtons[value] = card;
+    themeCards.append(card);
+  }
 
   // The language names are written the way each language writes itself,
   // so the control can be read by someone who does not read the current
@@ -437,7 +450,7 @@ export function createSettings(app) {
       h('span', { class: 'group-title', text: t('settings.group.appearance') }),
     ]),
     h('div', { class: 'group-body' }, [
-      row({ key: 'theme', label: t('settings.theme'), desc: t('settings.themeDesc'), control: theme }),
+      row({ key: 'theme', label: t('settings.theme'), desc: t('settings.themeDesc'), control: themeCards }),
       row({ key: 'language', label: t('settings.language'), control: language }),
     ]),
   ]);
@@ -624,22 +637,71 @@ export function createSettings(app) {
       toast(ok ? t('settings.diagnosticsCopied') : t('logs.copyFailed'), { kind: ok ? 'ok' : 'error' });
     },
   });
-  const versionActions = h('div', { class: 'version-actions' }, [aboutBtn, diagBtn]);
+  const welcomeBtn = button({
+    label: t('settings.replayWelcome'),
+    variant: 'ghost',
+    size: 'sm',
+    onClick: () => app.openOnboarding(),
+  });
+  const versionActions = h('div', { class: 'version-actions' }, [aboutBtn, diagBtn, welcomeBtn]);
   const versionRow = h('div', { class: 'card version-row' }, [versionMeta, versionActions]);
 
+  // A sticky index on the inline-start, with scroll-spy below. Built after
+  // every section exists so it can point at them.
+  const sectionIndex = h('nav', { class: 'settings-index', 'aria-label': t('settings.sections') });
+  const sections = [
+    [connectionGroup, 'settings.group.connection'],
+    [bypassGroup, 'settings.group.bypass'],
+    [windowsGroup, 'settings.group.windows'],
+    [appearanceGroup, 'settings.group.appearance'],
+    [advancedGroup, 'settings.group.advanced'],
+    [accountGroup, 'settings.group.account'],
+    [versionRow, 'settings.group.about'],
+  ];
+  const indexButtons = [];
+  for (const [group, key] of sections) {
+    group.id = 'section-' + key.replace(/\./g, '-');
+    const link = h('button', {
+      class: 'settings-index-item',
+      type: 'button',
+      text: t(key),
+    });
+    link.addEventListener('click', () => group.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+    indexButtons.push(link);
+    sectionIndex.append(link);
+  }
+  indexButtons.forEach((b, i) => {
+    b.classList.toggle('is-active', i === 0);
+    b.setAttribute('aria-current', i === 0 ? 'true' : 'false');
+  });
+
   col.append(head, live, connectionGroup, bypassGroup, windowsGroup, appearanceGroup, advancedGroup, accountGroup, versionRow);
-  inner.append(col);
+  inner.append(h('div', { class: 'settings-layout' }, [sectionIndex, col]));
   root.append(inner);
+
+  // Scroll-spy on the view itself (it is the scroll container). Highlight the
+  // section whose top is nearest the top of the viewport.
+  let spyTick = 0;
+  root.addEventListener('scroll', () => {
+    if (spyTick) return;
+    spyTick = requestAnimationFrame(() => {
+      spyTick = 0;
+      let active = 0;
+      for (let i = 0; i < sections.length; i += 1) {
+        if (sections[i][0].getBoundingClientRect().top <= root.getBoundingClientRect().top + 120) active = i;
+      }
+      indexButtons.forEach((b, i) => {
+        b.classList.toggle('is-active', i === active);
+        b.setAttribute('aria-current', i === active ? 'true' : 'false');
+      });
+    });
+  }, { passive: true });
 
   /* ---------------- render ---------------- */
 
   function renderNotices() {
     const cfg = app.settings() || {};
     const st = app.state();
-    const elevated = !!(st && st.elevated);
-    const needsAdmin = !!cfg.tunMode && !elevated;
-    tunNotice.hidden = !needsAdmin;
-    elevateBtn.disabled = !needsAdmin;
     verboseNotice.hidden = !cfg.verboseLogs;
 
     const proxyDisabled = !!cfg.tunMode;
@@ -724,8 +786,7 @@ export function createSettings(app) {
     lastSig = sig;
 
     segmentedSet(transport, cfg.transport || 'auto');
-    segmentedSet(tunMode, cfg.tunMode ? 'tun' : 'proxy');
-    segmentedSet(theme, cfg.theme || 'system');
+    setThemeCards(cfg.theme || 'system');
     segmentedSet(language, cfg.language || 'en');
 
     verifyExit.setAttribute('aria-checked', String(!!cfg.verifyExit));

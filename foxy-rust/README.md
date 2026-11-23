@@ -6,6 +6,10 @@ core.
 Unofficial client for the free 50 GB/month VPN allowance included with a
 Firefox account. Not affiliated with, endorsed by, or supported by Mozilla.
 
+For a deep architectural walkthrough — every crate, screen, shell, and design
+decision — see **[DESIGN.md](DESIGN.md)**. Development status and remaining work
+are tracked in [ROADMAP.md](ROADMAP.md).
+
 ## Layout
 
 ```

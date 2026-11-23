@@ -1,111 +1,127 @@
 /* ============================================================
-   Ember — design tokens
-   Dark is the default look. Light is the same structure on
-   warm paper. Every colour outside this file is a bug.
-   Contrast verified against WCAG 2.1; see the note on
-   --border-strong and --focus-ring for the two values that
-   had to move to reach SC 1.4.11.
+   Ember at dusk — design tokens
+
+   A fox, a tunnel and an ember. The app lives at night: violet-ink
+   surfaces with one glowing ember at the centre. Colour is meaning:
+   ember = brand/action, mint = protected, amber = caution, red =
+   blocked/failed, violet = ambient depth. Never decorative.
+
+   Contrast ratios below are measured against the surface named in
+   the comment (WCAG 2.1 relative luminance). Body text >= 4.5:1,
+   large text and UI edges >= 3:1. Text-safe variants are used where
+   the pure brand hue would fall short on light surfaces.
+
+   Token names from v1 are kept as aliases so existing views keep
+   working while the redesign rolls out. New names are prefixed by
+   role (bg-, ember-, orb-, fs-, z-).
    ============================================================ */
 
 :root {
   color-scheme: dark;
 
-  /* surfaces */
-  --bg: #0E0C0B;
-  --surface-1: #161311;
-  --surface-2: #1E1A17;
-  --surface-3: #272220;
-  --surface-veil: rgba(22, 19, 17, .72);
+  /* ---- surfaces: violet-tinted ink, four elevations ---- */
+  --bg-0: #09080F;
+  --bg: #0D0B15;
+  --surface-1: #141120;
+  --surface-2: #1B1729;
+  --surface-3: #241F37;
+  --surface-glass: rgb(20 17 32 / .62);
+  --surface-veil: rgb(9 8 15 / .72);
 
-  --border: rgba(255, 255, 255, .07);
-  /* 3.12:1 against --surface-2, so a text field's edge is
-     identifiable without relying on the fill. The previous .12
-     gave 1.42:1, which is a decorative hairline at best. */
-  --border-strong: rgba(255, 255, 255, .34);
+  /* ---- borders ---- */
+  --border: rgb(255 255 255 / .07);
+  --border-strong: rgb(255 255 255 / .34);        /* 3.1:1 on surface-2 */
+  --hairline-top: rgb(255 255 255 / .09);
 
-  /* text */
-  --text: #F5EFEB;
-  --text-2: #B8ABA3;
-  --text-3: #978A83; /* >= 4.5:1 on bg and all three surfaces */
-  /* Used when the user asks for more contrast. */
-  --text-3-strong: #C0B3AB;
+  /* ---- text ---- */
+  --text: #F5F2FC;                                  /* 17.65:1 on bg */
+  --text-2: #BDB7D2;                                /* 10.10:1 on bg */
+  --text-3: #8F89A8;                                /* 5.58:1 on surface-1 */
+  --text-3-strong: #A39DBA;                         /* 7.15:1 on surface-1 */
 
-  /* brand + semantics */
-  --accent: #FF7A3D;
-  --accent-hover: #FF8A52;
-  --accent-press: #F06A2C;
+  /* ---- brand: ember ---- */
+  --ember: #FF7A3D;                                 /* 7.53:1 on bg */
+  --ember-strong: #FF9560;                          /* 9.03:1 on bg */
+  --ember-deep: #E5581A;
+  --ember-soft: rgb(255 122 61 / .14);
+  --ember-line: rgb(255 122 61 / .38);
+  --flare: #FFB454;
+  --grad-ember: linear-gradient(135deg, #FF6A2B 0%, #FF9A45 55%, #FFC066 100%);
+
+  /* aliases used by existing views/components */
+  --accent: var(--ember);
+  --accent-hover: var(--ember-strong);
+  --accent-press: var(--ember-deep);
   --accent-ink: #1A0C05;
-  --accent-text: #FF9A66;
-  /* Used for indicators — borders, arcs, selection bars — where the
-     colour has to be readable as a shape and not as a tint. */
-  --accent-strong: #FF7A3D;
-  --accent-soft: rgba(255, 122, 61, .14);
-  --accent-line: rgba(255, 122, 61, .32);
-  --accent-grad-start: #FF8A52;
-  --accent-grad-end: #F06A2C;
+  --accent-text: var(--ember-strong);
+  --accent-strong: var(--ember);
+  --accent-soft: var(--ember-soft);
+  --accent-line: var(--ember-line);
+  --accent-grad-start: #FF6A2B;
+  --accent-grad-end: #FF9A45;
   --on-accent: #FFFFFF;
 
-  /* The download series used to be --text-3, i.e. the same grey as the
-     card chrome, and vanished into it. Cool blue separates the two lines
-     by hue as well as by position: 10.3:1 on --surface-1. */
-  --chart-down: #7CC7FF;
-  /* Allowance ring: a quiet track, and an arc whose two ends keep enough
-     contrast to be read as a shape (start 8.0:1, end 6.1:1 on surface-1). */
-  --ring-track: rgba(245, 239, 235, .10);
-  --ring-start: #FFA06B;
-  --ring-end: #FF5A1F;
+  /* ---- depth accent: dusk violet ---- */
+  --violet: #8F7CFF;                                /* 6.04:1 on bg */
+  --violet-soft: rgb(143 124 255 / .16);
+  --grad-dusk: radial-gradient(120% 90% at 50% 0%, rgb(143 124 255 / .18), transparent 60%);
 
-  --ok: #3DDC97;
-  --ok-soft: rgba(61, 220, 151, .12);
-  --ok-line: rgba(61, 220, 151, .34);
-  --warn: #FFC857;
-  --warn-soft: rgba(255, 200, 87, .12);
-  --warn-line: rgba(255, 200, 87, .34);
-  --danger: #FF7B72;
-  --danger-soft: rgba(255, 123, 114, .12);
-  --danger-line: rgba(255, 123, 114, .34);
+  /* ---- semantic ---- */
+  --ok: #34E3B0;                                    /* 11.86:1 on bg */
+  --ok-soft: rgb(52 227 176 / .14);
+  --ok-line: rgb(52 227 176 / .40);
+  --warn: #FFC247;                                  /* 12.14:1 on bg */
+  --warn-soft: rgb(255 194 71 / .14);
+  --warn-line: rgb(255 194 71 / .40);
+  --danger: #FF5C70;                                /* 6.52:1 on bg */
+  --danger-soft: rgb(255 92 112 / .14);
+  --danger-line: rgb(255 92 112 / .42);
+  --info: #6EA8FF;
 
-  /* ambient orb tints */
-  --glow: rgba(255, 122, 61, .30);
-  --glow-soft: rgba(255, 122, 61, .10);
-  --warn-glow: rgba(255, 200, 87, .20);
-  --danger-glow: rgba(255, 123, 114, .18);
+  /* ---- data visualisation ---- */
+  --chart-up: var(--ember);
+  --chart-down: #7AB2FF;
+  --ring-ramp: #34E3B0, #FFC247, #FF5C70;
+  --ring-track: rgb(245 242 252 / .10);
+  --ring-start: #34E3B0;
+  --ring-end: #FFC247;
 
-  /* connected orb: the light is built from stops and a rim, not paint.
-     The light theme re-tunes these instead of adding literals. */
-  --orb-lit-1: rgba(255, 154, 102, .30);
-  --orb-lit-2: rgba(255, 122, 61, .10);
-  --orb-lit-3: rgba(255, 122, 61, .16);
-  --orb-rim: rgba(255, 122, 61, .55);
-  --orb-rim-in: rgba(255, 122, 61, .18);
-  --orb-halo: rgba(255, 122, 61, .30);
-  --orb-cast: rgba(0, 0, 0, .45);
-  --orb-glyph-glow: rgba(255, 122, 61, .55);
+  /* ---- orb layers ---- */
+  --orb-coal: #3A2230;
+  --orb-ember: #FF7A3D;
+  --orb-lit: #34E3B0;
+  --orb-halo-idle: rgb(255 122 61 / .10);
+  --orb-halo-ok: rgb(52 227 176 / .22);
+  --orb-halo-err: rgb(255 92 112 / .24);
 
-  /* the flag chip's hairline edge */
-  --chip-ring: rgba(255, 255, 255, .10);
-  --chip-cast: rgba(0, 0, 0, .25);
+  /* aliases for the current orb implementation */
+  --glow: rgb(255 122 61 / .30);
+  --glow-soft: var(--orb-halo-idle);
+  --warn-glow: rgb(255 194 71 / .20);
+  --danger-glow: rgb(255 92 112 / .18);
+  --orb-lit-1: rgb(52 227 176 / .30);
+  --orb-lit-2: rgb(143 124 255 / .14);
+  --orb-lit-3: rgb(52 227 176 / .16);
+  --orb-rim: rgb(52 227 176 / .55);
+  --orb-rim-in: rgb(52 227 176 / .18);
+  --orb-halo: var(--orb-halo-ok);
+  --orb-cast: rgb(0 0 0 / .45);
+  --orb-glyph-glow: rgb(52 227 176 / .55);
 
-  /* elevation */
-  --shadow-1: 0 1px 2px rgba(0, 0, 0, .35), 0 8px 24px rgba(0, 0, 0, .22);
-  --shadow-2: 0 10px 30px rgba(0, 0, 0, .38), 0 2px 8px rgba(0, 0, 0, .30);
-  --shadow-3: 0 30px 80px rgba(0, 0, 0, .55), 0 8px 24px rgba(0, 0, 0, .35);
-  --inner-top: inset 0 1px 0 rgba(255, 255, 255, .05);
+  /* ---- chips, focus, elevation ---- */
+  --chip-ring: rgb(255 255 255 / .10);
+  --chip-cast: rgb(0 0 0 / .25);
 
-  /* focus */
-  /* A single-colour ring cannot work on an accent fill: #FF7A3D is
-     too light for a light ring (1.24:1) and too dark for a white one
-     (2.59:1). The ring is therefore paired with a halo of the
-     opposite luminance, so one of the two always separates the
-     indicator from whatever it is drawn over. */
-  --focus-ring: var(--text);
+  --focus-ring: #A89BFF;
   --focus-halo: #000000;
-  /* The switch knob is white on an accent track, which is 2.59:1. The
-     knob's edge is what identifies it, so the edge is given a solid
-     dark ink: 7.5:1 against the track. */
   --knob-edge: #1A0C05;
 
-  /* avatar ramp — every entry is >= 4.5:1 with white text */
+  --shadow-1: 0 1px 2px rgb(0 0 0 / .35), 0 8px 24px rgb(0 0 0 / .22);
+  --shadow-2: 0 10px 30px rgb(42 20 70 / .45), 0 2px 8px rgb(0 0 0 / .30);
+  --shadow-3: 0 30px 80px rgb(30 12 55 / .60), 0 8px 24px rgb(0 0 0 / .35);
+  --inner-top: inset 0 1px 0 var(--hairline-top);
+
+  /* ---- avatar ramp (all >= 4.5:1 with white text) ---- */
   --avatar-1: #A63D2A;
   --avatar-2: #8A4B1F;
   --avatar-3: #7A5A12;
@@ -115,158 +131,187 @@
   --avatar-7: #5B3F8A;
   --avatar-8: #8A2F63;
 
-  /* type */
-  /* Vazirmatn is the bundled Persian face. Its unicode-range covers the
-     Arabic script only, so in the English locale it is never used and
-     never downloaded, and the Latin text keeps these faces. */
-  --font: "Vazirmatn", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  --font-mono: "Cascadia Mono", "Consolas", ui-monospace, monospace;
+  /* ---- typography ---- */
+  --font: "Geist", "Vazirmatn", "Segoe UI Variable Text", system-ui, sans-serif;
+  --font-display: "Bricolage Grotesque", "Vazirmatn", "Segoe UI Variable Display", system-ui, sans-serif;
+  --font-mono: "Geist Mono", "Cascadia Mono", ui-monospace, monospace;
 
-  --text-micro: 11px;
-  --text-micro-lh: 14px;
-  --text-caption: 12px;
-  --text-caption-lh: 16px;
-  --text-small: 13px;
-  --text-small-lh: 18px;
-  --text-body: 14px;
-  --text-body-lh: 20px;
-  --text-subtitle: 16px;
-  --text-subtitle-lh: 24px;
+  --fs-hero: 44px;      --fs-hero-lh: 1.05;
+  --fs-title: 28px;     --fs-title-lh: 1.15;
+  --fs-h2: 20px;        --fs-h2-lh: 1.3;
+  --fs-lg: 16px;        --fs-lg-lh: 1.45;
+  --fs-md: 14px;        --fs-md-lh: 1.5;
+  --fs-sm: 13px;        --fs-sm-lh: 1.45;
+  --fs-xs: 12px;        --fs-xs-lh: 1.4;
+  --fs-num: 32px;       --fs-num-lh: 1;
+
+  /* aliases for existing views */
+  --text-micro: var(--fs-xs);
+  --text-micro-lh: 17px;
+  --text-caption: var(--fs-xs);
+  --text-caption-lh: 17px;
+  --text-small: var(--fs-sm);
+  --text-small-lh: 19px;
+  --text-body: var(--fs-md);
+  --text-body-lh: 21px;
+  --text-subtitle: var(--fs-lg);
+  --text-subtitle-lh: 23px;
   --text-readout: 15px;
   --text-readout-lh: 22px;
-  --text-title: 20px;
-  --text-title-lh: 28px;
-  --text-headline: 28px;
+  --text-title: var(--fs-h2);
+  --text-title-lh: 26px;
+  --text-headline: var(--fs-title);
   --text-headline-lh: 34px;
   --text-display: 40px;
   --text-display-lh: 44px;
 
-  /* space */
-  --s-1: 4px;
-  --s-2: 8px;
-  --s-3: 12px;
-  --s-4: 16px;
-  --s-5: 20px;
-  --s-6: 24px;
-  --s-8: 32px;
-  --s-10: 40px;
-  --s-14: 56px;
+  /* ---- spacing ---- */
+  --s-1: 4px;  --s-2: 8px;  --s-3: 12px; --s-4: 16px; --s-5: 20px;
+  --s-6: 24px; --s-8: 32px; --s-10: 40px; --s-14: 56px;
 
-  /* radii */
-  --r-xs: 6px;
-  --r-sm: 10px;
-  --r-md: 14px;
-  --r-lg: 20px;
+  /* ---- radii: scale with element size ---- */
+  --r-xs: 6px;   /* chips, kbd */
+  --r-sm: 10px;  /* inputs, rows, buttons */
+  --r-md: 16px;  /* cards */
+  --r-lg: 24px;  /* hero stage, dialogs */
   --r-full: 999px;
 
-  /* window chrome */
-  --window-border: #4A423D;
-
-  /* layout */
-  --titlebar-h: 40px;
-  --rail-w: 208px;
-  --rail-w-compact: 76px;
-  --content-max: 1120px;
-  --orb-size: 208px;
-  --orb-core: 150px;
+  /* ---- layout ---- */
+  --window-border: #2A233C;
+  --titlebar-h: 44px;
+  --rail-w: 232px;
+  --rail-w-compact: 72px;
+  --content-max: 1180px;
+  --settings-max: 880px;
+  --orb-size: 232px;
+  --orb-core: 148px;
   --min-w: 760px;
   --min-h: 560px;
 
-  /* motion */
-  --dur-1: 80ms;
-  --dur-2: 140ms;
-  --dur-3: 220ms;
-  --dur-4: 360ms;
-  --dur-5: 700ms;
+  --z-rail: 10;
+  --z-banner: 20;
+  --z-popover: 40;
+  --z-modal: 50;
+  --z-toast: 60;
+  --z-palette: 70;
+
+  /* ---- motion ---- */
+  --dur-instant: 80ms;
+  --dur-fast: 140ms;
+  --dur-base: 220ms;
+  --dur-slow: 360ms;
+  --dur-hero: 700ms;
+  --dur-epic: 1100ms;
+  --dur-1: var(--dur-instant);
+  --dur-2: var(--dur-fast);
+  --dur-3: var(--dur-base);
+  --dur-4: var(--dur-slow);
+  --dur-5: var(--dur-hero);
+
   --ease-out: cubic-bezier(.22, 1, .36, 1);
   --ease-in-out: cubic-bezier(.65, 0, .35, 1);
-  --ease-spring: linear(0, .25 8%, .62 18%, .94 30%, 1.06 42%, 1.04 54%, .99 70%, 1);
+  --ease-emph: cubic-bezier(.2, 0, 0, 1);
+  --ease-spring: linear(0, .35 9%, .82 20%, 1.06 32%, 1.04 42%, .99 60%, 1);
 }
 
+/* ============================================================
+   Light theme — cool lavender-white, never cream.
+   Elevation comes from violet-tinted soft shadows, never black.
+   ============================================================ */
 [data-theme="light"] {
   color-scheme: light;
 
-  --bg: #FBF7F4;
+  --bg-0: #ECEAF5;
+  --bg: #F5F4FB;
   --surface-1: #FFFFFF;
-  --surface-2: #F1E7DF;
-  --surface-3: #EEE4DD;
-  --surface-veil: rgba(255, 255, 255, .78);
+  --surface-2: #F0EEF8;
+  --surface-3: #E7E4F3;
+  --surface-glass: rgb(255 255 255 / .70);
+  --surface-veil: rgb(236 234 245 / .78);
 
-  --border: rgba(40, 20, 10, .10);
-  /* 3.04:1 against --surface-2. On a light surface a border this dark
-     is the only way to reach 3:1 — the maths caps out below a mid
-     grey — so it is deliberately visible rather than a hairline. */
-  --border-strong: rgba(40, 20, 10, .48);
+  --border: rgb(24 20 48 / .09);
+  --border-strong: rgb(24 20 48 / .36);            /* ~3.0:1 on surface-2 */
+  --hairline-top: rgb(255 255 255 / .85);
 
-  --text: #1E1612;
-  --text-2: #5C4D46;
-  --text-3: #6F6058; /* 4.81:1 on surface-3 */
-  --text-3-strong: #4E413A;
+  --text: #1A1630;                                  /* 15.99:1 on bg */
+  --text-2: #4A4466;                                /* 8.32:1 on bg */
+  --text-3: #6B6585;                                /* 5.49:1 on white */
+  --text-3-strong: #4A4466;
 
-  --accent: #FF7A3D;
-  --accent-hover: #FF8A52;
-  --accent-press: #F06A2C;
-  --accent-ink: #1A0C05;
-  --accent-text: #B23A05; /* 4.79:1 on surface-3 */
-  /* #FF7A3D on white is only 2.59:1, so indicators use this instead. */
-  --accent-strong: #B23A05;
-  --accent-soft: rgba(255, 122, 61, .16);
-  --accent-line: rgba(255, 122, 61, .45);
-  --accent-grad-start: #FF8A52;
-  --accent-grad-end: #F06A2C;
+  --ember: #F26522;                                 /* 2.89:1 — fills only */
+  --ember-strong: #A83A00;                          /* 5.88:1 — text-safe */
+  --ember-deep: #8A2F00;
+  --ember-soft: rgb(242 101 34 / .12);
+  --ember-line: rgb(242 101 34 / .34);
+  --flare: #C2410C;
+  --grad-ember: linear-gradient(135deg, #E85414 0%, #F26522 55%, #FF8A45 100%);
+
+  --accent: var(--ember);
+  --accent-hover: #D95417;
+  --accent-press: var(--ember-deep);
+  --accent-ink: #FFFFFF;
+  --accent-text: var(--ember-strong);
+  --accent-strong: var(--ember-strong);             /* indicators use the text-safe hue */
+  --accent-soft: var(--ember-soft);
+  --accent-line: var(--ember-line);
+  --accent-grad-start: #E85414;
+  --accent-grad-end: #F26522;
   --on-accent: #FFFFFF;
 
-  --chart-down: #1C63A8; /* 6.2:1 on --surface-1 */
-  /* Both ends clear 4.5:1 on white, unlike the bright gradient tokens. */
-  --ring-track: rgba(30, 22, 18, .10);
-  --ring-start: #C2410C;
-  --ring-end: #9A2C00;
+  --violet: #5B45C4;                                /* 6.79:1 on white */
+  --violet-soft: rgb(107 85 232 / .12);
+  --grad-dusk: radial-gradient(120% 90% at 50% 0%, rgb(107 85 232 / .12), transparent 60%);
 
-  --ok: #0E7043; /* 4.91:1 on surface-3; the previous #0F7A4A was 4.30 */
-  --ok-soft: rgba(15, 122, 74, .10);
-  --ok-line: rgba(15, 122, 74, .28);
-  --warn: #8A5A00;
-  --warn-soft: rgba(138, 90, 0, .10);
-  --warn-line: rgba(138, 90, 0, .28);
-  --danger: #B3261E;
-  --danger-soft: rgba(179, 38, 30, .09);
-  --danger-line: rgba(179, 38, 30, .26);
+  --ok: #0B7D5D;                                    /* 5.11:1 on white */
+  --ok-soft: rgb(11 125 93 / .10);
+  --ok-line: rgb(11 125 93 / .32);
+  --warn: #8A5A00;                                  /* 5.93:1 on white */
+  --warn-soft: rgb(138 90 0 / .10);
+  --warn-line: rgb(138 90 0 / .30);
+  --danger: #B3261E;                                /* 6.54:1 on white */
+  --danger-soft: rgb(179 38 30 / .09);
+  --danger-line: rgb(179 38 30 / .28);
+  --info: #2F6FE0;
 
-  --glow: rgba(255, 122, 61, .26);
-  --glow-soft: rgba(255, 122, 61, .09);
-  --warn-glow: rgba(196, 138, 0, .16);
-  --danger-glow: rgba(179, 38, 30, .13);
+  --chart-up: #A83A00;
+  --chart-down: #2F6FE0;
+  --ring-start: #0B7D5D;
+  --ring-end: #8A5A00;
+  --ring-track: rgb(26 22 48 / .10);
 
-  /* The connected orb stays a lit surface, not a peach disc: a warm
-     highlight over the surface, a solid rim, and a soft cast. */
-  --orb-lit-1: rgba(255, 168, 122, .46);
-  --orb-lit-2: rgba(255, 122, 61, .10);
-  --orb-lit-3: rgba(255, 122, 61, .10);
-  --orb-rim: #E85F22;
-  --orb-rim-in: rgba(255, 255, 255, .88);
-  --orb-halo: rgba(255, 122, 61, .24);
-  --orb-cast: rgba(120, 60, 20, .16);
+  --orb-coal: #D9CFE4;
+  --orb-ember: #F26522;
+  --orb-lit: #0B7D5D;
+  --orb-halo-idle: rgb(242 101 34 / .10);
+  --orb-halo-ok: rgb(11 125 93 / .16);
+  --orb-halo-err: rgb(179 38 30 / .16);
+
+  --glow: rgb(242 101 34 / .22);
+  --glow-soft: var(--orb-halo-idle);
+  --warn-glow: rgb(138 90 0 / .14);
+  --danger-glow: rgb(179 38 30 / .12);
+  --orb-lit-1: rgb(11 125 93 / .20);
+  --orb-lit-2: rgb(107 85 232 / .10);
+  --orb-lit-3: rgb(11 125 93 / .12);
+  --orb-rim: #0B7D5D;
+  --orb-rim-in: rgb(255 255 255 / .90);
+  --orb-halo: var(--orb-halo-ok);
+  --orb-cast: rgb(90 60 140 / .16);
   --orb-glyph-glow: transparent;
 
-  --chip-ring: rgba(40, 20, 10, .14);
-  --chip-cast: rgba(40, 20, 10, .08);
+  --chip-ring: rgb(24 20 48 / .12);
+  --chip-cast: rgb(24 20 48 / .08);
 
-  --shadow-1: 0 1px 2px rgba(70, 30, 10, .05), 0 8px 24px rgba(70, 30, 10, .06);
-  --shadow-2: 0 12px 32px rgba(70, 30, 10, .12), 0 2px 8px rgba(70, 30, 10, .06);
-  --shadow-3: 0 30px 80px rgba(70, 30, 10, .18), 0 8px 24px rgba(70, 30, 10, .08);
-  --inner-top: inset 0 1px 0 rgba(255, 255, 255, .7);
-
-  --focus-ring: var(--text);
+  --focus-ring: #5B45C4;
   --focus-halo: #FFFFFF;
-  --knob-edge: #1E1612;
-  --window-border: #C9B4A6;
+  --knob-edge: #1A1630;
+  --window-border: #C9C2E0;
 
-  /* The warm core of the connected orb on a light surface. */
-  --orb-warm-1: #FFF6F0;
-  --orb-warm-2: #FFEDE2;
+  --shadow-1: 0 1px 2px rgb(60 40 110 / .05), 0 8px 24px rgb(60 40 110 / .06);
+  --shadow-2: 0 12px 32px rgb(60 40 110 / .12), 0 2px 8px rgb(60 40 110 / .06);
+  --shadow-3: 0 30px 80px rgb(60 40 110 / .18), 0 8px 24px rgb(60 40 110 / .08);
+  --inner-top: inset 0 1px 0 rgb(255 255 255 / .9);
 
-  /* The ramp reads muddy on warm paper, so it is deepened. Every entry
-     is still >= 4.5:1 with white text. */
   --avatar-1: #8E3122;
   --avatar-2: #6E3A15;
   --avatar-3: #5E460C;
@@ -277,8 +322,7 @@
   --avatar-8: #6B2449;
 }
 
-/* Compact rail below 860px. The default window is 1000px wide, so the
-   labelled rail is what the app actually shows on launch. */
+/* Compact rail below 860px; the 1000px default shows the labelled rail. */
 @media (max-width: 859px) {
   :root { --rail-w: var(--rail-w-compact); }
 }

@@ -16,6 +16,9 @@ import { createLocations } from './views/locations.js';
 import { createSettings } from './views/settings.js';
 import { createLogs } from './views/logs.js';
 import { openLogin as openLoginView } from './views/auth.js';
+import { openPalette, openShortcuts } from './palette.js';
+import { noteSessionStart, noteSessionEnd } from './history.js';
+import { maybeOnboard, openOnboarding } from './onboarding.js';
 
 // The native shell opens the page with ?native=1. The marker lets the
 // Windows 10 hairline and the WebView2-only behaviour stay out of a plain
@@ -280,6 +283,14 @@ function onState(state, prev) {
   // exactly like a healthy disconnected one.
   updateOffline(state);
   if (!state) return;
+  // Session history is device-local. Capture the connected -> disconnected
+  // transition so Home can show recent sessions while offline.
+  const wasState = prev && prev.status ? prev.status.state : null;
+  const nowState = state.status ? state.status.state : null;
+  if (nowState === 'connected' && wasState !== 'connected') noteSessionStart(state.status);
+  else if (wasState === 'connected' && (nowState === 'disconnected' || nowState === 'error')) {
+    noteSessionEnd(state.status);
+  }
   // The language can change outside the settings view — another window of
   // the app, or a hand-edited settings file — and the whole interface has
   // to follow it, including the direction the native title bar draws its
@@ -1235,11 +1246,45 @@ function openLogin({ add = false } = {}) {
   return openLoginView({ add, onOpenURL: openURL, endpoints });
 }
 
+/* ---------------- navigation rail collapse ---------------- */
+
+function applyRail(collapsed) {
+  document.body.classList.toggle('is-rail-collapsed', collapsed);
+  const btn = document.getElementById('railToggle');
+  if (btn) {
+    btn.setAttribute('aria-label', t(collapsed ? 'rail.expand' : 'rail.collapse'));
+    btn.setAttribute('title', t(collapsed ? 'rail.expandTitle' : 'rail.collapseTitle'));
+  }
+}
+
+function toggleRail() {
+  const next = !document.body.classList.contains('is-rail-collapsed');
+  applyRail(next);
+  try { localStorage.setItem('todnet.rail', next ? 'collapsed' : 'expanded'); } catch { /* private mode */ }
+}
+
 /* ---------------- keyboard ---------------- */
 
 document.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey;
+  // `?` opens shortcut help (with Shift it arrives as "?").
+  if (!mod && e.key === '?') {
+    const t = e.target;
+    if (t instanceof Element && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+    e.preventDefault();
+    openShortcuts(app);
+    return;
+  }
   if (!mod) return;
+  if (e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(app); return; }
+  if (e.key.toLowerCase() === 'b') { e.preventDefault(); toggleRail(); return; }
+  if (e.key.toLowerCase() === 'l') {
+    e.preventDefault();
+    if (activeView !== 'home') navigate('home');
+    requestAnimationFrame(() => document.getElementById('locChip')?.focus());
+    return;
+  }
+  if (e.key === '/') { e.preventDefault(); openShortcuts(app); return; }
   // Ctrl+1..4 are global view jumps, but they must not steal a keystroke
   // from a field the user is editing (a query would otherwise vanish with
   // the view). Ctrl+F still belongs to the app's search.
@@ -1301,6 +1346,9 @@ const app = {
   elevate,
   copyDiagnostics,
   openLogin,
+  openPalette: () => openPalette(app),
+  openShortcuts,
+  openOnboarding: () => openOnboarding(app, { force: true }),
   openAccountMenu,
   openURL,
   confirmSignOut,
@@ -1327,6 +1375,12 @@ async function boot() {
   document.documentElement.lang = getLocale();
   document.documentElement.dir = locale().dir;
   translateStatic();
+
+  // Navigation rail choice is device-local, like theme and language.
+  let storedRail = 'expanded';
+  try { storedRail = localStorage.getItem('todnet.rail') || 'expanded'; } catch { /* private mode */ }
+  applyRail(storedRail === 'collapsed');
+  document.getElementById('railToggle')?.addEventListener('click', toggleRail);
 
   // The window's own title bar. The native caption is gone, so the
   // minimise, maximise and close buttons are the interface's.
@@ -1508,6 +1562,9 @@ async function boot() {
     // The server's theme is the authority; the cached one is only what the
     // first frame was painted with.
     if (initial.settings && initial.settings.theme) paintTheme(initial.settings.theme);
+    // First-run onboarding, once the shell is ready and only for a signed-in
+    // user who has not seen it yet.
+    if (initial.user && initial.user.signedIn) maybeOnboard(app);
   }
   pushTrayNotice();
 }

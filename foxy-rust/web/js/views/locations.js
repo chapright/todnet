@@ -72,9 +72,20 @@ export function createLocations(app) {
     },
   });
 
-  const tools = h('div', { class: 'loc-tools' }, [searchWrap, filterSeg, h('span', { class: 'grow' }), countBadge, refreshBtn]);
+  let sort = 'region';
+  const sortSeg = segmented({
+    label: t('loc.sort'),
+    value: sort,
+    options: [['region', t('loc.sort.region')], ['fastest', t('loc.sort.fastest')], ['az', t('loc.sort.az')]],
+    onChange: (v) => { sort = v; segmentedSet(sortSeg, v); render(); },
+  });
+
+  const tools = h('div', { class: 'loc-tools' }, [
+    searchWrap, filterSeg, sortSeg, h('span', { class: 'grow' }), countBadge, refreshBtn,
+  ]);
+  const quick = h('div', { class: 'loc-quick' });
   const list = h('div', { id: 'locList' });
-  inner.append(head, tools, list);
+  inner.append(head, tools, quick, list);
   root.append(inner);
 
   let query = '';
@@ -115,8 +126,10 @@ export function createLocations(app) {
     const isSel = String(loc.countryCode || '').toUpperCase() === selectedCc;
     const isFav = favorites.includes(loc.countryCode);
     const name = displayName(loc);
+    const latencyTone = !loc.latencyMs ? '' :
+      loc.latencyMs < 60 ? ' is-fast' : loc.latencyMs <= 150 ? ' is-mid' : ' is-slow';
     const btn = h('button', {
-      class: 'loc-row',
+      class: 'loc-row' + latencyTone,
       type: 'button',
       'data-flip': key,
       'data-key': key,
@@ -200,6 +213,34 @@ export function createLocations(app) {
     return best;
   }
 
+  // Three one-click entry points above the full list. They are a shortcut,
+  // so they never replace the browsing list below.
+  function renderQuick(favorites, recent) {
+    if (mode !== 'ready' || !lastLocations) { quick.replaceChildren(); return; }
+    const all = lastLocations;
+    const pick = (loc, iconName, label) => {
+      const tile = h('button', { class: 'quick-tile', type: 'button' }, [
+        h('span', { class: 'quick-ico', trustedHtml: icon(iconName, { size: 18 }) }),
+        h('span', { class: 'quick-text' }, [
+          h('span', { class: 'quick-label', text: label }),
+          h('span', { class: 'quick-name', text: displayName(loc) }),
+        ]),
+      ]);
+      tile.addEventListener('click', () => app.selectLocation({ ...loc, cityCode: loc._edges > 1 ? '' : loc.cityCode }));
+      return tile;
+    };
+    const tiles = [];
+    const rec = all.find((l) => String(l.countryCode).toUpperCase() === 'REC');
+    const fastest = all
+      .filter((l) => l.countryCode !== 'REC' && l.latencyMs)
+      .sort((a, b) => a.latencyMs - b.latencyMs)[0];
+    const last = all.find((l) => l.countryCode === recent[0]);
+    if (rec) tiles.push(pick(rec, 'bolt', t('loc.recommended')));
+    if (fastest) tiles.push(pick(fastest, 'bolt', t('loc.quick.fastest')));
+    if (last) tiles.push(pick(last, 'refresh', t('loc.quick.last')));
+    quick.replaceChildren(...tiles);
+  }
+
   function render() {
     // The public locations endpoint is independent of the main state. The
     // view can therefore show its loading or error state even if the
@@ -215,6 +256,7 @@ export function createLocations(app) {
     const selectedCc = selected ? String(selected.countryCode || '').toUpperCase() : '';
 
     list.setAttribute('aria-busy', mode === 'loading' ? 'true' : 'false');
+    quick.replaceChildren();
     if (mode === 'loading') {
       list.replaceChildren(
         h('div', { class: 'loc-skeleton' }, Array.from({ length: 9 }, () => skeleton())),
@@ -288,6 +330,7 @@ export function createLocations(app) {
       }
     }
     const countries = [...byCountry.values()];
+    renderQuick(favorites, recent);
 
     const frag = document.createDocumentFragment();
     if (rec) {
@@ -326,6 +369,11 @@ export function createLocations(app) {
     }
 
     const best = bestLatency(countries);
+    if (sort === 'fastest') {
+      countries.sort((a, b) => (a.latencyMs || Number.POSITIVE_INFINITY) - (b.latencyMs || Number.POSITIVE_INFINITY));
+    } else if (sort === 'az') {
+      countries.sort((a, b) => displayName(a).localeCompare(displayName(b)));
+    }
     const groups = new Map();
     for (const loc of countries) {
       const region = REGION[String(loc.countryCode).toUpperCase()] || 'region.other';
@@ -334,10 +382,9 @@ export function createLocations(app) {
     }
     const ordered = [...groups.keys()].sort((a, b) => REGION_ORDER.indexOf(a) - REGION_ORDER.indexOf(b));
 
-    if (filter === 'recent') {
-      // "Recent" means the most recently used first. The region headings and
-      // the alphabetical order within them threw that away, and the country
-      // used last was the last thing in the list.
+    if (filter === 'recent' || sort !== 'region') {
+      // Recent order and explicit sorts are flat lists: region headings would
+      // throw the chosen order away.
       frag.append(h('div', { class: 'loc-group' }, [
         h('div', { class: 'loc-grid' }, countries.map((loc) => row(loc, selectedCc, favorites, best))),
       ]));

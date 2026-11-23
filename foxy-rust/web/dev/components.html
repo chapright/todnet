@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Todnet — component gallery</title>
+<link rel="stylesheet" href="../css/fonts.css">
+<link rel="stylesheet" href="../css/tokens.css">
+<link rel="stylesheet" href="../css/base.css">
+<link rel="stylesheet" href="../css/components.css">
+<link rel="stylesheet" href="../css/views.css">
+<link rel="stylesheet" href="../css/direction.css">
+<style>
+  body { overflow: auto; height: auto; padding: 32px; background: var(--bg-0); background-image: var(--grad-dusk); }
+  .gallery { max-width: 1180px; margin: 0 auto; display: grid; gap: 24px; }
+  .gallery-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .gallery-head h1 { font-family: var(--font-display); font-size: var(--fs-title); margin: 0; }
+  .gallery section.card { padding: 24px; display: grid; gap: 14px; }
+  .gallery h2 { font-family: var(--font-display); font-size: var(--fs-h2); margin: 0; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+  .swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+  .swatch { padding: 10px; border: 1px solid var(--border); border-radius: var(--r-sm); font-size: var(--fs-xs); }
+  .swatch i { display: block; height: 26px; border-radius: var(--r-xs); margin-bottom: 6px; }
+  .note { color: var(--text-3); font-size: var(--fs-sm); }
+</style>
+</head>
+<body>
+<div class="gallery">
+  <div class="gallery-head">
+    <h1>Component gallery</h1>
+    <span class="chip">Ember at dusk</span>
+    <button class="btn secondary sm" id="theme">Toggle theme</button>
+    <button class="btn secondary sm" id="dir">Toggle direction</button>
+    <span class="note">Not linked from the app. Embedded in debug builds only.</span>
+  </div>
+
+  <section class="card">
+    <h2>Buttons</h2>
+    <div class="row">
+      <button class="btn primary lg">Connect</button>
+      <button class="btn secondary">Cancel</button>
+      <button class="btn ghost">Not now</button>
+      <button class="btn danger">Sign out</button>
+      <button class="btn primary lg" disabled>Disabled</button>
+      <button class="btn primary lg loading">Loading</button>
+      <button class="icon-btn" aria-label="Refresh"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/></svg></button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Switches &amp; segmented</h2>
+    <div class="row">
+      <button class="switch" role="switch" aria-checked="true" aria-label="On"><span class="switch-knob"></span></button>
+      <button class="switch" role="switch" aria-checked="false" aria-label="Off"><span class="switch-knob"></span></button>
+      <div class="seg" role="group" aria-label="Example"><span class="seg-thumb"></span><button aria-pressed="true" data-value="a">System proxy</button><button aria-pressed="false" data-value="b">Full tunnel</button></div>
+      <div class="seg" role="group" aria-label="Theme"><span class="seg-thumb"></span><button aria-pressed="true">System</button><button aria-pressed="false">Light</button><button aria-pressed="false">Dark</button></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Inputs, chips, badges</h2>
+    <div class="row" style="max-width:420px">
+      <div class="input-wrap"><input class="input" placeholder="Search countries" value=""><span>⌕</span></div>
+      <input class="input num" value="1080" aria-label="Port">
+    </div>
+    <div class="row">
+      <span class="chip tone-ok"><span class="dot"></span>Connected</span>
+      <span class="chip tone-busy"><span class="dot"></span>Connecting</span>
+      <span class="chip tone-error"><span class="dot"></span>Blocked</span>
+      <span class="badge warn">Risk</span>
+      <span class="badge">Info</span>
+      <kbd>Ctrl</kbd><kbd>K</kbd>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Banners &amp; toasts</h2>
+    <div class="banner error"><span class="banner-icon">!</span><div class="banner-body"><div class="banner-title">Traffic is blocked</div><div class="banner-text">Reconnect or disconnect to restore access.</div><div class="banner-actions"><button class="btn secondary sm">Reconnect</button></div></div></div>
+    <div class="banner warn"><span class="banner-icon">!</span><div class="banner-body"><div class="banner-title">IPv6 is not protected</div><div class="banner-text">This tunnel carries IPv4 only.</div></div></div>
+    <div class="toast" style="position:static"><span class="toast-icon">✓</span><span class="toast-text">Settings saved</span></div>
+  </section>
+
+  <section class="card">
+    <h2>Colour roles</h2>
+    <div class="swatches">
+      <div class="swatch"><i style="background:var(--surface-1)"></i>surface-1</div>
+      <div class="swatch"><i style="background:var(--surface-2)"></i>surface-2</div>
+      <div class="swatch"><i style="background:var(--surface-3)"></i>surface-3</div>
+      <div class="swatch"><i style="background:var(--ember)"></i>ember</div>
+      <div class="swatch"><i style="background:var(--violet)"></i>violet</div>
+      <div class="swatch"><i style="background:var(--ok)"></i>ok / protected</div>
+      <div class="swatch"><i style="background:var(--warn)"></i>warn</div>
+      <div class="swatch"><i style="background:var(--danger)"></i>danger</div>
+    </div>
+  </section>
+</div>
+<script>
+  document.getElementById('theme').addEventListener('click', () => {
+    const root = document.documentElement;
+    root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+  });
+  document.getElementById('dir').addEventListener('click', () => {
+    const root = document.documentElement;
+    const rtl = root.dir === 'rtl';
+    root.dir = rtl ? 'ltr' : 'rtl';
+    root.lang = rtl ? 'en' : 'fa';
+  });
+</script>
+</body>
+</html>

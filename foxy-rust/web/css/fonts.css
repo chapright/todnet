@@ -1,17 +1,48 @@
 /* ============================================================
-   Ember — bundled fonts
-   The interface ships with one font of its own: Vazirmatn, the
-   modern Persian UI typeface. It is bundled rather than fetched,
-   because the app has no network dependency for its own chrome
-   and the content security policy only allows its own files.
+   Ember at dusk — bundled fonts
 
-   The unicode-range is the point of the whole file. Vazirmatn
-   covers the Arabic script, and only the Arabic script: a Latin
-   letter, a digit or a unit falls through to the system font, so
-   TUN, HTTP/2 and an IP address keep the same shapes they have
-   in English. It also means the browser never downloads the font
-   at all in the English locale.
+   All fonts are SIL OFL and self-hosted so the app makes no network
+   request for its own chrome (the CSP also forbids it).
+
+   Geist (variable) covers Latin UI text, Bricolage Grotesque covers
+   Latin display text (status headline, large numbers, page titles),
+   Geist Mono covers IPs/logs/ports/codes, and Vazirmatn covers every
+   Arabic-script glyph. unicode-range makes each script come from the
+   right family and keeps Latin technical terms consistent in Persian.
    ============================================================ */
+
+@font-face {
+  font-family: "Geist";
+  src: url("../fonts/Geist-Variable.woff2") format("woff2");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
+    U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+    U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Bricolage Grotesque";
+  src: url("../fonts/BricolageGrotesque-Variable.woff2") format("woff2");
+  font-weight: 600 800;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
+    U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+    U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Geist Mono";
+  src: url("../fonts/GeistMono-Variable.woff2") format("woff2");
+  font-weight: 400 600;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
+    U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+    U+2212, U+2215, U+FEFF, U+FFFD;
+}
 
 @font-face {
   font-family: "Vazirmatn";
@@ -19,16 +50,19 @@
   font-weight: 100 900;
   font-style: normal;
   font-display: swap;
+  /* Arabic script only. Latin letters, digits and units fall through to
+     Geist/Geist Mono so TUN, HTTP/2 and IPs keep the same shapes in both
+     locales. */
   unicode-range:
-    U+0600-06FF,   /* Arabic: the Persian letters */
-    U+0750-077F,   /* Arabic Supplement */
-    U+0870-088E,   /* Arabic Extended-B */
-    U+08A0-08FF,   /* Arabic Extended-A */
-    U+200C-200E,   /* zero width non-joiner, joiner, left-to-right mark */
-    U+2010-2011,   /* the hyphens Persian text uses */
-    U+204F,        /* minus sign */
-    U+2E41,        /* a rare symbol */
-    U+FB50-FDFF,   /* Arabic Presentation Forms-A */
-    U+FDFC,        /* the ligature used in some Persian text */
-    U+FE70-FEFF;   /* Arabic Presentation Forms-B */
+    U+0600-06FF,
+    U+0750-077F,
+    U+0870-088E,
+    U+08A0-08FF,
+    U+200C-200E,
+    U+2010-2011,
+    U+204F,
+    U+2E41,
+    U+FB50-FDFF,
+    U+FDFC,
+    U+FE70-FEFF;
 }

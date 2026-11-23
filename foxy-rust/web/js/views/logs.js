@@ -48,6 +48,24 @@ export function createLogs(app) {
     },
   });
 
+  // Live counts turn the level filter into a small dashboard: you can see
+  // that there were warnings without opening the filter.
+  const levelButtons = Array.from(levelSeg.querySelectorAll('button'));
+  const levelValues = ['ALL', 'INFO', 'DEBUG', 'WARN', 'ERROR'];
+  const levelBase = levelButtons.map((b) => b.textContent);
+  function updateCounts() {
+    for (let i = 0; i < levelButtons.length; i += 1) {
+      const value = levelValues[i];
+      const n = value === 'ALL'
+        ? records.length
+        : records.filter((r) => String(r.entry.level).toUpperCase() === value).length;
+      levelButtons[i].textContent = n ? `${levelBase[i]} ${n}` : levelBase[i];
+    }
+  }
+
+  const lastUpdated = h('span', { class: 'logs-updated t-caption t-3', text: '' });
+  head.firstElementChild.append(lastUpdated);
+
   const search = h('input', {
     class: 'input',
     type: 'search',
@@ -223,6 +241,7 @@ export function createLogs(app) {
   function rebuild() {
     panel.replaceChildren();
     lineEls = [];
+    updateCounts();
     const list = visible();
     if (!list.length) {
       const empty = emptyState({
@@ -249,6 +268,8 @@ export function createLogs(app) {
     // Drop the empty state if it is showing.
     const empty = panel.querySelector('.empty');
     if (empty) panel.replaceChildren();
+    updateCounts();
+    lastUpdated.textContent = `${t('logs.updated')} ${fmtTime(Date.now())}`;
     for (const rec of filtered) {
       const el = makeLine(rec);
       lineEls.push(el);
