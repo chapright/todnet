@@ -1532,11 +1532,17 @@ truth for the target UI. Work completed so far:
   strip on disconnected Home); three-step first-run onboarding
   (`web/js/onboarding.js`, `todnet.onboarded`, replayable from Settings → About).
 
-- **Phase 9 (partial):** single-column layout below 760 px (rail becomes a bottom
+- **Phase 9 (hardening):** single-column layout below 760 px (rail becomes a bottom
   tab bar, Home stacks stage then cards); reduced-motion keeps transitions at
   120 ms and removes blur, with an explicit `.reduce-effects` escape hatch;
   forced-colors support extended to all new elements; performance budget and
-  measurement procedure recorded in `docs/design/PERF.md`.
+  measurement procedure recorded in `docs/design/PERF.md`. A user-facing
+  System / Full / Reduced motion preference now maps to the same JS short-circuit
+  and a `:root.motion-reduced` CSS mirror; high-contrast mode removes grain and
+  glass transparency; forced-colors keeps every new control, focus ring and
+  status chip visible. Regression tests assert both locale tables are complete,
+  CSS uses logical directional properties, storage keys stay in the `todnet.`
+  namespace, and the accessibility media fallbacks remain present.
 
 - **Final visual polish:** connect choreography (white-hot flash, shockwave ring,
   drawn check), area sparkline with smooth Catmull-Rom path, gradient fill and a

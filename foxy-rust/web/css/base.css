@@ -402,6 +402,20 @@ body.is-signed-out .app { grid-template-columns: minmax(0, 1fr); }
     --border-strong: rgba(40, 20, 10, .72);
     --text-3: var(--text-3-strong);
   }
+  /* No grain and no see-through glass when the user asks for more contrast. */
+  .card.stage::after, .card.stage::before,
+  .rail::after, .orb-wrap::after, .loc-header::after { display: none !important; }
+  .titlebar, .modal, .popover, .toast, .rail, .route-pill, .loc-tools,
+  .banner, .settings-index, .card, .home-history {
+    backdrop-filter: none !important;
+    background: var(--surface-1) !important;
+  }
+  :root:not([data-theme="light"]) .card.stage {
+    background: var(--surface-1) !important;
+  }
+  .theme-preview, .onboard-mode, .onboard-location,
+  .loc-group-title, .bypass-list, .loc-switch,
+  .settings-index-item, .kbd { border-color: var(--border-strong) !important; }
 }
 
 /* ---------- forced colors (W-08) ---------- */
@@ -456,7 +470,18 @@ body.is-signed-out .app { grid-template-columns: minmax(0, 1fr); }
   .palette-item.is-active,
   .quick-tile:hover { background: Highlight !important; color: HighlightText !important; }
   .banner { border-inline-start: 3px solid CanvasText !important; }
-  .history-row, .quick-tile, .theme-card, .palette-item { border: 1px solid CanvasText !important; }
+  .history-row, .quick-tile, .theme-card, .palette-item,
+  .onboard-location, .loc-group-title, .bypass-list, .loc-switch,
+  .settings-index-item, .kbd, .log-line, .code-boxes input {
+    border: 1px solid CanvasText !important;
+  }
+  .onboard-location[aria-pressed="true"],
+  .loc-group-title[aria-expanded="false"],
+  .log-msg mark, .code-success { forced-color-adjust: none; }
+  .onboard-location[aria-pressed="true"] { background: Highlight !important; color: HighlightText !important; }
+  .code-success { color: Highlight !important; }
+  /* The focus ring must stay visible even on ember-coloured buttons. */
+  :focus-visible { outline: 2px solid Highlight !important; outline-offset: 2px !important; }
 }
 
 /* ---------- print (diagnostics only, just in case) ---------- */

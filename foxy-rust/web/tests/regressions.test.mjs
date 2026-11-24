@@ -102,6 +102,44 @@ test('every literal translation key exists in both locales', () => {
   assert.deepEqual(missing, [], 'keys missing from a locale table');
 });
 
+test('accessibility media fallbacks are present', () => {
+  const base = source('css/base.css');
+  assert.match(base, /@media \(prefers-reduced-motion: reduce\)/);
+  assert.match(base, /:root\.motion-reduced/);
+  assert.match(base, /@media \(prefers-contrast: more\)/);
+  assert.match(base, /@media \(forced-colors: active\)/);
+  assert.match(base, /:focus-visible\s*\{/);
+});
+
+test('new CSS uses logical directional properties', () => {
+  const offenders = [];
+  for (const file of ['base.css', 'components.css', 'tokens.css', 'views.css']) {
+    const css = source(`css/${file}`);
+    for (const match of css.matchAll(/\b(?:left|right)\s*:\s*[^;]+;|\bborder-(?:left|right)\s*:/g)) {
+      offenders.push(`${file}: ${match[0].trim()}`);
+    }
+  }
+  assert.deepEqual(offenders, [], 'use inset-inline-* / margin-inline-* instead');
+});
+
+test('device-local storage keys use the todnet namespace', () => {
+  const keys = new Set();
+  const walk = (dir) => {
+    for (const entry of readdirSync(resolve(webRoot, dir), { withFileTypes: true })) {
+      const rel = `${dir}/${entry.name}`;
+      if (entry.isDirectory()) walk(rel);
+      else if (entry.name.endsWith('.js')) {
+        for (const match of source(rel).matchAll(/localStorage\.(?:getItem|setItem|removeItem)\(\s*'([^']+)'/g)) {
+          keys.add(match[1]);
+        }
+      }
+    }
+  };
+  walk('js');
+  const bad = [...keys].filter((key) => key.startsWith('todnet.') === false);
+  assert.deepEqual(bad, [], 'un-namespaced localStorage keys');
+});
+
 test('the markup primitive is an explicit trusted-only channel', () => {
   const body = functionBody('js/components/ui.js', 'function h(tag, attrs = {}, children = [])');
   assert.doesNotMatch(body, /innerHTML/, 'h() must not parse markup itself');
