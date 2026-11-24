@@ -405,6 +405,8 @@ export function createHome(app) {
   // Whether the tiles are put away. The user decides, and the choice
   // holds until they change it.
   let tilesVisible = true;
+  // Device-local preference, like theme and language; never sent to the API.
+  try { tilesVisible = localStorage.getItem('todnet.tiles') !== 'hidden'; } catch { /* private mode */ }
   let signedOut = null;
   // What the stage's primary button does while the last connect attempt
   // failed: open the account menu when the allowance is spent, open the log
@@ -937,6 +939,7 @@ export function createHome(app) {
   locChip.addEventListener('click', (e) => app.openLocationPicker(e.currentTarget));
   tilesBtn.addEventListener('click', () => {
     tilesVisible = !tilesVisible;
+    try { localStorage.setItem('todnet.tiles', tilesVisible ? 'shown' : 'hidden'); } catch { /* private mode */ }
     if (last) update(last, null);
   });
   return { root, update, tick };

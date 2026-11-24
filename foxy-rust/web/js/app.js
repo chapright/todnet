@@ -730,6 +730,7 @@ let locationsError = '';
 // view can therefore render even when /api/state is unavailable.
 let locationsCache = null;
 let locationsLoaded = false;
+let locationsFetchedAt = 0;
 let locationsCacheRevision = -1;
 
 // The endpoint has used both response shapes. Accept either one, but do
@@ -814,6 +815,7 @@ function syncLocationsFromState(state) {
   const preferIncoming = locationsCache === null || revision >= locationsCacheRevision;
   locationsCache = mergeLocationLists(locationsCache, incoming, preferIncoming);
   locationsLoaded = true;
+  locationsFetchedAt = Date.now();
   if (revision >= 0) locationsCacheRevision = revision;
 }
 
@@ -867,6 +869,7 @@ async function refreshLocations(force = true, { silent = false } = {}) {
       if (revision != null) locationsCacheRevision = revision;
     }
     locationsLoaded = true;
+    locationsFetchedAt = Date.now();
     store.setLocations(locationsCache, locationsCacheRevision >= 0 ? locationsCacheRevision : null);
     locationsError = '';
     if (view && view.setError) view.setError(false);
@@ -1337,6 +1340,7 @@ const app = {
   refreshLocations,
   locations: () => locationsCache,
   locationsLoaded: () => locationsLoaded,
+  locationsFetchedAt: () => locationsFetchedAt,
   locationsError: () => locationsError,
   toggleFavorite,
   selectLocation,

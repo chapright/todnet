@@ -1051,6 +1051,7 @@ body.is-rail-collapsed .account-meta { display: none; }
   pointer-events: none;
 }
 .loc-search .kbd { margin-inline-start: 6px; font-size: var(--text-micro); }
+.loc-updated { display: block; margin-block-start: 4px; font-variant-numeric: tabular-nums; }
 .loc-tools {
   position: sticky;
   top: calc(var(--s-6) * -1);

@@ -33,10 +33,12 @@ export function createLocations(app) {
 
   const countBadge = h('span', { class: 'loc-count', id: 'locCount', text: '' });
   const refreshBtn = iconButton({ name: 'refresh', label: t('loc.refresh'), size: 'lg', onClick: () => app.refreshLocations() });
+  const updated = h('span', { class: 'loc-updated t-caption t-3', text: '' });
   const head = h('div', { class: 'view-head loc-header' }, [
     h('div', {}, [
       h('h1', { class: 'view-title', text: t('loc.title') }),
       h('p', { class: 'view-sub', text: t('loc.sub') }),
+      updated,
     ]),
   ]);
 
@@ -291,6 +293,11 @@ export function createLocations(app) {
     const connected = !!(state.status && state.status.state === 'connected');
 
     list.setAttribute('aria-busy', mode === 'loading' ? 'true' : 'false');
+    // A plain-language freshness cue for the cached list. Never rewritten by
+    // the 1 Hz poll unless the fetch time actually changed.
+    const fetched = app.locationsFetchedAt ? app.locationsFetchedAt() : 0;
+    const stamp = fetched ? `${t('loc.updated')} ${new Date(fetched).toLocaleTimeString()}` : '';
+    if (updated.textContent !== stamp) updated.textContent = stamp;
     quick.replaceChildren();
     if (mode === 'loading') {
       list.replaceChildren(
