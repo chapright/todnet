@@ -1517,7 +1517,7 @@ body.is-rail-collapsed .account-meta { display: none; }
 }
 .log-line {
   display: grid;
-  grid-template-columns: 66px 54px minmax(0, 1fr);
+  grid-template-columns: 66px 54px minmax(0, 1fr) 24px;
   gap: 8px;
   padding: 2px 14px;
   font-family: var(--font-mono);
@@ -1545,6 +1545,9 @@ body.is-rail-collapsed .account-meta { display: none; }
 .log-lvl.ERROR { color: var(--danger); background: var(--danger-soft); }
 .log-lvl.DEBUG { color: var(--text-3); background: var(--surface-2); }
 .log-msg { color: var(--text-2); }
+.log-msg mark { background: var(--ember-soft); color: var(--text); border-radius: 3px; padding: 0 2px; }
+.log-copy { opacity: 0; width: 22px; min-width: 22px; height: 20px; min-height: 20px; padding: 0; }
+.log-line:hover .log-copy, .log-line:focus-within .log-copy { opacity: 1; }
 .log-jump {
   position: sticky;
   bottom: 12px;
@@ -1616,6 +1619,20 @@ body.is-rail-collapsed .account-meta { display: none; }
 }
 .code-boxes input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .code-boxes.is-error { animation: shake 360ms var(--ease-in-out); }
+.code-boxes.is-verified input { border-color: var(--ok); background: var(--ok-soft); }
+.code-success {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 0;
+  overflow: hidden;
+  color: var(--ok);
+  opacity: 0;
+  transition: opacity var(--dur-2) var(--ease-out), height var(--dur-2) var(--ease-out);
+}
+.code-success.show { height: 44px; opacity: 1; }
+.code-success svg { animation: tick-in 420ms var(--ease-spring) both; }
+@keyframes tick-in { from { opacity: 0; transform: scale(.4); } to { opacity: 1; transform: scale(1); } }
 
 /* ---------------- account popover ---------------- */
 

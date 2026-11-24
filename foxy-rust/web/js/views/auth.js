@@ -297,6 +297,7 @@ export function openVerify({ email, add, onOpenURL, endpoints }) {
   const row = h('div', { class: 'code-boxes' });
   for (let i = 0; i < 6; i++) {
     const box = h('input', {
+      class: 'code-box',
       type: 'text',
       inputmode: 'numeric',
       maxlength: '1',
@@ -324,9 +325,11 @@ export function openVerify({ email, add, onOpenURL, endpoints }) {
   }
 
   const errLine = h('div', { class: 'form-error', role: 'alert', hidden: true });
+  const success = h('span', { class: 'code-success', trustedHtml: icon('check', { size: 28 }), 'aria-hidden': 'true' });
   const body = h('div', { class: 'login-form' }, [
     h('p', { class: 'form-hint', text: t('login.codeHint', { email }) }),
     row,
+    success,
     errLine,
   ]);
 
@@ -342,6 +345,11 @@ export function openVerify({ email, add, onOpenURL, endpoints }) {
       submit.disabled = true;
       try {
         await endpoints.verify(code);
+        // A visible success beat before the sheet disappears: a green tick
+        // draws itself so the six boxes do not just vanish on confirm.
+        row.classList.add('is-verified');
+        success.classList.add('show');
+        await new Promise((done) => setTimeout(done, 560));
         close();
       } catch (err) {
         errLine.hidden = false;

@@ -229,12 +229,41 @@ export function createLogs(app) {
 
   function visible() { return records.filter(matches); }
 
+  // Highlight matches with real <mark> nodes: the app never uses innerHTML
+  // for data, and the query is user input.
+  function marked(text, q) {
+    const value = String(text || '');
+    if (!q) return value;
+    const at = value.toLowerCase().indexOf(q);
+    if (at < 0) return value;
+    const frag = document.createDocumentFragment();
+    frag.append(value.slice(0, at));
+    frag.append(h('mark', { text: value.slice(at, at + q.length) }));
+    frag.append(value.slice(at + q.length));
+    return frag;
+  }
+
   function makeLine(rec) {
     const lvl = String(rec.entry.level || 'INFO').toUpperCase();
+    const message = h('span', { class: 'log-msg' });
+    message.append(marked(rec.entry.message, search.value.trim().toLowerCase()));
+    const copyLine = iconButton({
+      name: 'copy',
+      label: t('logs.copyLine'),
+      size: 'sm',
+      cls: 'log-copy',
+      onClick: async () => {
+        try {
+          await navigator.clipboard.writeText(`${fmtTime(rec.entry.time)} ${lvl} ${rec.entry.message}`);
+          toast(t('logs.copied'), { kind: 'ok', timeout: 1200 });
+        } catch { toast(t('logs.copyFailed'), { kind: 'error' }); }
+      },
+    });
     return h('div', { class: 'log-line', 'data-seq': String(rec.seq) }, [
       h('span', { class: 'log-time', text: fmtTime(rec.entry.time) }),
       h('span', { class: `log-lvl ${lvl}`, text: lvl }),
-      h('span', { class: 'log-msg', text: rec.entry.message }),
+      message,
+      copyLine,
     ]);
   }
 

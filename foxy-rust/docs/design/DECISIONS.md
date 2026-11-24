@@ -76,6 +76,10 @@ which deliver most of the "quick, visual selection" goal. Recorded for a later p
 **Brief §6.4:** chips-in-a-box editor with paste-multiple support.
 **Decision:** the existing list was restyled as chips in a bordered box; a paste handler splits comma/space/newline-separated domains, validates them all and writes once. Invalid or duplicate entries show the existing inline hint. No backend changes.
 
+### D-12 — Phase 7 built on existing dialog and account work
+**Brief §6.5–6.8:** logs toolbar/counts, auth dialogs, account cards, TUN dialog and picker.
+**Decision:** most of these already existed from the v1.0.0 UI and were retained (glass modals, show/hide password, six code boxes with auto-advance and paste, account cards, confirmation verbs, three-action TUN dialog). Added in this phase: per-line copy buttons, `<mark>` search highlighting without `innerHTML`, a success tick before the verification sheet closes, and plain-language TUN copy in EN (FA keeps a more detailed equivalent). Picker popover was left unchanged as it already meets the brief.
+
 ## Verification environment note
 
 Baseline screenshots were captured from `Todnet.exe --headless` served over the
