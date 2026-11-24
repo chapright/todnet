@@ -124,7 +124,7 @@ Phase 0  Guardrails & verification
 - [ ] **6.5** Selective UDP relay / QUIC support so non-DNS UDP isn't blanket refused (`tun/mod.rs:824-847`; `README.md:78-79`).
 - [ ] **6.6** Runtime API-token rotation and scoped read-only vs control tokens; rate-limited `/api/metrics` (probe counts, hook timeouts, proxy-restore events).
 - [ ] **6.7** UX polish: persist Home tiles, locations "last refreshed", shortcut-help dialog, single-column narrow layout, virtualized/trimmed logs, verification-code resend feedback (`README`/frontend findings P2).
-  - **UI redesign (in progress):** see `TODNET_REDESIGN_BRIEF.md`. Phase 0 audit, Phase 1 foundations, partial Phases 2–4 are done: new "Ember at dusk" tokens/fonts, glass shell, layered orb, plain-language hero copy, mode pill in the Stage, route pill, Protection tile, command palette (`Ctrl+K`), shortcut help (`?` / `Ctrl+/`), collapsible rail (`Ctrl+B`). Remaining brief phases are tracked in `docs/design/DECISIONS.md` and `DESIGN.md` §20.
+  - **UI redesign (in progress):** see `TODNET_REDESIGN_BRIEF.md`. Phases 0–4 checkpointed (`e2acdff`). Phase 5 (Locations) done: layered header band, sticky glass toolbar with `Ctrl F` hint, collapsible region headings, switch-confirmation prompt while connected, i18n-key regression test. Browser-verified with 34 rows, no console errors, collapsible headings working. Remaining brief phases 6–9 tracked in `docs/design/DECISIONS.md` and `DESIGN.md` §20.
 - [ ] **6.8** ETag-based server-list caching with stale-on-error and snapshot age in `Status`; pluggable challenge-solver trait and `PendingCaptcha` expiry (`serverlist.rs:45-145`, `fastly.rs`).
 
 **Exit criteria:** each feature behind a documented setting, covered by tests, and reflected in README.

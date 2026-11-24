@@ -7,11 +7,11 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
-import { t, setLocale, getLocale } from '../js/i18n.js';
+import { t, setLocale, getLocale, has, LOCALES } from '../js/i18n.js';
 
 const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const source = (relative) => readFileSync(resolve(webRoot, relative), 'utf8');
@@ -74,6 +74,33 @@ test('the blocked banner is not rebuilt on every poll', () => {
     const overlay = source('js/components/overlay.js');
     assert.match(overlay, /if \(key && key === bannerKey && bannerEl\) return null/);
   });
+
+test('every literal translation key exists in both locales', () => {
+  const files = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(resolve(webRoot, dir), { withFileTypes: true })) {
+      const rel = `${dir}/${entry.name}`;
+      if (entry.isDirectory()) walk(rel);
+      else if (entry.name.endsWith('.js')) files.push(rel);
+    }
+  };
+  walk('js');
+  const keys = new Set();
+  for (const file of files) {
+    if (file.includes('/tests/')) continue;
+    for (const match of source(file).matchAll(/\bt\(\s*'([^']+)'/g)) {
+      // Keys ending in '.' are runtime-composed prefixes, not real keys.
+      if (!match[1].endsWith('.')) keys.add(match[1]);
+    }
+  }
+  const missing = [];
+  for (const locale of Object.keys(LOCALES)) {
+    setLocale(locale);
+    for (const key of keys) if (!has(key)) missing.push(`${locale}:${key}`);
+  }
+  setLocale('en');
+  assert.deepEqual(missing, [], 'keys missing from a locale table');
+});
 
 test('the markup primitive is an explicit trusted-only channel', () => {
   const body = functionBody('js/components/ui.js', 'function h(tag, attrs = {}, children = [])');

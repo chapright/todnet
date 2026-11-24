@@ -1015,6 +1015,32 @@ body.is-rail-collapsed .account-meta { display: none; }
 /* ---------------- locations ---------------- */
 
 .loc-head { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--s-4); margin-bottom: var(--s-4); }
+/* Header band: a calm, layered lead-in to the list. */
+.loc-header {
+  position: relative;
+  padding: var(--s-5) var(--s-6);
+  margin-bottom: var(--s-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background:
+    radial-gradient(120% 140% at 100% 0%, var(--ember-soft), transparent 60%),
+    linear-gradient(160deg, var(--surface-1), var(--bg));
+  box-shadow: var(--inner-top);
+  overflow: hidden;
+}
+.loc-header::after {
+  content: '';
+  position: absolute;
+  inset-inline-end: -40px;
+  inset-block-start: -80px;
+  width: 220px;
+  height: 220px;
+  border-radius: 50%;
+  background: radial-gradient(circle, var(--ember-glow, var(--ember-soft)), transparent 70%);
+  opacity: .5;
+  pointer-events: none;
+}
+.loc-search .kbd { margin-inline-start: 6px; font-size: var(--text-micro); }
 .loc-tools {
   position: sticky;
   top: calc(var(--s-6) * -1);
@@ -1125,6 +1151,42 @@ body.is-rail-collapsed .account-meta { display: none; }
   text-transform: uppercase;
   color: var(--text-3);
 }
+.loc-group-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border: 0;
+  text-align: start;
+  cursor: pointer;
+}
+.loc-group-title:hover { color: var(--text); }
+.loc-group-title svg { width: 14px; height: 14px; }
+.loc-group-count {
+  margin-inline-start: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+}
+.loc-grid[hidden] { display: none; }
+/* Confirmation before dropping a live tunnel when switching country. */
+.loc-item { position: relative; }
+.loc-item.has-switch { flex-wrap: wrap; padding-block-end: var(--s-2); }
+.loc-switch {
+  flex: 1 1 100%;
+  margin-block-start: var(--s-2);
+  padding: var(--s-3);
+  border: 1px solid var(--ember-line);
+  border-radius: var(--r-sm);
+  background: var(--ember-soft);
+  display: grid;
+  gap: 6px;
+}
+.loc-switch-title { font-size: var(--fs-sm); font-weight: 600; }
+.loc-switch-note { font-size: var(--text-caption); color: var(--text-2); }
+.loc-switch-actions { display: flex; gap: 8px; margin-block-start: 4px; }
 .loc-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));

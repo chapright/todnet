@@ -60,6 +60,14 @@ workspace, and hand-approximating a land mask would produce a visibly wrong map.
 The Locations header instead gets quick picks, sort and latency tones (Phase 5),
 which deliver most of the "quick, visual selection" goal. Recorded for a later pass.
 
+### D-08 — Locations switch prompt not visually verified in connected state
+**Brief §6.3:** selecting a different country while connected shows an inline "Switch to {country}?" prompt.
+**Decision:** implemented in `locations.js` with keyed rendering and confirmation/cancel buttons. Like D-04, a live connected-state screenshot cannot be captured without an elevated, connected TUN session; the logic is unit-free but the browser-verified path was only checked while disconnected. Recorded as a Phase 5 exit-criterion gap, not a deviation from the target.
+
+### D-09 — Header band without world map
+**Brief §6.3:** the header band includes a dot-matrix world map [P1].
+**Decision:** the header band is implemented as a layered panel with a subtle ember glow; the map itself stays deferred per D-07. No hand-drawn approximation was introduced.
+
 ## Verification environment note
 
 Baseline screenshots were captured from `Todnet.exe --headless` served over the

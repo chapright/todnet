@@ -33,7 +33,7 @@ export function createLocations(app) {
 
   const countBadge = h('span', { class: 'loc-count', id: 'locCount', text: '' });
   const refreshBtn = iconButton({ name: 'refresh', label: t('loc.refresh'), size: 'lg', onClick: () => app.refreshLocations() });
-  const head = h('div', { class: 'view-head' }, [
+  const head = h('div', { class: 'view-head loc-header' }, [
     h('div', {}, [
       h('h1', { class: 'view-title', text: t('loc.title') }),
       h('p', { class: 'view-sub', text: t('loc.sub') }),
@@ -52,6 +52,7 @@ export function createLocations(app) {
   const searchWrap = h('div', { class: 'input-wrap loc-search' }, [
     h('span', { trustedHtml: icon('search', { size: 16 }) }),
     search,
+    h('kbd', { class: 'kbd', 'aria-hidden': 'true', text: 'Ctrl F' }),
   ]);
 
   let filter = 'all';
@@ -80,7 +81,7 @@ export function createLocations(app) {
     onChange: (v) => { sort = v; segmentedSet(sortSeg, v); render(); },
   });
 
-  const tools = h('div', { class: 'loc-tools' }, [
+  const tools = h('div', { class: 'loc-tools is-sticky' }, [
     searchWrap, filterSeg, sortSeg, h('span', { class: 'grow' }), countBadge, refreshBtn,
   ]);
   const quick = h('div', { class: 'loc-quick' });
@@ -91,6 +92,10 @@ export function createLocations(app) {
   let query = '';
   let mode = 'loading'; // loading | ready | error | empty
   let lastLocations = null;
+  // Region headings stay collapsed across renders; a keyed update must not
+  // reopen a section the user closed.
+  const collapsedRegions = new Set();
+  let pendingSwitch = null;
 
   search.addEventListener('input', () => {
     query = search.value.trim().toLowerCase();
@@ -121,7 +126,7 @@ export function createLocations(app) {
     return countryName(loc.countryCode) || loc.countryName;
   }
 
-  function row(loc, selectedCc, favorites, best) {
+  function row(loc, selectedCc, favorites, best, connected) {
     const key = `${loc.countryCode}|${loc.cityCode}`;
     const isSel = String(loc.countryCode || '').toUpperCase() === selectedCc;
     const isFav = favorites.includes(loc.countryCode);
@@ -167,13 +172,42 @@ export function createLocations(app) {
     }
     // The star is a sibling of the row, not a child: a control inside a
     // control is invalid, and the star has to be a stop of its own.
-    const item = h('div', { class: 'loc-item' + (isSel ? ' is-selected' : '') }, [btn, star]);
-    btn.addEventListener('click', () => app.selectLocation({
+    const item = h('div', {
+      class: 'loc-item' + (isSel ? ' is-selected' : '') + (pendingSwitch === key && connected ? ' has-switch' : ''),
+    }, [btn, star]);
+    const choose = () => app.selectLocation({
       ...loc,
       // With several edges behind one row, leave the city empty so the engine
       // picks the fastest instead of pinning the first one listed.
       cityCode: loc._edges > 1 ? '' : loc.cityCode,
-    }));
+    });
+    btn.addEventListener('click', () => {
+      // Choosing a different country while connected would silently drop the
+      // current tunnel. Ask first, in plain language (§6.3 of the brief).
+      if (connected && selectedCc && String(loc.countryCode || '').toUpperCase() !== selectedCc) {
+        pendingSwitch = key;
+        render();
+        return;
+      }
+      choose();
+    });
+    if (pendingSwitch === key && connected) {
+      const prompt = h('div', { class: 'loc-switch', role: 'group' }, [
+        h('span', { class: 'loc-switch-title', text: t('loc.switch.title', { country: name }) }),
+        h('span', { class: 'loc-switch-note', text: t('loc.switch.note') }),
+        h('span', { class: 'loc-switch-actions' }, [
+          button({ label: t('loc.switch.confirm'), variant: 'primary', size: 'sm', onClick: () => {
+            pendingSwitch = null;
+            choose();
+          } }),
+          button({ label: t('loc.switch.cancel'), variant: 'secondary', size: 'sm', onClick: () => {
+            pendingSwitch = null;
+            render();
+          } }),
+        ]),
+      ]);
+      item.append(prompt);
+    }
     return item;
   }
 
@@ -254,6 +288,7 @@ export function createLocations(app) {
     const selected = (state.status && state.status.location) || preferredLocation(state.settings, lastLocations);
     const selectedKey = selected ? `${selected.countryCode}|${selected.cityCode}` : '';
     const selectedCc = selected ? String(selected.countryCode || '').toUpperCase() : '';
+    const connected = !!(state.status && state.status.state === 'connected');
 
     list.setAttribute('aria-busy', mode === 'loading' ? 'true' : 'false');
     quick.replaceChildren();
@@ -386,7 +421,7 @@ export function createLocations(app) {
       // Recent order and explicit sorts are flat lists: region headings would
       // throw the chosen order away.
       frag.append(h('div', { class: 'loc-group' }, [
-        h('div', { class: 'loc-grid' }, countries.map((loc) => row(loc, selectedCc, favorites, best))),
+        h('div', { class: 'loc-grid' }, countries.map((loc) => row(loc, selectedCc, favorites, best, connected))),
       ]));
     } else {
       for (const region of ordered) {
@@ -396,10 +431,27 @@ export function createLocations(app) {
         const items = groups
           .get(region)
           .sort((a, b) => displayName(a).localeCompare(displayName(b)));
-        const group = h('div', { class: 'loc-group' }, [
-          h('div', { class: 'loc-group-title', text: t(region) }),
-          h('div', { class: 'loc-grid' }, items.map((loc) => row(loc, selectedCc, favorites, best))),
+        const collapsed = collapsedRegions.has(region);
+        const group = h('div', { class: 'loc-group' });
+        const heading = h('button', {
+          class: 'loc-group-title',
+          type: 'button',
+          'aria-expanded': collapsed ? 'false' : 'true',
+        }, [
+          h('span', { trustedHtml: icon(collapsed ? 'chev-down' : 'chev-up', { size: 14 }) }),
+          h('span', { text: t(region) }),
+          h('span', { class: 'loc-group-count', text: String(items.length) }),
         ]);
+        const grid = h('div', { class: 'loc-grid' }, items.map((loc) => row(loc, selectedCc, favorites, best, connected)));
+        grid.hidden = collapsed;
+        heading.addEventListener('click', () => {
+          const nowCollapsed = !grid.hidden;
+          grid.hidden = nowCollapsed;
+          heading.setAttribute('aria-expanded', String(!nowCollapsed));
+          if (nowCollapsed) collapsedRegions.add(region);
+          else collapsedRegions.delete(region);
+        });
+        group.append(heading, grid);
         frag.append(group);
       }
     }
@@ -489,7 +541,9 @@ export function createLocations(app) {
       (settings && (settings.favorites || []).join(',')) || '',
       (settings && (settings.recent || []).join(',')) || '',
       status && status.location ? status.location.countryCode + status.location.cityCode : '',
+      status ? status.state : '',
       settings ? settings.countryCode + settings.cityCode : '',
+      pendingSwitch || '',
     ].join('|');
     if (sig === list.dataset.sig) return;
     list.dataset.sig = sig;
