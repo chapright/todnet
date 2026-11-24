@@ -827,6 +827,7 @@ pub fn run_window(
     // active, so Windows never enters the modal move/size loop.
     {
         let proxy = window_proxy.clone();
+        let metrics = state.clone();
         *hooks.on_window.lock() = Some(Box::new(move |request| {
             let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
             proxy
@@ -837,7 +838,10 @@ pub fn run_window(
                 .map_err(|_| "the native window event loop has stopped".to_string())?;
             reply_rx
                 .recv_timeout(std::time::Duration::from_secs(3))
-                .map_err(|_| "the native window action timed out".to_string())?
+                .map_err(|_| {
+                    metrics.metric_hook_timeouts.fetch_add(1, Ordering::SeqCst);
+                    "the native window action timed out".to_string()
+                })?
         }));
     }
     {

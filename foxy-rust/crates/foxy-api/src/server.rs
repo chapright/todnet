@@ -172,6 +172,12 @@ pub struct AppState {
     /// Only one edge-latency probe batch may run at a time. Every Locations
     /// visit used to spawn a full fan-out and bump the revision again.
     pub probe_lock: tokio::sync::Mutex<()>,
+    /// Lightweight diagnostics counters for the rate-limited /api/metrics.
+    pub metric_location_refresh: std::sync::atomic::AtomicU64,
+    pub metric_probe_batches: std::sync::atomic::AtomicU64,
+    pub metric_hook_timeouts: std::sync::atomic::AtomicU64,
+    pub metrics_last_read: Mutex<Option<std::time::Instant>>,
+    pub started_at: std::time::Instant,
     /// When the live allowance was last copied into the saved account. The
     /// sidebar and the Home tile must agree, and the periodic state poll is
     /// not a good reason to rewrite `accounts.json` every second.
@@ -310,6 +316,11 @@ pub fn new_state(
         location_refresh: tokio::sync::Mutex::new(()),
         refresh_lock: tokio::sync::Mutex::new(()),
         probe_lock: tokio::sync::Mutex::new(()),
+        metric_location_refresh: std::sync::atomic::AtomicU64::new(0),
+        metric_probe_batches: std::sync::atomic::AtomicU64::new(0),
+        metric_hook_timeouts: std::sync::atomic::AtomicU64::new(0),
+        metrics_last_read: Mutex::new(None),
+        started_at: std::time::Instant::now(),
         quota_saved: Mutex::new(None),
         api_token: uuid::Uuid::new_v4().to_string(),
         api_host: Mutex::new(String::new()),
@@ -373,6 +384,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/locations", get(handle_locations))
         .route("/api/logs", get(handle_logs))
         .route("/api/diagnostics", get(handle_diagnostics))
+        .route("/api/metrics", get(handle_metrics))
         .route("/api/show", post(handle_show))
         .route("/api/ready", post(handle_ready))
         .route("/api/quit", post(handle_quit))
@@ -1655,6 +1667,8 @@ async fn refresh_locations(s: &Arc<AppState>, force: bool) -> Result<(), String>
     // immediately, which made a concurrent startup request publish (and serve)
     // an empty location list.
     let _refresh = s.location_refresh.lock().await;
+    s.metric_location_refresh
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     let age = s
         .location_cache
@@ -1726,6 +1740,9 @@ fn schedule_location_latency_probes(s: &Arc<AppState>) {
         let Ok(_guard) = state.probe_lock.try_lock() else {
             return;
         };
+        state
+            .metric_probe_batches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = foxy_net::latency::measure_latencies(&hosts, &latency).await;
         // Copy the measurements back into the authoritative snapshot. The
         // next connect reads this list, so a probe that finished after the
@@ -1750,6 +1767,32 @@ async fn handle_logs(Query(q): Query<LogsQuery>) -> Response {
         .map(|r| serde_json::json!({ "seq": r.seq, "entry": r.entry }))
         .collect();
     api_json(serde_json::json!({ "logs": out }))
+}
+
+/// Lightweight, rate-limited counters for support diagnosing a slow UI or a
+/// probe storm. No emails, tokens, hosts or payloads are included.
+async fn handle_metrics(State(s): State<Arc<AppState>>) -> Response {
+    {
+        let mut last = s.metrics_last_read.lock();
+        let now = std::time::Instant::now();
+        if last.is_some_and(|at| now.duration_since(at) < std::time::Duration::from_secs(1)) {
+            return api_err(
+                StatusCode::TOO_MANY_REQUESTS,
+                "metrics are rate limited to once per second",
+            );
+        }
+        *last = Some(now);
+    }
+    let status = s.engine.status();
+    api_json(serde_json::json!({
+        "uptimeSecs": s.started_at.elapsed().as_secs(),
+        "state": status.state,
+        "activeConns": status.active_conns,
+        "totalConns": status.total_conns,
+        "locationRefresh": s.metric_location_refresh.load(std::sync::atomic::Ordering::Relaxed),
+        "probeBatches": s.metric_probe_batches.load(std::sync::atomic::Ordering::Relaxed),
+        "hookTimeouts": s.metric_hook_timeouts.load(std::sync::atomic::Ordering::Relaxed),
+    }))
 }
 
 async fn handle_diagnostics(State(s): State<Arc<AppState>>) -> Response {
@@ -2160,6 +2203,11 @@ mod tests {
             location_refresh: tokio::sync::Mutex::new(()),
             refresh_lock: tokio::sync::Mutex::new(()),
             probe_lock: tokio::sync::Mutex::new(()),
+            metric_location_refresh: std::sync::atomic::AtomicU64::new(0),
+            metric_probe_batches: std::sync::atomic::AtomicU64::new(0),
+            metric_hook_timeouts: std::sync::atomic::AtomicU64::new(0),
+            metrics_last_read: Mutex::new(None),
+            started_at: std::time::Instant::now(),
             quota_saved: Mutex::new(None),
             api_token: "test-token".to_string(),
             api_host: Mutex::new(String::new()),
@@ -2178,6 +2226,32 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn metrics_are_rate_limited_and_token_guarded() {
+        let app = router(test_state(HostHooks::default()));
+        let req = || {
+            Request::builder()
+                .uri("/api/metrics")
+                .header(API_TOKEN_HEADER, "test-token")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let first = app.clone().oneshot(req()).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = app.clone().oneshot(req()).await.unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        let anon = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[test]
