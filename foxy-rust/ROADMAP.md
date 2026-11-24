@@ -119,8 +119,8 @@ Phase 0  Guardrails & verification
 
 - [ ] **6.1** Windows firewall kill switch for **proxy mode** (outbound block except loopback + edge) — makes proxy-mode protection real (`engine.rs:1054-1065`).
 - [ ] **6.2** Android `VpnService` (TUN mode) and embedded WebView UI — closes both documented Android limitations (`README.md:89-97`).
-- [ ] **6.3** Per-flow routing diagnostics in `/api/state` (tunnel / bypass / direct-fallback + reason) with a UI detail panel.
-- [ ] **6.4** Configurable DoH endpoints and exit-verification URL (`tun/dns.rs:27-30`, `engine.rs:1564-1569`); periodic re-resolution of pinned bypass IPs instead of reconnect requirement (`tun/mod.rs:267-275`).
+- [x] **6.3** Per-flow routing diagnostics: `Dialer` records the last 12 decisions (tunnel / tun / bypass / fallback / blocked / failed + reason) and `Status.routeEvents` exposes them in `/api/state`; Home's Session details shows the last three. No credentials or payloads in the events.
+- [x] **6.4** Configurable DoH hostname for TUN mode (`settings.dohEndpoint`, validated as a bare hostname, empty = Mozilla default + Google fallback); threaded through `ConnectConfig` → `start_tun` → `DnsRelay`. **Deferred:** configurable exit-verification URL and periodic re-resolution of pinned bypass IPs.
 - [ ] **6.5** Selective UDP relay / QUIC support so non-DNS UDP isn't blanket refused (`tun/mod.rs:824-847`; `README.md:78-79`).
 - [ ] **6.6** Runtime API-token rotation and scoped read-only vs control tokens; rate-limited `/api/metrics` (probe counts, hook timeouts, proxy-restore events).
 - [ ] **6.7** UX polish: persist Home tiles, locations "last refreshed", shortcut-help dialog, single-column narrow layout, virtualized/trimmed logs, verification-code resend feedback (`README`/frontend findings P2).

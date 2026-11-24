@@ -238,6 +238,7 @@ pub async fn start_tun(
     stats: Arc<Stats>,
     edge_ips: Vec<std::net::IpAddr>,
     kill_switch: bool,
+    doh_host: &str,
 ) -> Result<TunHandle, String> {
     use std::time::Duration;
 
@@ -371,7 +372,7 @@ pub async fn start_tun(
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let drain = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let dns = Arc::new(dns::DnsRelay::new(dialer.clone()));
+    let dns = Arc::new(dns::DnsRelay::new(dialer.clone(), doh_host));
     let raw = Arc::new(RawEmitter::new(writer));
     let device = SharedDevice::new(reader, raw.writer());
     let mut stack_config = ipstack::IpStackConfig::default();
@@ -613,6 +614,7 @@ pub async fn start_tun(
     _stats: Arc<Stats>,
     _edge_ips: Vec<std::net::IpAddr>,
     _kill_switch: bool,
+    _doh_host: &str,
 ) -> Result<TunHandle, String> {
     Err("TUN mode is not available in this build; use proxy mode".to_string())
 }

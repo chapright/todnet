@@ -163,7 +163,8 @@ impl Drop for DohLease {
 
 /// One resolver endpoint and its reusable connection.
 struct DohEndpoint {
-    host: &'static str,
+    host: String,
+    path: String,
     conn: AsyncMutex<Option<DohConn>>,
     down_until: Mutex<Option<Instant>>,
 }
@@ -275,10 +276,21 @@ pub struct DnsRelay {
 }
 
 impl DnsRelay {
-    pub fn new(dialer: Arc<Dialer>) -> Self {
-        let endpoints = (0..UPSTREAMS.len())
-            .map(|idx| DohEndpoint {
-                host: UPSTREAMS[idx].0,
+    /// `primary_override` replaces Mozilla's resolver when the user configured
+    /// one; the second endpoint stays a different operator for redundancy.
+    pub fn new(dialer: Arc<Dialer>, primary_override: &str) -> Self {
+        let mut hosts: Vec<(String, String)> = UPSTREAMS
+            .iter()
+            .map(|(host, path)| (host.to_string(), path.to_string()))
+            .collect();
+        if !primary_override.trim().is_empty() {
+            hosts[0].0 = primary_override.trim().to_string();
+        }
+        let endpoints = hosts
+            .into_iter()
+            .map(|(host, path)| DohEndpoint {
+                host,
+                path,
                 conn: AsyncMutex::new(None),
                 down_until: Mutex::new(None),
             })
@@ -475,7 +487,7 @@ impl DnsRelay {
                             self.cache_put(&key, &resp);
                         }
                     }
-                    return Ok((resp, UPSTREAMS[idx].0.to_string()));
+                    return Ok((resp, self.endpoints[idx].host.clone()));
                 }
                 Err(e) => {
                     self.mark_down(idx, &e);
@@ -520,7 +532,7 @@ impl DnsRelay {
                 self.invalidate(idx, lease.id).await;
                 Err(format!(
                     "{} did not answer within {:?}",
-                    UPSTREAMS[idx].0, budget
+                    self.endpoints[idx].host, budget
                 ))
             }
         }
@@ -561,7 +573,8 @@ impl DnsRelay {
     }
 
     async fn connect(&self, idx: usize) -> Result<DohConn, String> {
-        let (host, path) = UPSTREAMS[idx];
+        let host = self.endpoints[idx].host.as_str();
+        let path = self.endpoints[idx].path.as_str();
         let authority = format!("{host}:443");
         // Always through the tunnel: a direct dial would be captured by the
         // tunnel's own default route and routed straight back in.
@@ -1143,7 +1156,7 @@ mod tests {
     async fn cancelled_dns_leader_releases_waiters() {
         let session = Arc::new(Mutex::new(None::<Arc<crate::masque::MasqueSession>>));
         let bypass = Arc::new(crate::bypass::SharedBypass::new(&[]));
-        let relay = DnsRelay::new(Arc::new(Dialer::new(session, bypass, false)));
+        let relay = DnsRelay::new(Arc::new(Dialer::new(session, bypass, false)), "");
         let key = question_section(&build_query("example.com")).unwrap();
         let shared = SharedExchange::new(1);
         relay.in_flight.lock().insert(key.clone(), shared.clone());

@@ -497,6 +497,17 @@ export function createSettings(app) {
     style: 'width:110px',
   });
 
+  const dohInput = h('input', {
+    class: 'input mono',
+    type: 'text',
+    id: 'dohEndpoint',
+    placeholder: 'mozilla.cloudflare-dns.com',
+    'aria-label': t('settings.dohEndpoint'),
+    autocomplete: 'off',
+    spellcheck: 'false',
+  });
+  dohInput.addEventListener('change', () => save({ dohEndpoint: dohInput.value }, 'dohEndpoint'));
+
   function portError(msg) {
     toast(msg, { kind: 'error' });
     live.textContent = msg;
@@ -569,6 +580,7 @@ export function createSettings(app) {
     h('div', {}, [
       row({ key: 'socksPort', label: t('settings.socksPort'), desc: t('settings.socksPortDesc'), control: socksInput }),
       row({ key: 'httpPort', label: t('settings.httpPort'), desc: t('settings.httpPortDesc'), control: httpInput }),
+      row({ key: 'dohEndpoint', label: t('settings.dohEndpoint'), desc: t('settings.dohEndpointDesc'), control: dohInput }),
       row({ key: 'saveLogsToFile', label: t('settings.saveLogsToFile'), desc: t('settings.saveLogsToFileDesc'), control: saveLogsToFile }),
       row({ key: 'verboseLogs', label: t('settings.verbose'), desc: t('settings.verboseDesc'), control: verboseLogs }),
       verboseNotice,
@@ -820,6 +832,7 @@ export function createSettings(app) {
 
     if (document.activeElement !== socksInput) socksInput.value = String(cfg.socksPort || 1080);
     if (document.activeElement !== httpInput) httpInput.value = String(cfg.httpPort || 8080);
+    if (document.activeElement !== dohInput) dohInput.value = cfg.dohEndpoint || '';
 
     versionMeta.textContent = `${t('settings.version')} ${state.version || ''} · ${state.platform || ''}`.replace(/\s·\s$/, '');
     renderNotices();

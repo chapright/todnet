@@ -49,6 +49,9 @@ pub struct Settings {
     pub save_logs_to_file: bool,
     #[serde(rename = "autoConnect")]
     pub auto_connect: bool,
+    /// Optional DNS-over-HTTPS hostname for TUN mode. Empty = Mozilla default.
+    #[serde(rename = "dohEndpoint", default)]
+    pub doh_endpoint: String,
 }
 
 impl Default for Settings {
@@ -72,6 +75,7 @@ impl Default for Settings {
             verbose_logs: false,
             save_logs_to_file: default_save_logs_to_file(),
             auto_connect: false,
+            doh_endpoint: String::new(),
         }
     }
 }
@@ -176,6 +180,7 @@ impl Store {
                     verbose_logs: parsed.verbose_logs,
                     save_logs_to_file: parsed.save_logs_to_file,
                     auto_connect: parsed.auto_connect,
+                    doh_endpoint: clean_host(parsed.doh_endpoint),
                 };
                 *self.cur.lock().unwrap() = merged;
             }
@@ -236,6 +241,7 @@ impl Store {
         if next.kill_switch {
             next.direct_fallback = false;
         }
+        next.doh_endpoint = clean_host(next.doh_endpoint);
         next.bypass_domains = clean_bypass_domains(&next.bypass_domains);
 
         let data = serde_json::to_string_pretty(&next)?;
@@ -258,6 +264,16 @@ fn pick_language(l: &str) -> String {
         _ => "en".to_string(),
     }
 }
+/// Accept a bare hostname only: the DoH client supplies its own https:// and
+/// path, so a scheme or extra path would make the request go somewhere else.
+fn clean_host(value: String) -> String {
+    let host = value.trim().trim_end_matches('.').to_string();
+    if host.is_empty() || host.len() > 253 || host.contains(['/', ':', '@', ' ']) {
+        return String::new();
+    }
+    host
+}
+
 fn pick_transport(t: &str) -> String {
     match t {
         "h2" | "h3" | "auto" => t.to_string(),

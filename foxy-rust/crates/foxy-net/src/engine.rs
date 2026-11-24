@@ -341,6 +341,8 @@ pub struct ConnectConfig {
     pub set_system_proxy: bool,
     pub bypass_domains: Vec<String>,
     pub tun_mode: bool,
+    /// Optional DoH hostname override for TUN mode (empty = Mozilla default).
+    pub doh_endpoint: String,
     pub latencies: std::collections::HashMap<String, i64>,
 }
 
@@ -758,6 +760,7 @@ impl Engine {
                 self.stats.clone(),
                 edge.ips.clone(),
                 cfg.kill_switch,
+                &cfg.doh_endpoint,
             )
             .await
             {

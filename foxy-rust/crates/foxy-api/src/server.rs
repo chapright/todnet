@@ -1080,6 +1080,7 @@ async fn connect_impl(s: Arc<AppState>, req: ConnectReq) -> Result<(), (StatusCo
         set_system_proxy: settings.set_system_proxy,
         bypass_domains: settings.bypass_domains.clone(),
         tun_mode: req.tun_mode.unwrap_or(settings.tun_mode),
+        doh_endpoint: settings.doh_endpoint.clone(),
         latencies: {
             let mut m = HashMap::new();
             for l in &cached_locations {
@@ -1417,6 +1418,9 @@ fn apply_patch(next: &mut Settings, patch: &serde_json::Map<String, serde_json::
     }
     if let Some(v) = get_str("cityCode") {
         next.city_code = v;
+    }
+    if let Some(v) = get_str("dohEndpoint") {
+        next.doh_endpoint = v;
     }
     if let Some(v) = get_str("transport") {
         next.transport = v;
