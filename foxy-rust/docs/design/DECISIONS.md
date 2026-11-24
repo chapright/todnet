@@ -80,6 +80,14 @@ which deliver most of the "quick, visual selection" goal. Recorded for a later p
 **Brief §6.5–6.8:** logs toolbar/counts, auth dialogs, account cards, TUN dialog and picker.
 **Decision:** most of these already existed from the v1.0.0 UI and were retained (glass modals, show/hide password, six code boxes with auto-advance and paste, account cards, confirmation verbs, three-action TUN dialog). Added in this phase: per-line copy buttons, `<mark>` search highlighting without `innerHTML`, a success tick before the verification sheet closes, and plain-language TUN copy in EN (FA keeps a more detailed equivalent). Picker popover was left unchanged as it already meets the brief.
 
+### D-13 — Onboarding step 3 uses cached locations only
+**Brief §6.9:** step 3 offers Recommended preselected, or a choice of location.
+**Decision:** the cards are built from `app.locations()` (the cached server list) plus device-local recents; no new fetch is made, so the first-run modal never adds a network request. Recommended is preselected visually. When the cache is not ready yet, fewer cards appear (browser check showed one), which is honest rather than inventing entries.
+
+### D-14 — Session history gets a local clear button
+**Brief §6.10:** history is device-local, max 30, last 5 shown.
+**Decision:** implemented as specified; a small Clear history affordance was added to the section header so device-local data can be removed without touching the control server.
+
 ## Verification environment note
 
 Baseline screenshots were captured from `Todnet.exe --headless` served over the

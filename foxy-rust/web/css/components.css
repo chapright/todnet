@@ -643,6 +643,25 @@
   font-size: var(--fs-xs);
 }
 .onboard-mode[aria-pressed="true"] { border-color: var(--ember); box-shadow: 0 0 0 2px var(--ember-soft); color: var(--text); }
+.onboard-locations { display: grid; gap: var(--s-2); max-width: 360px; margin: var(--s-4) auto 0; }
+.onboard-locations[hidden] { display: none; }
+.onboard-location {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3);
+  min-height: 48px;
+  padding: 8px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text-2);
+  text-align: start;
+  cursor: pointer;
+}
+.onboard-location[aria-pressed="true"] { border-color: var(--ember); box-shadow: 0 0 0 2px var(--ember-soft); color: var(--text); }
+.onboard-location-label { font-size: var(--fs-xs); }
+.onboard-location-name { font-size: var(--fs-sm); font-weight: 600; }
 
 /* ---------------- command palette ---------------- */
 

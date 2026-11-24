@@ -6,7 +6,7 @@ import { t, getLocale } from '../i18n.js';
 import { icon } from '../icons.js';
 import { h, button, iconButton, flagChip, copyValue, ring, segmented, segmentedSet, skeleton } from '../components/ui.js';
 import { toast } from '../components/overlay.js';
-import { recentSessions } from '../history.js';
+import { recentSessions, clearSessions } from '../history.js';
 import { describeState, describeError, formatBytes, formatDuration, formatDate, countryName, ltrIsolate, preferredLocation } from '../describeState.js';
 
 // The hero says what matters to a person, not the engine's state name.
@@ -366,8 +366,22 @@ export function createHome(app) {
 
   const stack = h('div', { class: 'home-stack' }, [protectionCard, exitCard, sessionCard, allowCard, detailCard]);
   const grid = h('div', { class: 'home-grid' }, [stage, stack]);
+  const clearHistory = h('button', {
+    class: 'home-history-clear',
+    type: 'button',
+    text: t('home.history.clear'),
+    onClick: () => {
+      clearSessions();
+      historyKey = '';
+      historySection.hidden = true;
+      toast(t('home.history.cleared'), { kind: 'ok' });
+    },
+  });
   const historySection = h('div', { class: 'home-history', hidden: true }, [
-    h('div', { class: 'home-history-title', text: t('home.history.title') }),
+    h('div', { class: 'home-history-head' }, [
+      h('div', { class: 'home-history-title', text: t('home.history.title') }),
+      clearHistory,
+    ]),
     h('div', { class: 'home-history-list', id: 'historyList' }),
   ]);
   inner.append(top, grid, historySection);

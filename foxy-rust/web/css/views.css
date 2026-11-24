@@ -890,6 +890,16 @@ body.is-rail-collapsed .account-meta { display: none; }
   color: var(--text-3);
   margin-bottom: var(--s-2);
 }
+.home-history-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s-3); }
+.home-history-clear {
+  border: 0;
+  padding: 2px 4px;
+  background: transparent;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.home-history-clear:hover { color: var(--text); text-decoration: underline; }
 .home-history-list { display: grid; gap: 4px; }
 .history-row {
   display: grid;
