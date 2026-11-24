@@ -875,6 +875,10 @@ export function createHome(app) {
     if (st.location) rows.push([t('home.details.edge'), st.location.host || st.location.countryName]);
     if (st.state === 'connected') rows.push([t('home.details.dns'), st.mode === 'tun' ? t('home.details.dnsTun') : t('home.details.dnsProxy')]);
     if (st.mode) rows.push([t('home.details.mode'), st.mode === 'tun' ? t('state.mode.tun') : t('state.mode.proxy')]);
+    // Device-side diagnostic: which path the last few flows actually took.
+    for (const event of (st.routeEvents || []).slice(0, 3)) {
+      rows.push([t('home.details.route'), `${event.route} · ${event.target}`]);
+    }
     const sig = JSON.stringify(rows);
     if (detailList.dataset.sig !== sig) {
       detailList.dataset.sig = sig;

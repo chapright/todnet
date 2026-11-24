@@ -41,6 +41,20 @@ pub struct Location {
     pub latency_ms: Option<i64>,
 }
 
+/// One recently decided route, for the UI's "where did this flow go?" panel.
+/// Bounded and diagnostic only: no credentials or payloads are included.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteEvent {
+    #[serde(rename = "flowId")]
+    pub flow_id: u64,
+    pub target: String,
+    /// "tunnel" | "tun" | "direct-bypass" | "direct-fallback" | "blocked"
+    pub route: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    pub at: String,
+}
+
 /// Snapshot of engine state for the UI. JSON field names match Go `engine.Status`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Status {
@@ -106,6 +120,9 @@ pub struct Status {
     #[serde(rename = "bytesDown")]
     pub bytes_down: i64,
     pub verifying: bool,
+    /// Last few route decisions, newest first. Empty when no flow happened.
+    #[serde(rename = "routeEvents", default, skip_serializing_if = "Vec::is_empty")]
+    pub route_events: Vec<RouteEvent>,
 }
 
 /// OAuth state used for Guardian calls.

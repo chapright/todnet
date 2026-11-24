@@ -15,7 +15,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use foxy_auth::{guardian, serverlist};
-use foxy_core::{Auth, ConnState, Location, Status};
+use foxy_core::{Auth, ConnState, Location, RouteEvent, Status};
 
 use crate::bypass::SharedBypass;
 use crate::httpproxy::HttpProxyServer;
@@ -37,6 +37,8 @@ pub struct Dialer {
     /// direct, even if stale listeners or a late task still carry the old
     /// fallback policy.
     blocked: AtomicBool,
+    /// Bounded diagnostic trail of recent route decisions.
+    events: Mutex<std::collections::VecDeque<RouteEvent>>,
 }
 
 impl Dialer {
@@ -50,6 +52,7 @@ impl Dialer {
             bypass,
             direct_fallback: AtomicBool::new(direct_fallback),
             blocked: AtomicBool::new(false),
+            events: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -75,6 +78,26 @@ impl Dialer {
         !self.blocked.load(Ordering::Relaxed) && self.direct_fallback_enabled()
     }
 
+    fn record(&self, route: &str, flow_id: u64, target: &str, reason: &str) {
+        let event = RouteEvent {
+            flow_id,
+            target: target.to_string(),
+            route: route.to_string(),
+            reason: reason.to_string(),
+            at: chrono::Utc::now().to_rfc3339(),
+        };
+        let mut events = self.events.lock();
+        if events.len() >= 12 {
+            events.pop_front();
+        }
+        events.push_back(event);
+    }
+
+    /// Snapshot for `/api/state`; never exposed to other origins by the API.
+    pub fn recent_events(&self) -> Vec<RouteEvent> {
+        self.events.lock().iter().rev().cloned().collect()
+    }
+
     fn direct_fallback_enabled(&self) -> bool {
         self.direct_fallback.load(Ordering::Relaxed)
     }
@@ -85,6 +108,12 @@ impl Dialer {
             foxy_core::log::info_at(
                 foxy_core::log::Layer::Network,
                 format!("flow={flow_id} route=direct-bypass target={authority}"),
+            );
+            self.record(
+                "direct-bypass",
+                flow_id,
+                &authority,
+                "bypass pattern matched",
             );
             return direct_dial(&authority)
                 .await
@@ -102,6 +131,7 @@ impl Dialer {
                             started.elapsed().as_millis()
                         ),
                     );
+                    self.record("tunnel", flow_id, &authority, "");
                     Ok(Box::new(t) as AnyStream)
                 }
                 Err(e) => {
@@ -110,11 +140,13 @@ impl Dialer {
                             foxy_core::log::Layer::Session,
                             format!("flow={flow_id} route=direct-fallback target={authority} reason={e}"),
                         );
+                        self.record("direct-fallback", flow_id, &authority, &e.to_string());
                         return direct_dial(&authority)
                             .await
                             .map(|s| Box::new(s) as AnyStream)
                             .map_err(|err| err.to_string());
                     }
+                    self.record("failed", flow_id, &authority, &e.to_string());
                     Err(e.to_string())
                 }
             },
@@ -124,11 +156,22 @@ impl Dialer {
                         foxy_core::log::Layer::Session,
                         format!("flow={flow_id} route=direct-fallback target={authority} reason=no-usable-session"),
                     );
+                    self.record("direct-fallback", flow_id, &authority, "no-usable-session");
                     return direct_dial(&authority)
                         .await
                         .map(|s| Box::new(s) as AnyStream)
                         .map_err(|e| e.to_string());
                 }
+                self.record(
+                    if self.blocked.load(Ordering::Relaxed) {
+                        "blocked"
+                    } else {
+                        "failed"
+                    },
+                    flow_id,
+                    &authority,
+                    "no usable upstream proxy session",
+                );
                 Err("no usable upstream proxy session".to_string())
             }
         }
@@ -167,10 +210,26 @@ impl Dialer {
                             started.elapsed().as_millis()
                         ),
                     );
+                    self.record("tun", flow_id, &authority, "");
                     Box::new(t) as AnyStream
                 })
-                .map_err(|e| e.to_string()),
-            _ => Err("no usable upstream proxy session".to_string()),
+                .map_err(|e| {
+                    self.record("failed", flow_id, &authority, &e.to_string());
+                    e.to_string()
+                }),
+            _ => {
+                self.record(
+                    if self.blocked.load(Ordering::Relaxed) {
+                        "blocked"
+                    } else {
+                        "failed"
+                    },
+                    flow_id,
+                    &authority,
+                    "no usable upstream proxy session",
+                );
+                Err("no usable upstream proxy session".to_string())
+            }
         }
     }
 
@@ -382,6 +441,7 @@ impl Engine {
         st.total_conns = total;
         st.bytes_up = up;
         st.bytes_down = down;
+        st.route_events = self.dialer.recent_events();
         st
     }
 
