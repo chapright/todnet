@@ -348,13 +348,30 @@ body.is-signed-out .app { grid-template-columns: minmax(0, 1fr); }
     transition-duration: 120ms !important;
     scroll-behavior: auto !important;
   }
-  /* Blur is expensive on weak GPUs and provides no information. Replace it
-     with a solid surface in reduced-motion mode. */
+}
+/* The in-app motion preference overrides the OS setting in both directions. */
+:root.motion-reduced *, :root.motion-reduced *::before, :root.motion-reduced *::after {
+  animation-duration: .001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 120ms !important;
+  scroll-behavior: auto !important;
+}
+/* Blur is expensive on weak GPUs and provides no information. Replace it
+   with a solid surface in reduced-motion mode. */
+@media (prefers-reduced-motion: reduce) {
   .titlebar, .modal, .popover, .toast, .home-mode-bar, .rail, .route-pill,
   .loc-tools, .banner {
     backdrop-filter: none !important;
     background: var(--surface-1) !important;
   }
+}
+:root.motion-reduced .titlebar, :root.motion-reduced .modal,
+:root.motion-reduced .popover, :root.motion-reduced .toast,
+:root.motion-reduced .home-mode-bar, :root.motion-reduced .rail,
+:root.motion-reduced .route-pill, :root.motion-reduced .loc-tools,
+:root.motion-reduced .banner {
+  backdrop-filter: none !important;
+  background: var(--surface-1) !important;
 }
 
 /* Explicit escape hatch used when frame times are poor (see PERF.md). */

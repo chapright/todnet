@@ -6,6 +6,7 @@ import { t } from '../i18n.js';
 import { icon } from '../icons.js';
 import { h, button, iconButton, switchControl, segmented, segmentedSet } from '../components/ui.js';
 import { toast, openModal } from '../components/overlay.js';
+import { motionPreference, setMotionPreference } from '../motion.js';
 
 let rowSeq = 0;
 
@@ -277,50 +278,43 @@ export function createSettings(app) {
     }
   }
 
-  async function addBypass() {
+  function bypassReject(key, focus = true) {
+    bypassHint.hidden = false;
+    bypassHint.textContent = t(key);
+    if (focus) bypassInput.focus();
+  }
+
+  // Accepts one entry or a pasted batch in a single save.
+  async function addBypassValues(values) {
     if (bypassBusy) return;
-    const value = bypassInput.value.trim();
-    if (!value) {
-      // Every other rejection says what is wrong. The empty field said
-      // nothing at all, so the button looked broken.
-      bypassHint.hidden = false;
-      bypassHint.textContent = t('settings.bypass.emptyInput');
-      bypassInput.focus();
-      return;
-    }
     const current = (app.settings() || {}).bypassDomains || [];
-    if (current.length >= 100) {
-      bypassHint.hidden = false;
-      bypassHint.textContent = t('settings.bypass.full');
-      return;
+    const accepted = [];
+    for (const raw of values) {
+      const value = String(raw || '').trim();
+      if (!value) continue;
+      if (current.length + accepted.length >= 100) { bypassReject('settings.bypass.full', false); return; }
+      if (value.length > 200) { bypassReject('settings.bypass.tooLong'); return; }
+      if (!isBypassPattern(value)) { bypassReject('settings.bypass.invalid'); return; }
+      if (current.some((d) => String(d).toLowerCase() === value.toLowerCase())
+        || accepted.some((d) => d.toLowerCase() === value.toLowerCase())) {
+        bypassReject('settings.bypass.duplicate');
+        return;
+      }
+      accepted.push(value);
     }
-    if (value.length > 200) {
-      bypassHint.hidden = false;
-      bypassHint.textContent = t('settings.bypass.tooLong');
-      bypassInput.focus();
-      return;
-    }
-    if (!isBypassPattern(value)) {
-      bypassHint.hidden = false;
-      bypassHint.textContent = t('settings.bypass.invalid');
-      bypassInput.focus();
-      return;
-    }
-    if (current.some((d) => String(d).toLowerCase() === value.toLowerCase())) {
-      bypassHint.hidden = false;
-      bypassHint.textContent = t('settings.bypass.duplicate');
-      bypassInput.focus();
-      return;
-    }
+    if (!accepted.length) { bypassReject('settings.bypass.emptyInput'); return; }
+    const typed = bypassInput.value.trim();
     bypassBusy = true;
     bypassAdd.disabled = true;
     try {
-      const ok = await save({ bypassDomains: [...current, value] }, 'bypass');
+      const ok = await save({ bypassDomains: [...current, ...accepted] }, 'bypass');
       if (ok) {
-        // Clear only the entry that was sent. A fast typist may already be
-        // entering the next domain while this save is in flight.
-        if (bypassInput.value.trim() === value) bypassInput.value = '';
+        // A fast typist may already be entering the next domain while this
+        // save is in flight: only clear what was actually sent.
+        if (accepted.length === 1 && typed.toLowerCase() === accepted[0].toLowerCase()) bypassInput.value = '';
+        else if (accepted.length > 1 && typed.split(/[\s,;]+/).filter(Boolean).length === accepted.length) bypassInput.value = '';
         bypassHint.hidden = true;
+        bypassHint.textContent = '';
         bypassInput.focus();
       }
     } finally {
@@ -328,6 +322,18 @@ export function createSettings(app) {
       bypassAdd.disabled = false;
     }
   }
+
+  function addBypass() { return addBypassValues([bypassInput.value]); }
+
+  // Paste several domains at once (comma, space or newline separated).
+  bypassInput.addEventListener('paste', (e) => {
+    const text = (e.clipboardData && e.clipboardData.getData('text')) || '';
+    const parts = text.trim().split(/[\s,;]+/).filter(Boolean);
+    if (parts.length < 2) return;
+    e.preventDefault();
+    bypassInput.value = '';
+    addBypassValues(parts);
+  });
 
   bypassInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
@@ -444,6 +450,18 @@ export function createSettings(app) {
     onChange: (v) => save({ language: v }, 'language'),
   });
 
+  // Motion is device-local: it never goes to the control server.
+  const motion = segmented({
+    label: t('settings.motion'),
+    value: motionPreference(),
+    options: [
+      ['system', t('settings.motion.system')],
+      ['full', t('settings.motion.full')],
+      ['reduced', t('settings.motion.reduced')],
+    ],
+    onChange: (v) => setMotionPreference(v),
+  });
+
   const appearanceGroup = h('div', { class: 'card group' }, [
     h('div', { class: 'group-head' }, [
       h('span', { class: 'group-icon', trustedHtml: icon('palette', { size: 15 }) }),
@@ -452,6 +470,7 @@ export function createSettings(app) {
     h('div', { class: 'group-body' }, [
       row({ key: 'theme', label: t('settings.theme'), desc: t('settings.themeDesc'), control: themeCards }),
       row({ key: 'language', label: t('settings.language'), control: language }),
+      row({ key: 'motion', label: t('settings.motion'), desc: t('settings.motionDesc'), control: motion }),
     ]),
   ]);
 

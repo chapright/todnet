@@ -4,7 +4,32 @@
 
 export const DUR = { 1: 80, 2: 140, 3: 220, 4: 360, 5: 700 };
 
+const MOTION_KEY = 'todnet.motion';
+
+/** "system" (default), "full" (always animate) or "reduced". */
+export function motionPreference() {
+  try {
+    const value = localStorage.getItem(MOTION_KEY);
+    return value === 'full' || value === 'reduced' ? value : 'system';
+  } catch { return 'system'; }
+}
+
+export function setMotionPreference(value) {
+  const next = value === 'full' || value === 'reduced' ? value : 'system';
+  try { localStorage.setItem(MOTION_KEY, next); } catch { /* private mode */ }
+  applyMotionPreference();
+}
+
+/** Mirror the JS short-circuit into CSS for transitions and blur fallbacks. */
+export function applyMotionPreference() {
+  const reduced = reducedMotion();
+  document.documentElement.classList.toggle('motion-reduced', reduced);
+}
+
 export function reducedMotion() {
+  const pref = motionPreference();
+  if (pref === 'reduced') return true;
+  if (pref === 'full') return false;
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 

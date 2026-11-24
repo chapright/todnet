@@ -68,6 +68,14 @@ which deliver most of the "quick, visual selection" goal. Recorded for a later p
 **Brief §6.3:** the header band includes a dot-matrix world map [P1].
 **Decision:** the header band is implemented as a layered panel with a subtle ember glow; the map itself stays deferred per D-07. No hand-drawn approximation was introduced.
 
+### D-10 — Motion preference stored locally, not on the server
+**Brief §6.4:** add a *System / Full / Reduced* preference stored locally.
+**Decision:** stored under `todnet.motion` in `localStorage`. `motion.js` maps it onto the same short-circuit as `prefers-reduced-motion`, and `applyMotionPreference()` mirrors it to `:root.motion-reduced` so CSS transitions and blur fallbacks agree with JS. Verified in the browser: selecting Reduced persists the key and applies the class.
+
+### D-11 — Bypass chips accept pasted batches
+**Brief §6.4:** chips-in-a-box editor with paste-multiple support.
+**Decision:** the existing list was restyled as chips in a bordered box; a paste handler splits comma/space/newline-separated domains, validates them all and writes once. Invalid or duplicate entries show the existing inline hint. No backend changes.
+
 ## Verification environment note
 
 Baseline screenshots were captured from `Todnet.exe --headless` served over the

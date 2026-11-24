@@ -9,7 +9,7 @@ import { startOffset } from './dir.js';
 import { icon } from './icons.js';
 import { h, button, iconButton, avatarColor, flagChip } from './components/ui.js';
 import { openModal, openPopover, toast, showBanner, hideBanner, hideBannerIf, hasBanner, refreshBanner, clearToasts } from './components/overlay.js';
-import { viewTransition, themeReveal, announce, watchVisibility, enableSpotlight } from './motion.js';
+import { viewTransition, themeReveal, announce, watchVisibility, enableSpotlight, applyMotionPreference } from './motion.js';
 import { describeState, describeError, formatBytes, countryName, ltrIsolate, preferredLocation } from './describeState.js';
 import { createHome } from './views/home.js';
 import { createLocations } from './views/locations.js';
@@ -1364,6 +1364,7 @@ async function boot() {
     try { return localStorage.getItem(THEME_KEY) || 'system'; } catch { return 'system'; }
   })();
   paintTheme(storedTheme);
+  applyMotionPreference();
 
   // The language, and the writing direction that comes with it. The
   // cached copy is what the first frame was painted with; the server
