@@ -359,6 +359,14 @@ pub struct Engine {
     /// routes and address stay in force, but the forwarder is stopped so
     /// packets are dropped. Released on an explicit disconnect or reconnect.
     blocked_tun: Mutex<Option<crate::tun::TunHandle>>,
+    /// Competing default routes suppressed by the kill switch, transferred
+    /// out of a blocked adapter that is being closed for a reconnect. The
+    /// routes stay suppressed in the OS table; these records are the only
+    /// way back, held here until a replacement adapter is proven up (then
+    /// restored) or the user disconnects (then restored). Without them,
+    /// closing the blocked adapter would reopen a physical default route
+    /// while the status still claims traffic is blocked.
+    blocked_routes: Mutex<Vec<crate::tun::SuppressedRoute>>,
     bypass: Arc<SharedBypass>,
     dialer: Arc<Dialer>,
     proxy_owned: Mutex<bool>,
@@ -425,6 +433,7 @@ impl Engine {
             http: Mutex::new(None),
             tun: Mutex::new(None),
             blocked_tun: Mutex::new(None),
+            blocked_routes: Mutex::new(Vec::new()),
             bypass,
             dialer,
             proxy_owned: Mutex::new(false),
@@ -455,6 +464,25 @@ impl Engine {
         *self.proxy_owned.lock() = owned;
     }
 
+    /// Whether a kill-switch block must survive the current attempt:
+    /// a blocked adapter, transferred suppression records, a system proxy
+    /// left pointing at dead listeners, or a block already in force when
+    /// this connect began (proxy mode with `set_system_proxy` off holds no
+    /// other marker). Explicit disconnect is the only way out.
+    fn still_blocked(&self, was_blocked: bool) -> bool {
+        was_blocked
+            || self.blocked_tun.lock().is_some()
+            || !self.blocked_routes.lock().is_empty()
+            || self.proxy_owned()
+    }
+
+    /// Restore any transferred suppressed routes and clear their records.
+    fn restore_blocked_routes(&self) {
+        for route in std::mem::take(&mut *self.blocked_routes.lock()).iter() {
+            crate::tun::restore_suppressed_route(route);
+        }
+    }
+
     /// Drop a kill-switch block: remove the adapter and its routes, or just
     /// clear the flag when proxy mode was holding the system proxy.
     async fn release_kill_switch(&self) {
@@ -463,7 +491,22 @@ impl Engine {
         if let Some(tun) = blocked {
             tun.close().await;
         }
+        self.restore_blocked_routes();
         self.update_status(|st| st.blocked = false);
+    }
+
+    /// Update status only if `gen` is still the current generation. The
+    /// generation check and the write happen in one critical section, so a
+    /// disconnect or newer connect that landed during an await cannot be
+    /// overwritten by a stale transition (zombie Connecting/Connected).
+    fn update_status_if_gen(&self, gen: u64, f: impl FnOnce(&mut Status)) -> bool {
+        let generation = self.generation.lock();
+        if *generation != gen {
+            return false;
+        }
+        let mut st = self.status.lock();
+        f(&mut st);
+        true
     }
 
     pub fn set_state(&self, state: ConnState, error: Option<String>) {
@@ -494,9 +537,8 @@ impl Engine {
             );
             cfg.direct_fallback = false;
         }
-        self.dialer.set_blocked(false);
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        let gen = {
+        let (gen, was_blocked) = {
             // The generation and status are changed together. Otherwise a
             // cancel could land between those two writes and the attempt
             // would continue with a stale generation.
@@ -505,15 +547,17 @@ impl Engine {
             if status.state == ConnState::Connected || status.state == ConnState::Connecting {
                 return Err(format!("already {}", status.state));
             }
+            let was_blocked = status.blocked;
             *generation += 1;
             let gen = *generation;
             *self.connect_cancel.lock() = Some((gen, cancel_tx));
             *status = Status {
                 state: ConnState::Connecting,
                 verifying: cfg.verify_exit,
+                blocked: was_blocked,
                 ..Default::default()
             };
-            gen
+            (gen, was_blocked)
         };
         foxy_core::log::info_at(
             foxy_core::log::Layer::Application,
@@ -545,8 +589,15 @@ impl Engine {
         match result {
             Ok(()) => Ok(()),
             Err(e) if e == "cancelled" => {
-                if *self.generation.lock() == gen {
-                    self.set_state(ConnState::Disconnected, None);
+                let current = *self.generation.lock() == gen;
+                if current {
+                    let still_blocked = self.still_blocked(was_blocked);
+                    self.dialer.set_blocked(still_blocked);
+                    self.update_status(|st| {
+                        st.state = ConnState::Disconnected;
+                        st.error = None;
+                        st.blocked = still_blocked;
+                    });
                 }
                 foxy_core::log::info_at(
                     foxy_core::log::Layer::Application,
@@ -561,9 +612,18 @@ impl Engine {
                 );
                 // A cancelled or superseded attempt must not overwrite the
                 // state of a newer connection, and it must not tear down the
-                // newer attempt's listeners.
-                if *self.generation.lock() == gen {
-                    self.set_state(ConnState::Error, Some(e.clone()));
+                // newer attempt's listeners. The generation guard is scoped
+                // so the parking_lot mutex is never held across the teardown
+                // await (other tasks would block their executor threads on it).
+                let current = *self.generation.lock() == gen;
+                if current {
+                    let still_blocked = self.still_blocked(was_blocked);
+                    self.dialer.set_blocked(still_blocked);
+                    self.update_status(|st| {
+                        st.state = ConnState::Error;
+                        st.error = Some(e.clone());
+                        st.blocked = still_blocked;
+                    });
                     self.teardown_listeners().await;
                 }
                 Err(e)
@@ -571,30 +631,93 @@ impl Engine {
         }
     }
 
-    pub fn cancel(&self) {
+    pub async fn cancel(self: &Arc<Self>) {
         // Use the same lock order as connect publication: generation, then
         // status. If the attempt finishes first, cancel observes Connected
         // and does nothing; if cancel wins, the attempt cannot publish a
         // connected session afterwards.
-        let mut generation = self.generation.lock();
-        let mut status = self.status.lock();
-        if status.state != ConnState::Connecting {
-            return;
-        }
-        *generation += 1;
-        *status = Status {
-            state: ConnState::Disconnected,
-            ..Default::default()
+        let (gen, had_resources) = {
+            let mut generation = self.generation.lock();
+            let mut status = self.status.lock();
+            if status.state != ConnState::Connecting {
+                return;
+            }
+            let blocked = status.blocked;
+            *generation += 1;
+            let gen = *generation;
+            *status = Status {
+                state: ConnState::Disconnected,
+                blocked,
+                ..Default::default()
+            };
+            if let Some((_, tx)) = self.connect_cancel.lock().take() {
+                let _ = tx.send(true);
+            }
+            // "Connecting" covers two very different moments: the initial
+            // attempt (no published resources yet) and an upstream rebuild
+            // (listeners, TUN adapter and system proxy from the live
+            // generation are still published). The latter must be torn down
+            // here, or the listeners keep accepting — through the shared
+            // dialer, potentially direct — after a "cancelled" connect, and
+            // the next publication would overwrite and leak them.
+            let had_resources = self.socks.lock().is_some()
+                || self.http.lock().is_some()
+                || self.tun.lock().is_some()
+                || self.session.lock().is_some();
+            (gen, had_resources)
         };
-        if let Some((_, tx)) = self.connect_cancel.lock().take() {
-            let _ = tx.send(true);
-        }
-        drop(status);
-        drop(generation);
         foxy_core::log::info_at(
             foxy_core::log::Layer::Application,
             "connection attempt cancelled by the user".to_string(),
         );
+        if !had_resources {
+            return;
+        }
+        // Tear the rebuild's resources down like a failed edge, preserving
+        // a kill-switch block (explicit disconnect is what lifts it): the
+        // death watcher for the old generation now sees a stale generation
+        // and stands down, so nobody else owns this cleanup.
+        let kill_switch = self
+            .last_config
+            .lock()
+            .as_ref()
+            .is_some_and(|cfg| cfg.kill_switch);
+        let session = self.session.lock().take();
+        if let Some(session) = &session {
+            session.close();
+        }
+        drop(session);
+        let tun = self.tun.lock().take();
+        if let Some(tun) = tun {
+            if kill_switch {
+                self.dialer.set_blocked(true);
+                tun.stop_forwarding();
+                *self.blocked_tun.lock() = Some(tun);
+            } else {
+                tun.close().await;
+            }
+        }
+        self.teardown_listeners().await;
+        if kill_switch && self.blocked_tun.lock().is_none() {
+            // Proxy mode: keep the dialer blocked so nothing escapes via
+            // the (now stopped) local listeners' dialer paths.
+            self.dialer.set_blocked(true);
+        }
+        if !kill_switch {
+            self.sysproxy.lock().restore();
+            self.set_proxy_owned(false);
+        }
+        self.last_config.lock().take();
+        self.last_pass.lock().take();
+        self.stop_pass_renewal();
+        self.stats.reset();
+        let still_blocked = self.still_blocked(false);
+        self.dialer.set_blocked(still_blocked);
+        self.update_status_if_gen(gen, |st| {
+            st.state = ConnState::Disconnected;
+            st.error = None;
+            st.blocked = still_blocked;
+        });
     }
 
     pub fn cancelling(&self) -> bool {
@@ -673,6 +796,21 @@ impl Engine {
         if self.cancelled(gen, &mut cancel_rx).await {
             return Err("cancelled".to_string());
         }
+
+        // While a kill-switch-blocked adapter holds the default route and
+        // drains packets, control-plane requests (Guardian pass fetch) would
+        // be routed into the draining adapter and time out — a reconnect
+        // from the blocked state could never succeed. Pin the control-plane
+        // hosts to the physical gateway for the duration of this attempt,
+        // the same treatment the edge IPs already get. The pins are removed
+        // when this function returns, on every path.
+        #[cfg(target_os = "windows")]
+        let _control_pins =
+            if self.blocked_tun.lock().is_some() || !self.blocked_routes.lock().is_empty() {
+                pin_control_plane_hosts().await
+            } else {
+                HostPins(Vec::new())
+            };
 
         // Proxy pass (Guardian), with activate retry on token-invalid. The
         // request is dropped immediately when the user cancels instead of
@@ -754,6 +892,23 @@ impl Engine {
                 http.close().await;
                 return Err("cancelled".to_string());
             }
+            // Swap out any blocked adapter holding the "Todnet" Wintun
+            // name/routes before starting a fresh TUN interface. Transfer
+            // its suppressed competing default routes to the engine FIRST:
+            // TunHandle::close restores them, which would reopen a physical
+            // default route for the seconds start_tun needs — and forever
+            // if start_tun then fails, while status claimed blocked. The
+            // records stay in `blocked_routes` (routes still suppressed in
+            // the OS) until the replacement is published and
+            // release_kill_switch restores them, or the user disconnects.
+            let old_tun = self.blocked_tun.lock().take();
+            if let Some(old_tun) = old_tun {
+                let suppressed = old_tun.take_suppressed_routes();
+                if !suppressed.is_empty() {
+                    *self.blocked_routes.lock() = suppressed;
+                }
+                old_tun.close().await;
+            }
             *self.session.lock() = Some(session.clone());
             match crate::tun::start_tun(
                 self.dialer.clone(),
@@ -807,6 +962,12 @@ impl Engine {
         let expires = pass.expires_at().to_rfc3339();
         let mut socks = Some(socks);
         let mut http = Some(http);
+        // Previous generations' slots, taken out at publication so they can
+        // be closed below instead of being overwritten (and leaked) while
+        // their accept tasks keep the old ports bound.
+        let mut old_socks: Option<SocksServer> = None;
+        let mut old_http: Option<HttpProxyServer> = None;
+        let mut old_tun_slot: Option<crate::tun::TunHandle> = None;
         let published = {
             // Cancel and publication are serialized by the generation lock.
             // A cancelled attempt can therefore never overwrite a newer
@@ -817,8 +978,11 @@ impl Engine {
                 false
             } else {
                 *self.session.lock() = Some(session.clone());
+                old_socks = self.socks.lock().take();
                 *self.socks.lock() = socks.take();
+                old_http = self.http.lock().take();
                 *self.http.lock() = http.take();
+                old_tun_slot = self.tun.lock().take();
                 *self.tun.lock() = tun_handle.take();
                 status.state = ConnState::Connected;
                 status.error = None;
@@ -863,10 +1027,23 @@ impl Engine {
             }
             return Err("cancelled".to_string());
         }
+        // Close the previous generation's resources that publication just
+        // replaced (a cancel during a rebuild can leave them live).
+        if let Some(old) = old_socks.take() {
+            old.close().await;
+        }
+        if let Some(old) = old_http.take() {
+            old.close().await;
+        }
+        if let Some(old) = old_tun_slot.take() {
+            old.close().await;
+        }
         // A successful connection ends any kill-switch block held from a
         // previous failure. TUN mode does not use the system proxy, so clear
         // one left pointing at dead local listeners when switching modes.
-        if cfg.tun_mode && self.proxy_owned() {
+        // The same applies in proxy mode when the system proxy was turned
+        // off: a stale proxy pointing at the old listeners must not survive.
+        if self.proxy_owned() && (cfg.tun_mode || !cfg.set_system_proxy) {
             self.sysproxy.lock().restore();
             self.set_proxy_owned(false);
         }
@@ -922,6 +1099,18 @@ impl Engine {
                     foxy_core::log::Layer::Platform,
                     format!("setting system proxy failed: {e}"),
                 );
+                // With the kill switch on, a failed system-proxy apply means
+                // proxy-aware apps bypass the tunnel entirely while the UI
+                // reports Connected. Surface that instead of hiding it in
+                // the log (mirrors TUN mode's resolver-leak hard refusal).
+                if cfg.kill_switch {
+                    self.update_status(|st| {
+                        st.error = Some(
+                            "the system proxy could not be set; apps using it are not protected by the kill switch"
+                                .to_string(),
+                        );
+                    });
+                }
             } else {
                 self.set_proxy_owned(true);
             }
@@ -951,15 +1140,12 @@ impl Engine {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let result = verify_exit_through_proxy(&proxy_addr).await;
-            if *eng.generation.lock() != gen {
-                // The tunnel was disconnected or replaced while the probe
-                // was in flight. Its answer belongs to an old session and
-                // must not overwrite the current status.
-                return;
-            }
+            // Generation-guarded below: if the tunnel was disconnected or
+            // replaced while the probe was in flight, its answer belongs to
+            // an old session and must not overwrite the current status.
             match result {
                 Ok((ip, country, ms)) => {
-                    eng.update_status(|st| {
+                    eng.update_status_if_gen(gen, |st| {
                         st.exit_ip = Some(ip.clone());
                         st.exit_country = country;
                         st.exit_latency_ms = ms;
@@ -972,7 +1158,7 @@ impl Engine {
                     );
                 }
                 Err(e) => {
-                    eng.update_status(|st| {
+                    eng.update_status_if_gen(gen, |st| {
                         st.exit_ip = None;
                         st.exit_country = None;
                         st.exit_latency_ms = None;
@@ -1085,7 +1271,9 @@ impl Engine {
                 lived.as_secs()
             ),
         );
-        self.update_status(|status| {
+        // Generation-guarded: a disconnect that landed after the matches
+        // check above must not be overwritten back to Connecting.
+        self.update_status_if_gen(gen, |status| {
             status.state = ConnState::Connecting;
             status.error = None;
         });
@@ -1121,7 +1309,10 @@ impl Engine {
         session: &Arc<MasqueSession>,
         message: &str,
     ) {
-        {
+        // The generation this teardown owns after invalidating `gen`; status
+        // writes below are guarded by it so a disconnect landing mid-
+        // teardown is not overwritten with Error/blocked.
+        let new_gen = {
             let mut generation = self.generation.lock();
             let mut current = self.session.lock();
             if *generation != gen
@@ -1132,14 +1323,16 @@ impl Engine {
                 return;
             }
             *generation += 1;
+            let new_gen = *generation;
             *current = None;
-        }
+            new_gen
+        };
         let kill_switch = self
             .last_config
             .lock()
             .as_ref()
             .is_some_and(|cfg| cfg.kill_switch);
-        self.update_status(|status| {
+        self.update_status_if_gen(new_gen, |status| {
             status.state = ConnState::Error;
             status.error = Some(if kill_switch {
                 format!("{message}; traffic is blocked (kill switch)")
@@ -1164,7 +1357,7 @@ impl Engine {
                 self.dialer.set_blocked(true);
                 tun.stop_forwarding();
                 *self.blocked_tun.lock() = Some(tun);
-                self.update_status(|st| st.blocked = true);
+                self.update_status_if_gen(new_gen, |st| st.blocked = true);
                 foxy_core::log::error_at(
                     foxy_core::log::Layer::Session,
                     "kill switch: TUN routes stay up but traffic is blocked until reconnect or disconnect",
@@ -1181,7 +1374,7 @@ impl Engine {
             // Proxy mode: leave the system proxy pointing at the dead local
             // listeners so proxy-aware apps cannot silently go direct.
             self.dialer.set_blocked(true);
-            self.update_status(|st| st.blocked = true);
+            self.update_status_if_gen(new_gen, |st| st.blocked = true);
             foxy_core::log::error_at(
                 foxy_core::log::Layer::Session,
                 "kill switch: the system proxy is left pointing at the stopped local proxy",
@@ -1251,12 +1444,21 @@ impl Engine {
                         return false;
                     }
                     let Some(pass) = pass.clone() else {
+                        // Unreachable today (dial_edge only succeeds with a
+                        // pass), but never strand the published slot.
                         session.close();
+                        let mut current = self.session.lock();
+                        if current
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &session))
+                        {
+                            *current = None;
+                        }
                         return false;
                     };
 
                     *self.last_pass.lock() = Some(pass.clone());
-                    self.update_status(|status| {
+                    let applied = self.update_status_if_gen(gen, |status| {
                         status.state = ConnState::Connected;
                         status.error = None;
                         status.expires_at = Some(pass.expires_at().to_rfc3339());
@@ -1269,6 +1471,19 @@ impl Engine {
                         };
                         status.verifying = cfg.verify_exit;
                     });
+                    if !applied {
+                        // Disconnected or superseded while publishing: the
+                        // replacement must not outlive its generation.
+                        session.close();
+                        let mut current = self.session.lock();
+                        if current
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &session))
+                        {
+                            *current = None;
+                        }
+                        return false;
+                    }
                     foxy_core::log::info_at(
                         foxy_core::log::Layer::Session,
                         format!(
@@ -1420,7 +1635,7 @@ impl Engine {
                             break;
                         }
                         *engine.last_pass.lock() = Some(fresh.clone());
-                        engine.update_status(|status| {
+                        if !engine.update_status_if_gen(gen, |status| {
                             status.expires_at = Some(fresh.expires_at().to_rfc3339());
                             status.quota_max = Some(foxy_core::parse_quota(&fresh.quota_max));
                             status.quota_left = Some(foxy_core::parse_quota(&fresh.quota_left));
@@ -1429,7 +1644,9 @@ impl Engine {
                             } else {
                                 Some(fresh.quota_reset.clone())
                             };
-                        });
+                        }) {
+                            break;
+                        }
                         // Renewing the stored pass is not enough: the live
                         // session keeps the bearer it was dialled with, so
                         // every CONNECT was answered 401 from the old expiry
@@ -1490,7 +1707,11 @@ impl Engine {
         // An explicit disconnect is the one path allowed to lift a kill-switch
         // block: the user asked for direct access again.
         self.release_kill_switch().await;
-        *self.generation.lock() += 1;
+        let gen = {
+            let mut generation = self.generation.lock();
+            *generation += 1;
+            *generation
+        };
         if let Some((_, tx)) = self.connect_cancel.lock().take() {
             let _ = tx.send(true);
         }
@@ -1514,10 +1735,14 @@ impl Engine {
         self.stop_pass_renewal();
         self.rapid_deaths.store(0, Ordering::Relaxed);
         self.stats.reset();
-        *self.status.lock() = Status {
-            state: ConnState::Disconnected,
-            ..Default::default()
-        };
+        // Guarded: a newer connect that started during teardown owns the
+        // status now and must not be overwritten back to Disconnected.
+        self.update_status_if_gen(gen, |st| {
+            *st = Status {
+                state: ConnState::Disconnected,
+                ..Default::default()
+            };
+        });
         foxy_core::log::info_at(
             foxy_core::log::Layer::Application,
             "tunnel disconnected and local listeners stopped".to_string(),
@@ -1544,6 +1769,96 @@ impl Default for Engine {
     fn default() -> Self {
         Self::new_inner()
     }
+}
+
+/// Host routes pinning control-plane hosts to the physical gateway while a
+/// kill-switch-blocked adapter holds (and drains) the default route.
+/// Removed on drop, i.e. when the connect attempt finishes either way.
+#[cfg(target_os = "windows")]
+struct HostPins(Vec<crate::tun::netcfg::Route>);
+
+#[cfg(target_os = "windows")]
+impl Drop for HostPins {
+    fn drop(&mut self) {
+        for route in &self.0 {
+            route.remove();
+        }
+    }
+}
+
+/// Best-effort pinning of the Guardian/FxA hosts (see `HostPins`). If
+/// resolution or pinning fails, the connect proceeds unpinned and will
+/// likely time out — failing closed with the block preserved, which is the
+/// correct outcome for a kill switch.
+#[cfg(target_os = "windows")]
+async fn pin_control_plane_hosts() -> HostPins {
+    use std::net::IpAddr;
+
+    let mut pins = Vec::new();
+    let Ok((gateway, gw_idx)) =
+        crate::tun::netcfg::physical_gateway(crate::tun::netcfg::ADAPTER_NAME)
+    else {
+        foxy_core::log::warn_at(
+            foxy_core::log::Layer::Network,
+            "kill switch: no physical gateway found to pin control-plane hosts for reconnect",
+        );
+        return HostPins(pins);
+    };
+    let mut hosts: Vec<String> = Vec::new();
+    for url in [
+        foxy_auth::endpoints::guardian_endpoint(),
+        foxy_auth::endpoints::fxa_auth_server(),
+        foxy_auth::endpoints::serverlist_url(),
+    ] {
+        if let Ok(parsed) = reqwest::Url::parse(&url) {
+            if let Some(host) = parsed.host_str() {
+                hosts.push(host.to_string());
+            }
+        }
+    }
+    hosts.dedup();
+    for host in hosts {
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::lookup_host(format!("{host}:443")),
+        )
+        .await;
+        let Ok(Ok(addrs)) = resolved else {
+            foxy_core::log::warn_at(
+                foxy_core::log::Layer::Network,
+                format!(
+                    "kill switch: could not resolve control-plane host {host} for reconnect pin"
+                ),
+            );
+            continue;
+        };
+        for addr in addrs {
+            let v4 = match addr.ip() {
+                IpAddr::V4(v) => v,
+                IpAddr::V6(v) => match v.to_ipv4_mapped() {
+                    Some(v) => v,
+                    None => continue,
+                },
+            };
+            match crate::tun::netcfg::add_host_route(v4, gateway, gw_idx) {
+                Ok(route) => pins.push(route),
+                Err(e) => foxy_core::log::warn_at(
+                    foxy_core::log::Layer::Network,
+                    format!("kill switch: could not pin {host} ({v4}) for reconnect: {e}"),
+                ),
+            }
+        }
+    }
+    if !pins.is_empty() {
+        foxy_core::log::info_at(
+            foxy_core::log::Layer::Network,
+            format!(
+                "kill switch: pinned {} control-plane host route(s) via the physical gateway for reconnect",
+                pins.len()
+            ),
+        );
+    }
+    HostPins(pins)
 }
 
 async fn fetch_pass_with_retry(access: &str) -> Result<foxy_auth::ProxyPassInfo, String> {
@@ -1724,4 +2039,63 @@ async fn verify_exit_through_proxy(
         .filter(|v| !v.is_empty())
         .ok_or_else(|| "the exit probe response did not contain a public IP address".to_string())?;
     Ok((ip, country, Some(started.elapsed().as_millis() as i64)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_connect_config() -> ConnectConfig {
+        ConnectConfig {
+            auth: Auth::new(String::new(), String::new(), 0),
+            location: None,
+            transport: "auto".to_string(),
+            verify_exit: false,
+            direct_fallback: false,
+            kill_switch: true,
+            tun_mode: false,
+            set_system_proxy: true,
+            socks_port: 0,
+            http_port: 0,
+            bypass_domains: Vec::new(),
+            doh_endpoint: String::new(),
+            latencies: std::collections::HashMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_reconnect_preserves_kill_switch_block_until_disconnect() {
+        let engine = Engine::new();
+        engine.dialer.set_blocked(true);
+        engine.set_proxy_owned(true);
+        engine.update_status(|st| {
+            st.state = ConnState::Error;
+            st.blocked = true;
+        });
+
+        let err = engine.connect(minimal_connect_config()).await.unwrap_err();
+        assert!(!err.is_empty());
+        assert!(engine.status().blocked);
+        assert!(engine.dialer.blocked.load(Ordering::Relaxed));
+
+        engine.disconnect().await;
+        assert!(!engine.status().blocked);
+        assert!(!engine.dialer.blocked.load(Ordering::Relaxed));
+        assert!(!engine.proxy_owned());
+    }
+
+    #[tokio::test]
+    async fn connect_while_connecting_does_not_clear_dialer_block() {
+        let engine = Engine::new();
+        engine.dialer.set_blocked(true);
+        engine.update_status(|st| {
+            st.state = ConnState::Connecting;
+            st.blocked = true;
+        });
+
+        let err = engine.connect(minimal_connect_config()).await.unwrap_err();
+        assert_eq!(err, "already connecting");
+        assert!(engine.dialer.blocked.load(Ordering::Relaxed));
+        assert!(engine.status().blocked);
+    }
 }

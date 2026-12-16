@@ -69,6 +69,7 @@ impl SocksServer {
                 let dialer = dialer.clone();
                 let stats = stats.clone();
                 let mut clients = clients.lock().await;
+                while clients.try_join_next().is_some() {}
                 clients.spawn(async move {
                     let _ = handle_client(socket, dialer, stats).await;
                 });
@@ -77,10 +78,10 @@ impl SocksServer {
         self.accept_task = Some(task);
     }
 
-    pub async fn close(self) {
+    pub async fn close(mut self) {
         self.closed
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(t) = self.accept_task {
+        if let Some(t) = self.accept_task.take() {
             t.abort();
             let _ = t.await;
         }
@@ -90,6 +91,23 @@ impl SocksServer {
         let mut clients = self.clients.lock().await;
         clients.abort_all();
         while clients.join_next().await.is_some() {}
+    }
+}
+
+impl Drop for SocksServer {
+    /// Last-resort cleanup if a started server is dropped without `close()`
+    /// (a slot overwritten at publication, a panic path): dropping the
+    /// JoinHandle alone would detach the accept task, keeping the listener
+    /// bound and accepting indefinitely.
+    fn drop(&mut self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+        }
+        if let Ok(mut clients) = self.clients.try_lock() {
+            clients.abort_all();
+        }
     }
 }
 

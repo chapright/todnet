@@ -13,7 +13,10 @@ use crate::stats::{ByteDirection, Stats};
 
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Idle limit for a response read: each read gets this budget, so a long
+/// download with bytes flowing is never cut off (the previous total-cap
+/// truncated every >120s response, however active).
+const RESPONSE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_HEADER_LINE: usize = 8 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 100;
@@ -80,6 +83,7 @@ impl HttpProxyServer {
                 let dialer = dialer.clone();
                 let stats = stats.clone();
                 let mut clients = clients.lock().await;
+                while clients.try_join_next().is_some() {}
                 clients.spawn(async move {
                     let _ = handle_client(socket, dialer, stats).await;
                 });
@@ -88,10 +92,10 @@ impl HttpProxyServer {
         self.accept_task = Some(task);
     }
 
-    pub async fn close(self) {
+    pub async fn close(mut self) {
         self.closed
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(t) = self.accept_task {
+        if let Some(t) = self.accept_task.take() {
             t.abort();
             let _ = t.await;
         }
@@ -101,6 +105,23 @@ impl HttpProxyServer {
         let mut clients = self.clients.lock().await;
         clients.abort_all();
         while clients.join_next().await.is_some() {}
+    }
+}
+
+impl Drop for HttpProxyServer {
+    /// Last-resort cleanup if a started server is dropped without `close()`
+    /// (a slot overwritten at publication, a panic path): dropping the
+    /// JoinHandle alone would detach the accept task, keeping the listener
+    /// bound and accepting indefinitely.
+    fn drop(&mut self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+        }
+        if let Ok(mut clients) = self.clients.try_lock() {
+            clients.abort_all();
+        }
     }
 }
 
@@ -348,20 +369,52 @@ async fn handle_plain_http(
     // The forwarded request already carries `Connection: close`, so the
     // origin ends the response and the copy below finishes on EOF.
     let mut client = reader.into_inner();
-    let copied = tokio::time::timeout(
-        RESPONSE_TIMEOUT,
-        crate::stats::copy_counted(&mut tunnel, &mut client, &stats, ByteDirection::Down),
-    )
-    .await;
-    if let Ok(Ok(down)) = copied {
-        foxy_core::log::debug_at(
-            foxy_core::log::Layer::Transport,
-            format!(
-                "flow={flow_id} HTTP request target={authority} closed duration_ms={} response_bytes={down}",
-                started.elapsed().as_millis()
-            ),
-        );
+    // Copy with a per-read idle timeout rather than a total cap: a steady
+    // download may run for minutes, but a stalled origin must not hold the
+    // task forever.
+    let mut writer = crate::stats::CountingWriter::new(&mut client, &stats, ByteDirection::Down);
+    let mut buffer = vec![0u8; COPY_BUFFER];
+    let mut down: u64 = 0;
+    loop {
+        match tokio::time::timeout(RESPONSE_IDLE_TIMEOUT, tunnel.read(&mut buffer)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                down += n as u64;
+                if let Err(e) = writer.write_all(&buffer[..n]).await {
+                    foxy_core::log::debug_at(
+                        foxy_core::log::Layer::Transport,
+                        format!("flow={flow_id} HTTP response copy stopped: {e}"),
+                    );
+                    break;
+                }
+            }
+            Ok(Err(e)) => {
+                foxy_core::log::debug_at(
+                    foxy_core::log::Layer::Transport,
+                    format!("flow={flow_id} HTTP response read stopped: {e}"),
+                );
+                break;
+            }
+            Err(_) => {
+                foxy_core::log::debug_at(
+                    foxy_core::log::Layer::Transport,
+                    format!(
+                        "flow={flow_id} HTTP response idle for {:?}; closing target={authority}",
+                        RESPONSE_IDLE_TIMEOUT
+                    ),
+                );
+                break;
+            }
+        }
     }
+    let _ = writer.shutdown().await;
+    foxy_core::log::debug_at(
+        foxy_core::log::Layer::Transport,
+        format!(
+            "flow={flow_id} HTTP request target={authority} closed duration_ms={} response_bytes={down}",
+            started.elapsed().as_millis()
+        ),
+    );
     Ok(())
 }
 
@@ -455,12 +508,9 @@ where
     let mut headers = Vec::new();
     let mut total = line.len();
     loop {
-        if headers.len() >= MAX_HEADERS {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "too many HTTP headers",
-            ));
-        }
+        // The count is checked after a header is parsed (below), not before
+        // reading the next line: checking here rejected a request with
+        // exactly MAX_HEADERS headers before its terminating blank line.
         let raw = read_bounded_line(reader, MAX_HEADER_LINE)
             .await?
             .ok_or_else(|| {
@@ -498,10 +548,27 @@ where
                 "invalid header name",
             ));
         }
+        // Lines are split on LF only, so a bare CR inside a value would
+        // survive trimming and be forwarded verbatim — becoming a second
+        // header line at the origin, past this proxy's hop-by-hop and
+        // Content-Length sanitization. Reject control bytes (except HTAB,
+        // the legal whitespace) anywhere in the value.
+        if has_ctl(value.as_bytes()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "control character in header value",
+            ));
+        }
         headers.push(Header {
             name: name.to_string(),
             value: value.trim_matches([' ', '\t']).to_string(),
         });
+        if headers.len() > MAX_HEADERS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "too many HTTP headers",
+            ));
+        }
     }
 
     Ok(RequestHead {
@@ -510,6 +577,14 @@ where
         version: version.to_string(),
         headers,
     })
+}
+
+/// True when the bytes contain a control character other than HTAB. A
+/// trailing CRLF/LF is stripped by callers first where applicable.
+fn has_ctl(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .any(|byte| (*byte < 0x20 && *byte != b'\t') || *byte == 0x7f)
 }
 
 fn is_token(value: &str) -> bool {
@@ -764,24 +839,52 @@ where
 {
     let mut buffer = vec![0u8; COPY_BUFFER];
     loop {
-        let line = read_bounded_line(reader, MAX_CHUNK_LINE)
-            .await?
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated chunked body")
-            })?;
+        // Chunk-size and trailer lines get the same read budget as chunk
+        // data: without it a client stalling before the CRLF would hold
+        // the dialled upstream tunnel indefinitely.
+        let line =
+            tokio::time::timeout(BODY_READ_TIMEOUT, read_bounded_line(reader, MAX_CHUNK_LINE))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "chunk-size line timed out")
+                })??
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated chunked body")
+                })?;
         let size = parse_chunk_size(&line)?;
         write_counted(writer, &line, stats).await?;
         if size == 0 {
             let mut trailer_bytes = 0usize;
             loop {
-                let trailer = read_bounded_line(reader, MAX_HEADER_LINE)
-                    .await?
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "truncated chunked trailers",
-                        )
-                    })?;
+                let trailer = tokio::time::timeout(
+                    BODY_READ_TIMEOUT,
+                    read_bounded_line(reader, MAX_HEADER_LINE),
+                )
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "chunk trailer line timed out",
+                    )
+                })??
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated chunked trailers",
+                    )
+                })?;
+                // Trailers are forwarded verbatim; a bare CR inside one
+                // would inject a header line at the origin.
+                let content = trailer
+                    .strip_suffix(b"\r\n")
+                    .or_else(|| trailer.strip_suffix(b"\n"))
+                    .unwrap_or(&trailer);
+                if has_ctl(content) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "control character in chunk trailer",
+                    ));
+                }
                 trailer_bytes = trailer_bytes.saturating_add(trailer.len());
                 if trailer_bytes > MAX_TRAILER_BYTES {
                     return Err(std::io::Error::new(

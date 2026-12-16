@@ -500,16 +500,20 @@ impl MasqueSession {
         if !self.is_alive() {
             return Err(MasqueError::NoSession);
         }
+        // Validate before consuming a permit, and bound the whole operation
+        // (slot wait included) by the session timeout: with every slot held
+        // by idle tunnels, an unbounded acquire would park this task (and
+        // its socket) forever with no error to the caller.
+        let authority = canonical_authority(authority)?;
+        let timeout = self.handle.timeout;
+        let deadline = tokio::time::Instant::now() + timeout;
         // Wait for a slot rather than opening an unbounded number of streams.
         // The permit is owned so the TunnelConn can hold it until it closes.
-        let _permit = self
-            .handle
-            .capacity
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| MasqueError::Unhealthy("CONNECT capacity closed".to_string()))?;
-        let authority = canonical_authority(authority)?;
+        let _permit =
+            tokio::time::timeout_at(deadline, self.handle.capacity.clone().acquire_owned())
+                .await
+                .map_err(|_| MasqueError::OpenTimeout(timeout))?
+                .map_err(|_| MasqueError::Unhealthy("CONNECT capacity closed".to_string()))?;
         let stream_id = self.handle.next_stream.fetch_add(1, Ordering::Relaxed);
         let in_flight = self.handle.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
         let _in_flight_guard = InFlightGuard {
@@ -525,7 +529,7 @@ impl MasqueSession {
                 ),
             );
         }
-        self.open_tunnel_inner(&authority, stream_id, flow_id, _permit)
+        self.open_tunnel_inner(&authority, stream_id, flow_id, _permit, deadline)
             .await
     }
 
@@ -535,6 +539,7 @@ impl MasqueSession {
         stream_id: u64,
         flow_id: u64,
         permit: tokio::sync::OwnedSemaphorePermit,
+        deadline: tokio::time::Instant,
     ) -> Result<TunnelConn, MasqueError> {
         let token = self.handle.token();
         let started = std::time::Instant::now();
@@ -547,7 +552,6 @@ impl MasqueSession {
             ),
         );
         let timeout = self.handle.timeout;
-        let deadline = tokio::time::Instant::now() + timeout;
         let mut sender = self.handle.sender.clone();
         sender = tokio::time::timeout_at(deadline, sender.ready())
             .await
@@ -607,9 +611,15 @@ impl MasqueSession {
             let mut body = response.into_body();
             let mut text = Vec::new();
             loop {
-                let chunk = tokio::time::timeout_at(deadline, body.data())
-                    .await
-                    .map_err(|_| MasqueError::OpenTimeout(timeout))?;
+                // The status is already an explicit refusal. A slow error
+                // body must not reclassify it as a transport timeout —
+                // callers treat OpenTimeout as retryable elsewhere (up to
+                // direct fallback), which would defeat the edge's explicit
+                // rejection. Keep whatever arrived and report the status.
+                let chunk = match tokio::time::timeout_at(deadline, body.data()).await {
+                    Ok(chunk) => chunk,
+                    Err(_) => break,
+                };
                 let Some(chunk) = chunk else {
                     break;
                 };

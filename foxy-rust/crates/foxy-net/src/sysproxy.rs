@@ -39,6 +39,7 @@ impl SystemProxy {
 
     pub fn recover() -> bool {
         let path = foxy_core::appdir::path("proxy-restore.json");
+        foxy_core::atomic::recover(&path);
         let data = match std::fs::read(&path) {
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
@@ -104,17 +105,11 @@ impl SystemProxy {
             e
         })?;
         inner.snapshot = Some(snap.clone());
-        // Persist before touching the registry (crash safety).
+        // Persist before touching the registry (crash safety), atomically:
+        // a plain truncate-and-write could leave a corrupt snapshot after a
+        // power loss in exactly the window this file exists for, and
+        // recover() would then refuse to restore anything.
         let path = foxy_core::appdir::path("proxy-restore.json");
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| {
-                foxy_core::log::error_at(
-                    foxy_core::log::Layer::Platform,
-                    format!("could not create the system-proxy recovery directory: {e}"),
-                );
-                e
-            })?;
-        }
         let data = serde_json::to_string_pretty(&snap).map_err(|e| {
             foxy_core::log::error_at(
                 foxy_core::log::Layer::Platform,
@@ -122,12 +117,12 @@ impl SystemProxy {
             );
             std::io::Error::new(std::io::ErrorKind::InvalidData, e)
         })?;
-        std::fs::write(&path, data).map_err(|e| {
+        foxy_core::atomic::write(&path, data.as_bytes()).map_err(|e| {
             foxy_core::log::error_at(
                 foxy_core::log::Layer::Platform,
                 format!("could not persist the system-proxy recovery snapshot: {e}"),
             );
-            e
+            std::io::Error::other(format!("{e}"))
         })?;
         match write_proxy(host, port) {
             Ok(()) => {
@@ -160,7 +155,11 @@ impl SystemProxy {
 
     pub fn restore(&self) {
         let mut inner = self.inner.lock();
-        if !inner.applied {
+        // Also attempt when a snapshot exists but `applied` is false: an
+        // apply whose write_proxy failed and whose immediate rollback also
+        // failed leaves exactly that state, and restore() must be able to
+        // retry from the snapshot instead of early-returning forever.
+        if !inner.applied && inner.snapshot.is_none() {
             return;
         }
         let snap = inner.snapshot.clone();

@@ -478,8 +478,8 @@ impl DnsRelay {
         }
 
         let mut last = String::new();
-        for idx in candidates {
-            match self.post(idx, query, DNS_UPSTREAM_TIMEOUT, false).await {
+        for (idx, probe) in candidates {
+            match self.post(idx, query, DNS_UPSTREAM_TIMEOUT, probe).await {
                 Ok(resp) => {
                     self.mark_up(idx);
                     if is_cacheable_dns_response(&resp) {
@@ -514,7 +514,18 @@ impl DnsRelay {
             return Err(format!("{} is temporarily benched", endpoint.host));
         }
 
-        let lease = self.lease(idx).await?;
+        // The budget covers connection setup as well as the exchange:
+        // `lease` holds the endpoint lock across dial+TLS+H2, so an
+        // unbounded setup at a stalling resolver would wedge the endpoint
+        // (warmup has no outer caller timeout to free it).
+        let lease = tokio::time::timeout(budget, self.lease(idx))
+            .await
+            .map_err(|_| {
+                format!(
+                    "{} connection setup did not answer within {budget:?}",
+                    endpoint.host
+                )
+            })??;
         let result = tokio::time::timeout(budget, self.exchange_doh(&lease, query)).await;
         match result {
             Ok(Ok(response)) => Ok(response),
@@ -695,9 +706,14 @@ impl DnsRelay {
     /// The endpoints to try, in order, skipping any that failed recently.
     /// When every endpoint is benched, one half-open probe is allowed so two
     /// transient failures cannot turn into a full minute-long DNS outage.
-    fn candidates(&self) -> Vec<usize> {
-        let available: Vec<usize> = (0..self.endpoints.len())
+    /// The probe flag must reach `post` as `ignore_bench`: returning the
+    /// synthetic "temporarily benched" error for it (and benching on that
+    /// error) pushed both horizons forward forever under retry traffic, so
+    /// the probe never actually touched the network.
+    fn candidates(&self) -> Vec<(usize, bool)> {
+        let available: Vec<(usize, bool)> = (0..self.endpoints.len())
             .filter(|idx| !self.endpoints[*idx].is_benched())
+            .map(|idx| (idx, false))
             .collect();
         if !available.is_empty() {
             return available;
@@ -708,7 +724,7 @@ impl DnsRelay {
             .enumerate()
             .filter_map(|(idx, endpoint)| endpoint.bench_until().map(|until| (until, idx)))
             .min_by_key(|(until, _)| *until)
-            .map(|(_, idx)| idx);
+            .map(|(_, idx)| (idx, true));
         earliest.into_iter().collect()
     }
 
@@ -813,18 +829,23 @@ where
 pub async fn serve_tcp(mut tcp: ipstack::IpStackTcpStream, relay: Arc<DnsRelay>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    // Per-read idle budget: a client that opens DNS-over-TCP and stalls
+    // must not hold this task (and its connection slot) indefinitely.
+    const READ_TIMEOUT: Duration = Duration::from_secs(10);
     loop {
         let mut len = [0u8; 2];
-        if tcp.read_exact(&mut len).await.is_err() {
-            return;
+        match tokio::time::timeout(READ_TIMEOUT, tcp.read_exact(&mut len)).await {
+            Ok(Ok(_)) => {}
+            _ => return,
         }
         let n = u16::from_be_bytes(len) as usize;
         if n == 0 || n > DNS_MAX_RESPONSE {
             return;
         }
         let mut query = vec![0u8; n];
-        if tcp.read_exact(&mut query).await.is_err() {
-            return;
+        match tokio::time::timeout(READ_TIMEOUT, tcp.read_exact(&mut query)).await {
+            Ok(Ok(_)) => {}
+            _ => return,
         }
         let resp = match relay.handle(&query).await {
             Ok(r) => r,
@@ -836,8 +857,9 @@ pub async fn serve_tcp(mut tcp: ipstack::IpStackTcpStream, relay: Arc<DnsRelay>)
         let mut out = Vec::with_capacity(2 + resp.len());
         out.extend_from_slice(&(resp.len() as u16).to_be_bytes());
         out.extend_from_slice(&resp);
-        if tcp.write_all(&out).await.is_err() {
-            return;
+        match tokio::time::timeout(READ_TIMEOUT, tcp.write_all(&out)).await {
+            Ok(Ok(())) => {}
+            _ => return,
         }
     }
 }

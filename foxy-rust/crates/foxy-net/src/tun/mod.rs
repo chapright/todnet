@@ -73,6 +73,23 @@ fn ensure_wintun_dll() -> Result<std::path::PathBuf, String> {
     Ok(path)
 }
 
+/// A competing default route suppressed by the kill switch. On Windows this
+/// is the real route record; elsewhere TUN does not exist and the type is a
+/// placeholder so engine code stays platform-neutral.
+#[cfg(target_os = "windows")]
+pub type SuppressedRoute = netcfg::DefaultRoute;
+#[cfg(not(target_os = "windows"))]
+pub type SuppressedRoute = ();
+
+/// Put a suppressed competing default route back (see
+/// `TunHandle::take_suppressed_routes`).
+pub fn restore_suppressed_route(route: &SuppressedRoute) {
+    #[cfg(target_os = "windows")]
+    route.restore();
+    #[cfg(not(target_os = "windows"))]
+    let _ = route;
+}
+
 pub struct TunHandle {
     adapter_name: String,
     adapter_ip: String,
@@ -149,6 +166,23 @@ impl TunHandle {
                     saved.push(route.clone());
                 }
             }
+        }
+    }
+
+    /// Detach the suppressed competing default routes WITHOUT restoring
+    /// them. Used when swapping a blocked adapter for a fresh one: closing
+    /// the old adapter must not reopen a physical default route in the
+    /// window before the replacement adapter's own default route exists.
+    /// The caller owns the returned records and restores them only once a
+    /// replacement is proven up (or on an explicit disconnect).
+    pub fn take_suppressed_routes(&self) -> Vec<crate::tun::SuppressedRoute> {
+        #[cfg(target_os = "windows")]
+        {
+            std::mem::take(&mut *self.suppressed_routes.lock())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Vec::new()
         }
     }
 
@@ -459,6 +493,21 @@ async fn configure_network(
             None
         }
     };
+    // Without a physical gateway the edge addresses cannot be pinned off
+    // the tunnel: the MASQUE connection's own packets would be captured by
+    // the new default route and looped into the adapter (recursive dial /
+    // blackhole). Refuse to start rather than install a broken tunnel;
+    // the caller cleans up routes and reports the failure.
+    if gateway.is_none()
+        && edge_ips
+            .iter()
+            .any(|ip| matches!(ip, std::net::IpAddr::V4(_)))
+    {
+        return Err(
+            "no physical default gateway found; cannot keep the VPN edge outside the tunnel"
+                .to_string(),
+        );
+    }
     if let Some((gw, gw_idx)) = gateway {
         for ip in edge_ips {
             let Some(v4) = ip_v4(*ip) else { continue };

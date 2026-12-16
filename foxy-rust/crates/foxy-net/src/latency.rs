@@ -42,12 +42,25 @@ impl LatencyCache {
     }
 
     pub fn get(&self, host: &str) -> Option<i64> {
-        let v = self.values.read();
-        let e = v.get(host)?;
-        if e.at.elapsed() > self.ttl {
-            return None;
+        let expired = {
+            let v = self.values.read();
+            let e = v.get(host)?;
+            if e.at.elapsed() > self.ttl {
+                true
+            } else {
+                return Some(e.ms);
+            }
+        };
+        if expired {
+            // Evict on access: `prune()` has no periodic caller, so without
+            // this, expired entries for hosts never probed again accumulate
+            // for the process lifetime.
+            let mut v = self.values.write();
+            if v.get(host).is_some_and(|e| e.at.elapsed() > self.ttl) {
+                v.remove(host);
+            }
         }
-        Some(e.ms)
+        None
     }
 
     pub fn set(&self, host: &str, ms: i64) {
