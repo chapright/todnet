@@ -162,9 +162,29 @@ where
     R: AsyncRead + Unpin + ?Sized,
     W: AsyncWrite + Unpin + ?Sized,
 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     let mut writer = CountingWriter::new(writer, stats, direction);
-    let result = tokio::io::copy(reader, &mut writer).await;
-    let _ = tokio::io::AsyncWriteExt::shutdown(&mut writer).await;
+    // Buffered copy with a large buffer instead of tokio::io::copy's small
+    // one: over the tunnel each read is at most one HTTP/2 DATA frame, and
+    // release_capacity/WINDOW_UPDATE traffic per 8KB chunk adds noticeable
+    // overhead at high RTT. Counting still happens in the writer, after
+    // successful writes only.
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    let result = loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) => break Ok(total),
+            Ok(n) => {
+                total += n as u64;
+                if let Err(e) = writer.write_all(&buffer[..n]).await {
+                    break Err(e);
+                }
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    let _ = writer.shutdown().await;
     result
 }
 

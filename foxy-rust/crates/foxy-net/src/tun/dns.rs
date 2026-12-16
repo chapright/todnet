@@ -610,6 +610,9 @@ impl DnsRelay {
         );
         let (sender, connection) = h2::client::Builder::new()
             .initial_window_size(1_000_000)
+            // Connection window defaults to 64KB shared across streams
+            // (see masque.rs); concurrent queries share it here too.
+            .initial_connection_window_size(16 * 1024 * 1024)
             .max_header_list_size(16 * 1024)
             .handshake(tls)
             .await

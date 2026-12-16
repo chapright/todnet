@@ -412,6 +412,17 @@ pub async fn start_tun(
     let mut stack_config = ipstack::IpStackConfig::default();
     stack_config.mtu = netcfg::MTU;
     stack_config.udp_timeout = Duration::from_secs(30);
+    // ipstack defaults are conservative (16KB read buffer / unacked cap):
+    // the advertised receive window is the free read buffer, so every flow
+    // is window-limited to 16KB in flight toward the OS. Raise both; the
+    // window advertisement saturates at 64KB (u16, no scaling in ipstack)
+    // and buffers only grow as data actually arrives.
+    {
+        let mut tcp_config = ipstack::TcpConfig::default();
+        tcp_config.read_buffer_size = 256 * 1024;
+        tcp_config.max_unacked_bytes = 256 * 1024;
+        stack_config.tcp_config = Arc::new(tcp_config);
+    }
     let stack = ipstack::IpStack::new(stack_config, device);
     let has_bypass = dialer.has_bypass();
 

@@ -103,9 +103,12 @@ pub async fn normalize_proxy_url(host: &str) -> anyhow::Result<EdgeAddr> {
             Vec::new()
         }
     };
-    // Prefer IPv4: a host with a blackholed IPv6 route otherwise pays the
-    // TCP timeout before the IPv4 address is tried.
-    ips.sort_by_key(|ip| if ip.is_ipv4() { 0 } else { 1 });
+    // Globally routable addresses first (a fake-IP resolver may mix
+    // 198.18/15 placeholders into the answer — those only exist inside
+    // that other tunnel and TLS-dialling them fails), then IPv4 before
+    // IPv6 (a blackholed IPv6 route otherwise pays the TCP timeout
+    // before the IPv4 address is tried).
+    ips.sort_by_key(|ip| (!crate::addressing::is_global(*ip), !ip.is_ipv4()));
     foxy_core::log::debug_at(
         foxy_core::log::Layer::Network,
         format!(
@@ -214,6 +217,24 @@ pub struct MasqueSession {
     pass_rejected: AtomicBool,
 }
 
+/// HTTP/2 client settings for the edge connection. The connection-level
+/// window is separate from the per-stream one and defaults to 64KB
+/// *shared by every stream*: aggregate throughput is then capped at
+/// ~64KB per edge RTT (~300KB/s to a European edge), and DATA queued
+/// inside the h2 layer for slow readers holds that capacity hostage for
+/// all other streams — downloads stall together with connections sitting
+/// "active" but transferring nothing. Advertise a window sized for a
+/// high-BDP path; total in-flight receive buffering stays bounded by it.
+fn client_builder() -> h2::client::Builder {
+    let mut builder = h2::client::Builder::new();
+    builder
+        .initial_window_size(1_000_000)
+        .initial_connection_window_size(16 * 1024 * 1024)
+        .max_header_list_size(16 * 1024)
+        .max_frame_size(16_384);
+    builder
+}
+
 pub async fn dial_h2(
     edge: &EdgeAddr,
     bearer_token: &str,
@@ -250,9 +271,9 @@ pub async fn dial_h2(
         let lookup = tokio::net::lookup_host((edge.host.as_str(), edge.port))
             .await
             .map_err(|e| anyhow::anyhow!("resolve {}: {e}", edge.host))?;
-        addrs = crate::addressing::ipv4_first(lookup);
+        addrs = crate::addressing::global_first(crate::addressing::ipv4_first(lookup));
     } else {
-        addrs = crate::addressing::ipv4_first(addrs);
+        addrs = crate::addressing::global_first(crate::addressing::ipv4_first(addrs));
     }
     anyhow::ensure!(!addrs.is_empty(), "no addresses for {}", edge.host);
 
@@ -336,10 +357,7 @@ pub async fn dial_h2(
         foxy_core::log::Layer::Presentation,
         format!("HTTP/2 handshake starting host={}", edge.host),
     );
-    let (sender, mut connection) = h2::client::Builder::new()
-        .initial_window_size(1_000_000)
-        .max_header_list_size(16 * 1024)
-        .max_frame_size(16_384)
+    let (sender, mut connection) = client_builder()
         .handshake(tls)
         .await
         .map_err(|e| anyhow::anyhow!("HTTP/2 handshake: {e}"))?;
@@ -995,6 +1013,96 @@ mod tests {
         assert!(session.pass_rejected());
         assert!(*dead.borrow_and_update());
 
+        session.close();
+        server.abort();
+    }
+
+    /// Regression: with the h2 default connection window (64KiB shared by
+    /// all streams), a server that sends on several streams while the
+    /// client reads nothing stalls at ~64KiB total. The production builder
+    /// advertises 16MiB, so 4×512KiB must flow into h2 buffers un-read.
+    /// The duplex pipe is tiny (8KiB) so the h2 windows — not the pipe —
+    /// are what admit the data.
+    #[tokio::test]
+    async fn connection_window_admits_megabytes_across_streams_unread() {
+        use std::task::Poll;
+
+        let (client_io, server_io) = tokio::io::duplex(8 * 1024);
+        let (sender, client_connection) = client_builder().handshake(client_io).await.unwrap();
+        let conn = tokio::spawn(async move {
+            let _ = client_connection.await;
+        });
+        let conn_abort = conn.abort_handle();
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<()>(8);
+        let server = tokio::spawn(async move {
+            let mut server = h2::server::handshake(server_io).await.unwrap();
+            while let Some(accepted) = server.accept().await {
+                let Ok((_request, mut respond)) = accepted else {
+                    break;
+                };
+                let response = http::Response::builder().status(200).body(()).unwrap();
+                let mut body = match respond.send_response(response, false) {
+                    Ok(body) => body,
+                    Err(_) => continue,
+                };
+                let done = done_tx.clone();
+                tokio::spawn(async move {
+                    let chunk = Bytes::from(vec![b'x'; 16 * 1024]);
+                    let mut sent = 0usize;
+                    while sent < 512 * 1024 {
+                        body.reserve_capacity(chunk.len());
+                        let granted = std::future::poll_fn(|cx| match body.poll_capacity(cx) {
+                            Poll::Ready(Some(Ok(capacity))) => Poll::Ready(capacity),
+                            Poll::Ready(Some(Err(_))) | Poll::Ready(None) => Poll::Ready(0),
+                            Poll::Pending => Poll::Pending,
+                        })
+                        .await;
+                        if granted == 0 || body.send_data(chunk.clone(), false).is_err() {
+                            return;
+                        }
+                        sent += chunk.len();
+                    }
+                    let _ = body.send_data(Bytes::new(), true);
+                    let _ = done.send(()).await;
+                });
+            }
+        });
+        let keepalive = tokio::spawn(async {});
+        let keepalive_abort = keepalive.abort_handle();
+        let (dead_tx, dead_rx) = tokio::sync::watch::channel(false);
+        let session = MasqueSession {
+            handle: Arc::new(H2Handle {
+                sender,
+                alive: Arc::new(AtomicBool::new(true)),
+                token: Arc::new(parking_lot::Mutex::new("tok".to_string())),
+                in_flight: Arc::new(AtomicI64::new(0)),
+                capacity: Arc::new(tokio::sync::Semaphore::new(128)),
+                next_stream: AtomicU64::new(1),
+                proxy_host: "edge.test:2499".to_string(),
+                timeout: Duration::from_secs(5),
+                conn_abort,
+                keepalive_abort,
+            }),
+            conn,
+            keepalive,
+            watch_dead: dead_rx,
+            dead_tx,
+            pass_rejected: AtomicBool::new(false),
+        };
+
+        let mut tunnels = Vec::new();
+        for i in 0..4 {
+            tunnels.push(session.open_tunnel("example.test:443", i).await.unwrap());
+        }
+        // Deliberately read nothing: completion of all four sends proves
+        // the connection window admitted 2MiB in flight.
+        for _ in 0..4 {
+            tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
+                .await
+                .expect("server send stalled below the advertised connection window")
+                .unwrap();
+        }
+        drop(tunnels);
         session.close();
         server.abort();
     }
