@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Todnet</title>
+  <link rel="icon" href="/icon.ico">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header class="topbar" id="topbar">
+    <button class="brand" id="brandBtn" type="button" title="Todnet">
+      <span class="brand-dot" id="brandDot" data-tone="idle" aria-hidden="true"></span>
+      <span class="brand-name">Todnet</span>
+    </button>
+
+    <nav class="tabs" id="navTabs" aria-label="Views">
+      <button class="tab is-active" data-view="vpn" type="button"></button>
+      <button class="tab" data-view="locations" type="button"></button>
+      <button class="tab" data-view="settings" type="button"></button>
+      <button class="tab" data-view="logs" type="button"></button>
+    </nav>
+
+    <div class="topbar-right">
+      <button class="icon-btn" id="cmdBtn" type="button" title="Ctrl+K" aria-label="Commands">⌘K</button>
+      <button class="acct-pill" id="acctBtn" type="button"></button>
+      <div class="win-controls">
+        <button class="win-btn" id="tbMin" type="button" aria-label="Minimize">–</button>
+        <button class="win-btn" id="tbMax" type="button" aria-label="Maximize">□</button>
+        <button class="win-btn is-close" id="tbClose" type="button" aria-label="Hide to tray">×</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="banner" id="bannerHost" role="alert" hidden></div>
+
+  <main class="viewport" id="viewport"></main>
+
+  <div class="visually-hidden" id="liveRegion" role="status" aria-live="polite"></div>
+
+  <div id="modalHost"></div>
+  <div class="toasts" id="toastHost" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

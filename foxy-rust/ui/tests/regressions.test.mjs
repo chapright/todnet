@@ -1,0 +1,172 @@
+// Regression guards for the minimal vanilla-JS UI (ui/). No npm
+// dependencies: run with `node --test ui/tests/*.test.mjs` (Node 18+).
+//
+// These mirror the guards the previous web/ bundle carried (now superseded
+// by ui/), adapted to this tree's module shape: i18n tables are not
+// exported, so parity/literal-key checks scan the source. Behavioral tests
+// cover the bug classes that motivated them ($-literal interpolation,
+// non-JSON success bodies, keyed banners, stuck switches).
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, resolve } from 'node:path';
+
+// i18n.setLocale touches document.documentElement; stub the minimum before
+// importing so the module runs under Node.
+globalThis.document = {
+  documentElement: { lang: '', dir: '' },
+  querySelector: () => null,
+};
+
+const { t, setLocale, getLocale, collapseCountries } = await import('../js/i18n.js');
+const { endpoints } = await import('../js/api.js');
+
+const uiRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const source = (relative) => readFileSync(resolve(uiRoot, relative), 'utf8');
+
+test.beforeEach(() => setLocale('en'));
+
+test('setLocale switches language and direction', () => {
+  setLocale('fa');
+  assert.equal(getLocale(), 'fa');
+  assert.equal(globalThis.document.documentElement.lang, 'fa');
+  assert.equal(globalThis.document.documentElement.dir, 'rtl');
+  setLocale('en');
+  assert.equal(globalThis.document.documentElement.dir, 'ltr');
+});
+
+test('i18n interpolation substitutes ordinary values', () => {
+  assert.equal(t('metrics.total', { val: '3 GB' }), '3 GB total');
+  assert.equal(t('banner.settingsError', { error: 'disk gone' }), 'Your saved settings could not be read and defaults are in use: disk gone');
+});
+
+test('i18n interpolation preserves $ sequences in values', () => {
+  assert.equal(
+    t('acct.verifyHint', { email: 'a$&b@example.com' }),
+    'Enter the 6-digit code sent to a$&b@example.com.',
+  );
+  assert.equal(
+    t('banner.settingsError', { error: 'x$1y' }),
+    'Your saved settings could not be read and defaults are in use: x$1y',
+  );
+});
+
+function localeKeys() {
+  const raw = source('js/i18n.js');
+  const tables = { en: [], fa: [] };
+  let current = '';
+  for (const line of raw.split(/\r?\n/)) {
+    if (/^const en = \{/.test(line)) current = 'en';
+    else if (/^const fa = \{/.test(line)) current = 'fa';
+    else if (/^\};/.test(line)) current = '';
+    const m = current && /^\s+'([^']+)':/.exec(line);
+    if (m) tables[current].push(m[1]);
+  }
+  return tables;
+}
+
+test('i18n tables have parity and no duplicate keys', () => {
+  const { en, fa } = localeKeys();
+  for (const [name, keys] of [['en', en], ['fa', fa]]) {
+    const dupes = keys.filter((k, i) => keys.indexOf(k) !== i);
+    assert.deepEqual([...new Set(dupes)], [], `duplicate keys in ${name}`);
+  }
+  const enSet = new Set(en);
+  const faSet = new Set(fa);
+  assert.deepEqual(en.filter((k) => !faSet.has(k)), [], 'keys missing from fa');
+  assert.deepEqual(fa.filter((k) => !enSet.has(k)), [], 'keys missing from en');
+});
+
+test('every literal translation key exists in both locales', () => {
+  const { en, fa } = localeKeys();
+  const enSet = new Set(en);
+  const faSet = new Set(fa);
+  const files = readdirSync(resolve(uiRoot, 'js')).filter((f) => f.endsWith('.js'));
+  const missing = [];
+  for (const file of files) {
+    for (const match of source(`js/${file}`).matchAll(/\bt\(\s*'([^']+)'/g)) {
+      if (match[1].endsWith('.')) continue; // runtime-composed prefix
+      if (!enSet.has(match[1])) missing.push(`en:${file}:${match[1]}`);
+      if (!faSet.has(match[1])) missing.push(`fa:${file}:${match[1]}`);
+    }
+  }
+  assert.deepEqual(missing, [], 'literal t() keys missing from a locale table');
+});
+
+test('a non-JSON success body is an error, not an empty answer', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    text: async () => '<html>proxy error page</html>',
+    headers: new Headers(),
+  });
+  try {
+    await assert.rejects(
+      () => endpoints.state(),
+      /Request failed \(200\)/,
+      'a 200 with an HTML body must not look like a successful sign-in/state answer',
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('the safety banner is keyed and not rebuilt on every poll', () => {
+  const app = source('js/app.js');
+  assert.match(app, /if \(key !== bannerKey\)/, 'renderBanner must only rebuild when the banner key changes');
+  assert.match(app, /st\.ipv6Unprotected/, 'the IPv6-unprotected warning must be surfaced');
+  assert.match(app, /state\.settingsError/, 'settingsError must be surfaced');
+});
+
+test('failed settings saves revert controls from server state', () => {
+  const app = source('js/app.js');
+  // The settings save() path must force a re-render past the signature
+  // guard, or an optimistically flipped kill-switch switch stays wrong.
+  assert.match(app, /lastSig = '';\s*\n\s*update\(\);/, 'save() failure must reset the signature guard');
+});
+
+test('device-local storage keys use the todnet namespace', () => {
+  const app = source('js/app.js');
+  const keys = [...app.matchAll(/const \w+_KEY = '([^']+)'/g)].map((m) => m[1]);
+  assert.ok(keys.length >= 3, 'expected the storage key constants');
+  assert.deepEqual(keys.filter((k) => !k.startsWith('todnet.')), [], 'un-namespaced localStorage keys');
+});
+
+test('no markup-parsing sinks in the UI scripts', () => {
+  for (const file of readdirSync(resolve(uiRoot, 'js')).filter((f) => f.endsWith('.js'))) {
+    assert.doesNotMatch(source(`js/${file}`), /innerHTML|insertAdjacentHTML|document\.write/, `${file} must render via textContent`);
+  }
+});
+
+test('accessibility media fallbacks are present', () => {
+  const css = source('app.css');
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
+  assert.match(css, /:focus-visible\s*\{/);
+});
+
+test('CSS uses logical directional properties', () => {
+  const css = source('app.css');
+  const offenders = [...css.matchAll(/\b(?:margin|padding|border)-(?:left|right)\s*:|\b(?:left|right)\s*:/g)].map((m) => m[0].trim());
+  assert.deepEqual(offenders, [], 'use inset-inline-* / margin-inline-* instead');
+});
+
+test('collapseCountries deduplicates by country and picks fastest latency', () => {
+  const collapsed = collapseCountries([
+    { countryCode: 'REC', countryName: 'Recommended', host: 'rec' },
+    { countryCode: 'de', countryName: 'Germany', cityCode: 'fra', host: 'de1', latencyMs: 90 },
+    { countryCode: 'DE', countryName: 'Germany', cityCode: 'ber', host: 'de2', latencyMs: 32 },
+    { countryCode: 'US', countryName: 'United States', cityCode: 'nyc', host: 'us1', latencyMs: null },
+  ]);
+  assert.equal(collapsed.length, 2);
+  const de = collapsed.find((c) => c.countryCode === 'DE');
+  assert.equal(de.cityCode, 'ber');
+});
+
+test('bundled Persian font is referenced for fa', () => {
+  const css = source('app.css');
+  assert.match(css, /@font-face\s*\{[^}]*Vazirmatn/s);
+  assert.match(css, /html\[lang="fa"\]/);
+});

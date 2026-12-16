@@ -23,7 +23,7 @@ foxy-rust/
 ├── apps/
 │   ├── windows/     tao + wry (WebView2) + tray + Win32 shell
 │   └── android/     android-activity NativeActivity, JNI, proxy mode
-├── web/             shared UI (EN/FA, RTL)
+├── ui/              shipped UI, embedded (EN/FA, RTL)
 ├── installer/       Inno Setup script
 ├── tools/           build-release.ps1 / build-apk.ps1
 └── dist/            exported artifacts
@@ -209,7 +209,7 @@ Run the local checks before a pull request:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-node --test web/tests/*.test.mjs
+node --test ui/tests/*.test.mjs
 ```
 
 CI (`.github/workflows/ci.yml`) runs these on every push, audits dependencies,

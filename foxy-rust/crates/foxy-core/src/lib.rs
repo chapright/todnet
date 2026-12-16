@@ -1,7 +1,7 @@
 //! Shared types, persistence and utilities for Todnet Rust.
 //!
 //! This crate mirrors the Go `internal/store` + `internal/appdir` +
-//! `internal/engine` status shapes so the existing `web/` frontend works
+//! `internal/engine` status shapes so the existing `ui/` frontend works
 //! unchanged (same JSON field names, same `settings.json` / `accounts.json`
 //! layout under `%APPDATA%/Todnet` on Windows).
 

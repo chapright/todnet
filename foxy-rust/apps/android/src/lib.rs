@@ -27,11 +27,26 @@ pub extern "C" fn android_main(app: android_activity::AndroidApp) {
         foxy_core::appdir::set_dir(dir);
     }
 
+    // First, before anything that can fail: with panic="abort" a panic in
+    // settings/store setup would otherwise kill the NativeActivity with no
+    // diagnostic anywhere.
+    foxy_core::log::install_panic_hook();
+
     // Tokio runtime first: proxies + control server need it.
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .expect("tokio runtime");
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            foxy_core::log::error_at(
+                foxy_core::log::Layer::Platform,
+                format!("could not create the tokio runtime: {e}"),
+            );
+            eprintln!("could not create the tokio runtime: {e}");
+            return;
+        }
+    };
 
     // The control server runs on the runtime so the main thread stays free
     // to pump Android's looper. Blocking on `handle.await` here used to
@@ -39,7 +54,17 @@ pub extern "C" fn android_main(app: android_activity::AndroidApp) {
     // when the activity was torn down.
     let app_for_ui = app.clone();
     let (engine, server) = rt.block_on(async move {
-        let settings = Arc::new(foxy_core::settings::Store::new().expect("settings"));
+        let settings = match foxy_core::settings::Store::new() {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                foxy_core::log::error_at(
+                    foxy_core::log::Layer::Platform,
+                    format!("could not open settings: {e}"),
+                );
+                eprintln!("could not open settings: {e}");
+                return;
+            }
+        };
         foxy_core::log::set_verbose(settings.get().verbose_logs);
         let app_log = foxy_core::appdir::path("app.log");
         if settings.get().save_logs_to_file {
@@ -50,8 +75,6 @@ pub extern "C" fn android_main(app: android_activity::AndroidApp) {
                 );
             }
         }
-        // Release builds abort on panic; record the reason in app.log first.
-        foxy_core::log::install_panic_hook();
         foxy_core::log::info_at(
             foxy_core::log::Layer::Platform,
             format!("Android control host starting (pid {})", std::process::id()),
@@ -65,9 +88,17 @@ pub extern "C" fn android_main(app: android_activity::AndroidApp) {
             "android".to_string(),
             hooks,
         );
-        let (addr, handle) = foxy_api::server::serve(state.clone(), 0)
-            .await
-            .expect("control server");
+        let (addr, handle) = match foxy_api::server::serve(state.clone(), 0).await {
+            Ok(v) => v,
+            Err(e) => {
+                foxy_core::log::error_at(
+                    foxy_core::log::Layer::Platform,
+                    format!("could not start the control server: {e}"),
+                );
+                eprintln!("could not start the control server: {e}");
+                return;
+            }
+        };
         // Honour "connect on launch" on Android too; previously only the
         // Windows shell called this.
         foxy_api::server::maybe_auto_connect(&state).await;
@@ -115,7 +146,13 @@ pub extern "C" fn android_main(app: android_activity::AndroidApp) {
     }
 
     // The activity is going away: stop the tunnel cleanly instead of being
-    // killed by the system with the proxies still holding sockets.
+    // killed by the system with the proxies still holding sockets. The
+    // browser tab opened earlier now points at a dead loopback port; the
+    // log line makes that discoverable from app.log alone.
+    foxy_core::log::info_at(
+        foxy_core::log::Layer::Platform,
+        "android activity destroyed; disconnecting the tunnel and stopping the control server (the browser tab it opened is now stale)",
+    );
     rt.block_on(async move {
         engine.disconnect().await;
         server.abort();

@@ -35,7 +35,7 @@ Name: "autostart"; Description: "Start Todnet when Windows starts"; GroupDescrip
 
 [Files]
 Source: "..\dist\Todnet.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\web\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\ui\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon

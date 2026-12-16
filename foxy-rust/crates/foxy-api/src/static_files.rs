@@ -1,11 +1,9 @@
-//! Embedded web bundle. Populated at compile time from `../../web`
-//! (the shared UI, copied from the Go build). In development the files
-//! are loaded from disk so UI edits show up without a rebuild.
+//! Embedded UI bundle. Populated at compile time from `../../ui`.
 
 use rust_embed::RustEmbed;
 
 #[derive(RustEmbed)]
-#[folder = "../../web"]
+#[folder = "../../ui"]
 pub struct WebAssets;
 
 pub fn lookup(path: &str) -> Option<(Vec<u8>, &'static str)> {

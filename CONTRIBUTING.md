@@ -19,7 +19,7 @@ cd foxy-rust
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-node --test web/tests/*.test.mjs
+node --test ui/tests/*.test.mjs
 powershell -ExecutionPolicy Bypass -File tools/smoke-test.ps1
 ```
 

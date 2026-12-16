@@ -150,4 +150,5 @@ Phase 0  Guardrails & verification
 - Work items keep their phase number (e.g. `1.2`) in commit messages and PR titles.
 - A phase is done only when all its exit criteria are met; CI must stay green at every step.
 - Findings from the evaluation use IDs `C1/C2`, `H1–H5`, `M1–M8`, `S1–S3`, `A1–A8`, `R1–R3`, `P1–P3`; these are referenced inline above for traceability.
+- UI migration: the shipped binary embeds the minimal `ui/` bundle; the `web/` redesign bundle was superseded and removed from the tree (recoverable from git history; tests moved to `ui/tests/`). Onboarding, flags, tiles/chart/history and the motion preference from the `web/` redesign do not carry over; safety surfaces (blocked/IPv6/settings-error banners, auth gating, captcha/verify flows) were ported or rebuilt in `ui/`.
 - If a phase item turns out to be invalid (e.g. 1.1 after the 0.1 verification), replace it with the equivalent fix rather than silently dropping the safety goal.

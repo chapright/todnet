@@ -1,7 +1,7 @@
 //! .ico decoding for the window, taskbar and notification-area icons.
 //!
 //! The complete .ico files are embedded straight from `assets/`, the same
-//! files the Go build used (`web/icon.ico`, `web/icon-tray-off.ico`). The
+//! files the Go build used (`ui/icon.ico`, `ui/icon-tray-off.ico`). The
 //! exe's own Explorer icon comes separately from `build.rs`.
 
 use tao::window::Icon;

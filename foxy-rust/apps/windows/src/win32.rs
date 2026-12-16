@@ -169,8 +169,18 @@ pub async fn focus_existing_instance() -> bool {
         return false;
     };
     let addr = data.trim();
-    if addr.is_empty() {
-        return false;
+    // The port file is same-user writable and corruption must not aim the
+    // API token at a third party: only a loopback socket address is ever a
+    // legitimate control server.
+    match addr.parse::<std::net::SocketAddr>() {
+        Ok(parsed) if parsed.ip().is_loopback() => {}
+        _ => {
+            foxy_core::log::warn_at(
+                foxy_core::log::Layer::Platform,
+                "port file does not name a loopback address; ignoring it",
+            );
+            return false;
+        }
     }
     // The control server is loopback-only. Talking to it must not depend on
     // (or be diverted by) whatever system proxy the app has just installed.

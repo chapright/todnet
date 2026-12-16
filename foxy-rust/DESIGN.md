@@ -13,6 +13,15 @@
 > brief is replacing. The Phase 0 audit is in `docs/design/AUDIT.md`, deviations in
 > `docs/design/DECISIONS.md`, and the new token/component/shell/Home work is being
 > layered on top of those sections. Treat the brief as authoritative for the target.
+>
+> **UI migration (later): `web/` superseded by `ui/` (and removed).** The
+> shipped binary embeds the minimal `ui/` bundle (`ui/index.html`,
+> `ui/app.css`, `ui/js/{app,api,i18n}.js`, `ui/fonts/`). The former `web/`
+> bundle was deleted from the tree once `ui/` was proven; it remains
+> recoverable from git history. Sections below that describe `web/` file
+> inventories describe that superseded bundle; the API contract they document
+> is unchanged. UI tests live in `ui/tests/regressions.test.mjs`
+> (`node --test ui/tests/*.test.mjs`).
 
 ---
 
@@ -106,7 +115,7 @@ foxy/                              repository root
     ├── apps/
     │   ├── windows/               tao + wry shell, Win32, tray, resources
     │   └── android/               NativeActivity + JNI shell
-    ├── web/                       shared UI (HTML, CSS, JS modules, tests, flags, fonts)
+    ├── ui/                        shipped UI (HTML, CSS, JS modules, tests, fonts)
     ├── installer/Todnet.iss       Inno Setup script
     ├── tools/
     │   ├── build-release.ps1      signed Windows release exporter
@@ -549,7 +558,7 @@ Layers are added in order so the logger is outermost and sees rejected requests 
 2. `log_api_request` — logs method, path, status, duration; never bodies or query
    strings (they can contain credentials).
 
-`serve_static` serves the embedded `web/` bundle with `no-store`, injects the token as
+`serve_static` serves the embedded `ui/` bundle with `no-store`, injects the token as
 `<meta name="todnet-api-token" content="…">` into HTML only (case-insensitive `<head …>`
 match, HTML-escaped value, skipping `<meta>` inside comments), and sets a strict CSP:
 
@@ -1327,7 +1336,7 @@ once in `[workspace.dependencies]`. Release profile: `opt-level=3`, `lto=true`,
 `codegen-units=1`, `strip=true`, `panic="abort"`. Windows `build.rs` embeds the icon and
 VERSIONINFO (company/product/version/original filename) — a resource-less binary is
 exactly the shape AV heuristics distrust; a missing `rc.exe` emits a loud cargo warning.
-`foxy-api/build.rs` declares `rerun-if-changed=../../web` so `rust-embed` cannot ship a
+`foxy-api/build.rs` declares `rerun-if-changed=../../ui` so `rust-embed` cannot ship a
 stale UI.
 
 ### 15.2 Windows release (`tools/build-release.ps1`)
@@ -1460,7 +1469,7 @@ CI tag builds are the signed release path. No Android APK is present.
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --exclude todnet-android
-node --test web/tests/*.test.mjs
+node --test ui/tests/*.test.mjs
 powershell -ExecutionPolicy Bypass -File tools/smoke-test.ps1
 
 # Local unsigned dev build

@@ -4,10 +4,11 @@
 //! settings/autostart, control server, WebView2 window with custom title
 //! bar, tray icon, window-behaviour (hide-on-close, DWM rounding/Mica).
 //!
-//! The build keeps a console in debug binaries for quick headless runs;
-//! release builds are windowed (`-H windowsgui` in the Go build), so no
-//! empty console opens alongside the app when the exe is double-clicked.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! Always a windowed (`windowsgui`) binary, debug builds included: an
+//! empty black console opening alongside the app is indistinguishable from
+//! a hang to users. Headless diagnostics do not need a console — they use
+//! the port/token files, the HTTP API, and app.log.
+#![windows_subsystem = "windows"]
 
 #[cfg(windows)]
 mod icons;
@@ -259,7 +260,8 @@ fn write_port_file(addr: &std::net::SocketAddr) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(&path, addr.to_string());
+    // Atomic: a reader must never observe a half-written address.
+    let _ = foxy_core::atomic::write(&path, addr.to_string().as_bytes());
 }
 
 fn remove_port_file() {

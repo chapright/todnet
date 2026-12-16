@@ -38,7 +38,7 @@ jobs:
         with:
           node-version: 20
       - name: Node regression tests
-        run: node --test web/tests/*.test.mjs
+        run: node --test ui/tests/*.test.mjs
 
   smoke:
     name: Headless control-plane smoke test
