@@ -92,6 +92,17 @@ pub struct AccountStore {
     pub active: String,
     #[serde(default)]
     pub accounts: Vec<Account>,
+    /// Explicit sign-out. Without it, an empty `active` is indistinguishable
+    /// from a legacy profile, and `normalize()` would silently sign the first
+    /// saved account back in on the next launch — a sign-out that does not
+    /// stick. Signing out sets this and clears `active`; saved accounts and
+    /// their secrets are kept (removing an account is a separate action).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub signed_out: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 impl AccountStore {
@@ -103,23 +114,31 @@ impl AccountStore {
     /// token values still present in an older JSON file are migrated once and
     /// then erased from disk.
     pub fn load_from(path: &std::path::Path) -> anyhow::Result<Self> {
+        // A crash mid atomic-write can leave only the backup behind.
+        crate::atomic::recover(path);
         match std::fs::read(path) {
             Ok(data) => {
                 let mut store: AccountStore = serde_json::from_slice(&data)?;
                 let legacy: serde_json::Value = serde_json::from_slice(&data).unwrap_or_default();
                 let mut migrated = false;
                 for acc in &mut store.accounts {
+                    // Any plaintext token still in the JSON must be erased by
+                    // a rewrite below — even when the secret store already
+                    // has the pair. A crash between writing the secrets and
+                    // blanking the JSON (save_at) otherwise leaves refresh
+                    // tokens in a profile-readable file forever, because the
+                    // next load finds the secret and skips the legacy branch.
+                    let (legacy_access, legacy_refresh) = legacy_tokens(&legacy, &acc.email);
+                    if !legacy_access.is_empty() || !legacy_refresh.is_empty() {
+                        migrated = true;
+                    }
                     let key = secret_key(&acc.email);
                     if let Some((access, refresh)) = crate::secrets::load(&key) {
                         acc.tokens.access_token = access;
                         acc.tokens.refresh_token = refresh;
-                    } else {
-                        let (access, refresh) = legacy_tokens(&legacy, &acc.email);
-                        if !access.is_empty() || !refresh.is_empty() {
-                            acc.tokens.access_token = access;
-                            acc.tokens.refresh_token = refresh;
-                            migrated = true;
-                        }
+                    } else if !legacy_access.is_empty() || !legacy_refresh.is_empty() {
+                        acc.tokens.access_token = legacy_access;
+                        acc.tokens.refresh_token = legacy_refresh;
                     }
                 }
                 store.normalize();
@@ -127,6 +146,13 @@ impl AccountStore {
                     // Persist the secrets first; save_at() only blanks the JSON
                     // fields after that succeeds.
                     store.save_at(path)?;
+                }
+                // A crash between that save and the tokens.json removal in the
+                // migration path below can strand a plaintext tokens.json next
+                // to a healthy accounts.json. It is never read again.
+                let stale = tokens_path();
+                if path != stale.as_path() && stale.exists() {
+                    let _ = std::fs::remove_file(&stale);
                 }
                 Ok(store)
             }
@@ -164,6 +190,11 @@ impl AccountStore {
 
     fn normalize(&mut self) {
         self.accounts.sort_by(|a, b| a.email.cmp(&b.email));
+        if self.signed_out {
+            // An explicit sign-out must survive reloads: never auto-activate.
+            self.active.clear();
+            return;
+        }
         if self.active.is_empty() {
             if let Some(first) = self.accounts.first() {
                 self.active = first.email.clone();
@@ -228,10 +259,12 @@ impl AccountStore {
         self.normalize();
     }
 
+    /// Remove an account from the store. The encrypted secret is deliberately
+    /// NOT deleted here: callers must persist the store first and only then
+    /// call `forget_secret`. Deleting the secret before the JSON save lands
+    /// (disk full, AV lock) strands a ghost account on the next load — a
+    /// listed profile whose tokens can never be read or refreshed.
     pub fn remove(&mut self, email: &str) {
-        // Drop this account's secret too, but never bulk-delete: other
-        // profiles on this machine may share the app data directory.
-        crate::secrets::remove(&secret_key(email));
         self.accounts
             .retain(|a| !a.email.eq_ignore_ascii_case(email));
         if self.active.eq_ignore_ascii_case(email) {
@@ -240,7 +273,16 @@ impl AccountStore {
                 .first()
                 .map(|a| a.email.clone())
                 .unwrap_or_default();
+            // Removing the signed-in account activates the next one (the
+            // account-switcher semantics); that is a sign-in, not a sign-out.
+            self.signed_out = false;
         }
+    }
+
+    /// Delete an account's encrypted secret. Call only after the store
+    /// without the account has been saved successfully.
+    pub fn forget_secret(email: &str) {
+        crate::secrets::remove(&secret_key(email));
     }
 
     /// Name nameless accounts once the real address is known; merge duplicates.
@@ -415,6 +457,7 @@ mod tests {
         let store = AccountStore {
             active: email.clone(),
             accounts: vec![test_account(&email, "access-secret", "refresh-secret")],
+            ..Default::default()
         };
         store.save_at(&path).unwrap();
 
@@ -446,6 +489,7 @@ mod tests {
         let mut legacy = serde_json::to_value(AccountStore {
             active: email.clone(),
             accounts: vec![test_account(&email, "legacy-access", "legacy-refresh")],
+            ..Default::default()
         })
         .unwrap();
         legacy["accounts"][0]["tokens"]["access_token"] =
@@ -465,6 +509,38 @@ mod tests {
         assert_eq!(
             crate::secrets::load(&secret_key(&email)),
             Some(("legacy-access".into(), "legacy-refresh".into()))
+        );
+        crate::secrets::remove(&secret_key(&email));
+    }
+
+    #[test]
+    fn plaintext_tokens_surviving_a_crash_mid_migration_are_erased() {
+        // Simulate a crash between writing the secrets and blanking the
+        // JSON: the secret store has the pair, but accounts.json still
+        // carries plaintext tokens. The next load must rewrite the file
+        // blanked instead of leaving refresh tokens profile-readable.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let email = format!("crash-test-{}@example.test", uuid::Uuid::new_v4());
+        let store = AccountStore {
+            active: email.clone(),
+            accounts: vec![test_account(&email, "access-secret", "refresh-secret")],
+            ..Default::default()
+        };
+        store.save_at(&path).unwrap();
+        let mut crashed = serde_json::to_value(&store).unwrap();
+        crashed["accounts"][0]["tokens"]["access_token"] =
+            serde_json::Value::String("access-secret".into());
+        crashed["accounts"][0]["tokens"]["refresh_token"] =
+            serde_json::Value::String("refresh-secret".into());
+        std::fs::write(&path, serde_json::to_string_pretty(&crashed).unwrap()).unwrap();
+
+        let loaded = AccountStore::load_from(&path).unwrap();
+        assert_eq!(loaded.accounts[0].tokens.access_token, "access-secret");
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !rewritten.contains("access-secret") && !rewritten.contains("refresh-secret"),
+            "plaintext tokens survived the load: {rewritten}"
         );
         crate::secrets::remove(&secret_key(&email));
     }

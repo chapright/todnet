@@ -351,9 +351,16 @@ pub async fn fxa_verify_session(session_token: &str, code: &str) -> Result<(), F
     let body = serde_json::json!({ "code": code });
     let body_str = serde_json::to_string(&body).map_err(|e| FxaError::Other(e.into()))?;
     let url = format!("{}/session/verify_code", endpoints::fxa_auth_server());
-    let auth = hawk_header("POST", &url, &id, &key, &body_str).map_err(FxaError::Other)?;
+    // The Hawk header carries a timestamp and nonce; `send_with_challenge`
+    // retries after solving an anti-bot challenge, which can take far longer
+    // than FxA's timestamp tolerance (or replay a nonce the origin saw), so
+    // a header computed once before the loop goes stale. Compute it fresh
+    // inside the retry closure. The credentials were already validated by
+    // the derivation above, so a failure here only sends an unauthenticated
+    // request that the server rejects cleanly.
     let client = crate::http_client()?;
     let resp = crate::fastly::send_with_challenge(&url, || {
+        let auth = hawk_header("POST", &url, &id, &key, &body_str).unwrap_or_default();
         endpoints::apply_fxa_headers(
             client
                 .post(&url)
@@ -406,9 +413,11 @@ pub async fn fxa_oauth_token(session_token: &str) -> Result<TokenResponse, FxaEr
     });
     let body_str = serde_json::to_string(&body).map_err(|e| FxaError::Other(e.into()))?;
     let url = format!("{}/oauth/token", endpoints::fxa_auth_server());
-    let auth = hawk_header("POST", &url, &id, &key, &body_str).map_err(FxaError::Other)?;
+    // Fresh Hawk header per attempt (see fxa_verify_session): a challenge
+    // solve between the 406 and the retry can outlast the timestamp window.
     let client = crate::http_client()?;
     let resp = crate::fastly::send_with_challenge(&url, || {
+        let auth = hawk_header("POST", &url, &id, &key, &body_str).unwrap_or_default();
         endpoints::apply_fxa_headers(
             client
                 .post(&url)

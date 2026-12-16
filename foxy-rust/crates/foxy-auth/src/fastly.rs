@@ -51,6 +51,18 @@ pub fn cookie_jar() -> Arc<reqwest::cookie::Jar> {
         .clone()
 }
 
+/// Serializes challenge solves. Every control-plane caller shares one cookie
+/// jar and pool, and Fastly binds a handshake to the connection that earned
+/// it: two concurrent solves post back competing answers and can invalidate
+/// each other's tokens, burning the retry budget for both. One solve at a
+/// time; the waiter re-probes on its next attempt with the cookie the first
+/// solver earned.
+static SOLVE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn solve_lock() -> &'static tokio::sync::Mutex<()> {
+    SOLVE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 #[derive(Debug, Deserialize, Clone)]
 struct Challenge {
     ty: String,
@@ -217,6 +229,7 @@ pub async fn send_with_challenge(
 /// Solve the challenge for `failing_url`'s host, falling back to the FxA site
 /// host when the API host serves no challenge page.
 pub async fn solve(failing_url: &str) -> anyhow::Result<Progress> {
+    let _solve_guard = solve_lock().lock().await;
     let mut bases: Vec<String> = Vec::new();
     if let Ok(url) = reqwest::Url::parse(failing_url) {
         if let Some(host) = url.host_str() {

@@ -135,6 +135,8 @@ impl Store {
     }
 
     fn load(&self) {
+        // A crash mid atomic-write can strand the previous file as a backup.
+        crate::atomic::recover(&self.path);
         let data = match std::fs::read(&self.path) {
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,

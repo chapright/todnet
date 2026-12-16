@@ -172,6 +172,11 @@ pub struct AppState {
     /// Only one edge-latency probe batch may run at a time. Every Locations
     /// visit used to spawn a full fan-out and bump the revision again.
     pub probe_lock: tokio::sync::Mutex<()>,
+    /// Serializes settings POSTs: the handler is a read-modify-write (clone
+    /// current, patch, save, maybe roll back). Two concurrent POSTs based on
+    /// the same snapshot silently clobbered each other's fields, and a
+    /// rollback could restore a stale snapshot over a concurrent save.
+    pub settings_lock: tokio::sync::Mutex<()>,
     /// Lightweight diagnostics counters for the rate-limited /api/metrics.
     pub metric_location_refresh: std::sync::atomic::AtomicU64,
     pub metric_probe_batches: std::sync::atomic::AtomicU64,
@@ -198,6 +203,14 @@ pub struct ServerInner {
     email: String,
     user: UserInfo,
     pending: String, // session token awaiting verification
+    pending_email: String,
+    /// Bumped whenever a new sign-in attempt starts or the signed-in
+    /// identity changes (login, logout, switch, removal of the active
+    /// account). Verify/captcha/connect continuations snapshot it before
+    /// awaiting the network and refuse to act when it has moved: without
+    /// it, a slow `/api/verify` for attempt A would clear attempt B's
+    /// pending session and sign A in underneath the newer attempt.
+    login_generation: u64,
     /// An interactive anti-bot step: Firefox's edge sometimes asks a person
     /// to read an image before it accepts a sign-in. Kept while the UI shows
     /// it; it holds no password or FxA token value.
@@ -284,16 +297,20 @@ pub fn new_state(
     hooks: HostHooks,
 ) -> Arc<AppState> {
     let accounts = AccountStore::load().unwrap_or_default();
-    let (auth, email, user) = accounts
-        .active_account()
-        .map(|a| {
-            (
-                Some(auth_from_account(a)),
-                a.email.clone(),
-                user_from_account(a),
-            )
-        })
-        .unwrap_or((None, String::new(), UserInfo::default()));
+    let (auth, email, user) = if accounts.signed_out {
+        (None, String::new(), UserInfo::default())
+    } else {
+        accounts
+            .active_account()
+            .map(|a| {
+                (
+                    Some(auth_from_account(a)),
+                    a.email.clone(),
+                    user_from_account(a),
+                )
+            })
+            .unwrap_or((None, String::new(), UserInfo::default()))
+    };
     let s = Arc::new(AppState {
         engine,
         settings,
@@ -303,6 +320,8 @@ pub fn new_state(
             email,
             user,
             pending: String::new(),
+            pending_email: String::new(),
+            login_generation: 0,
             captcha: None,
         }),
         hooks,
@@ -316,6 +335,7 @@ pub fn new_state(
         location_refresh: tokio::sync::Mutex::new(()),
         refresh_lock: tokio::sync::Mutex::new(()),
         probe_lock: tokio::sync::Mutex::new(()),
+        settings_lock: tokio::sync::Mutex::new(()),
         metric_location_refresh: std::sync::atomic::AtomicU64::new(0),
         metric_probe_batches: std::sync::atomic::AtomicU64::new(0),
         metric_hook_timeouts: std::sync::atomic::AtomicU64::new(0),
@@ -623,7 +643,15 @@ async fn handle_login(State(s): State<Arc<AppState>>, Json(req): Json<LoginReq>)
     if email.is_empty() || req.password.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "email and password are required");
     }
-    s.inner.lock().captcha = None;
+    {
+        let mut inner = s.inner.lock();
+        inner.captcha = None;
+        inner.pending.clear();
+        inner.pending_email.clear();
+        // Invalidate any in-flight verify/captcha/connect continuations
+        // of the previous attempt (see ServerInner::login_generation).
+        inner.login_generation += 1;
+    }
     continue_login(&s, &email, &req.password).await
 }
 
@@ -673,7 +701,11 @@ async fn continue_login(s: &Arc<AppState>, email: &str, password: &str) -> Respo
                     Err(e) => fxa_login_error_response(&e),
                 }
             } else {
-                s.inner.lock().pending = login.session_token.clone();
+                {
+                    let mut inner = s.inner.lock();
+                    inner.pending = login.session_token.clone();
+                    inner.pending_email = email.to_string();
+                }
                 let body = serde_json::json!({
                     "needsVerification": true,
                     "method": login.verification_method,
@@ -721,15 +753,34 @@ async fn handle_login_captcha(
     // challenge, so the next attempt failed with "no pending anti-bot check"
     // and forced a full sign-in restart. Keep it until it is actually solved
     // or replaced by a rotated image.
-    let Some(pending) = s.inner.lock().captcha.clone() else {
+    let (pending, generation) = {
+        let inner = s.inner.lock();
+        (inner.captcha.clone(), inner.login_generation)
+    };
+    let Some(pending) = pending else {
         return api_err(
             StatusCode::BAD_REQUEST,
             "no pending anti-bot check; sign in again",
         );
     };
+    // A newer sign-in attempt (or a sign-out/switch) superseded this
+    // captcha while the answer was in flight; applying it would clear or
+    // replace the newer attempt's pending challenge.
+    let stale = move || {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            "sign-in was restarted; sign in again",
+        )
+    };
     match foxy_auth::fastly::submit_captcha(&pending, &req.answer).await {
         Ok(foxy_auth::fastly::Progress::Solved) => {
-            s.inner.lock().captcha = None;
+            {
+                let mut inner = s.inner.lock();
+                if inner.login_generation != generation {
+                    return stale();
+                }
+                inner.captcha = None;
+            }
             continue_login(&s, req.email.trim(), &req.password).await
         }
         Ok(foxy_auth::fastly::Progress::Captcha(next)) => {
@@ -738,7 +789,13 @@ async fn handle_login_captcha(
                 "captcha answer accepted; a new image was requested",
             );
             let image = next.image().to_string();
-            s.inner.lock().captcha = Some(next);
+            {
+                let mut inner = s.inner.lock();
+                if inner.login_generation != generation {
+                    return stale();
+                }
+                inner.captcha = Some(next);
+            }
             api_json(serde_json::json!({ "needsCaptcha": true, "captchaImage": image }))
         }
         Err(e) => {
@@ -760,8 +817,23 @@ struct VerifyReq {
     code: String,
 }
 
+async fn resolve_pending_email(pending_email: String, access_token: &str) -> String {
+    if pending_email.is_empty() {
+        fetch_email(access_token).await.unwrap_or_default()
+    } else {
+        pending_email
+    }
+}
+
 async fn handle_verify(State(s): State<Arc<AppState>>, Json(req): Json<VerifyReq>) -> Response {
-    let pending = s.inner.lock().pending.clone();
+    let (pending, pending_email, generation) = {
+        let inner = s.inner.lock();
+        (
+            inner.pending.clone(),
+            inner.pending_email.clone(),
+            inner.login_generation,
+        )
+    };
     if pending.is_empty() {
         return api_err(
             StatusCode::BAD_REQUEST,
@@ -776,15 +848,24 @@ async fn handle_verify(State(s): State<Arc<AppState>>, Json(req): Json<VerifyReq
         return api_err(StatusCode::UNAUTHORIZED, e.to_string());
     }
     // Verified — exchange session for tokens.
-    let email = s.inner.lock().email.clone();
     match foxy_auth::fxa::fxa_oauth_token(&pending).await {
         Ok(tok) => {
-            s.inner.lock().pending.clear();
-            let email = if email.is_empty() {
-                fetch_email(&tok.access_token).await.unwrap_or_default()
-            } else {
-                email
-            };
+            // Only consume the pending state if it is still this attempt's.
+            // A newer sign-in may have replaced it while the network calls
+            // were in flight; clearing it here would strand that attempt,
+            // and finalizing would sign in the stale identity instead.
+            {
+                let mut inner = s.inner.lock();
+                if inner.login_generation != generation || inner.pending != pending {
+                    return api_err(
+                        StatusCode::BAD_REQUEST,
+                        "sign-in was restarted; sign in again",
+                    );
+                }
+                inner.pending.clear();
+                inner.pending_email.clear();
+            }
+            let email = resolve_pending_email(pending_email, &tok.access_token).await;
             finalize_login(&s, &email, &tok, &LoginEmail(email.clone())).await
         }
         Err(e) => api_err(StatusCode::UNAUTHORIZED, e.to_string()),
@@ -801,12 +882,29 @@ impl From<&LoginEmail> for String {
 async fn handle_verify_continue(State(s): State<Arc<AppState>>) -> Response {
     // User finished verification in a browser; retry token exchange with
     // the pending session (still valid) or refresh from stored account.
-    let pending = s.inner.lock().pending.clone();
+    let (pending, pending_email, generation) = {
+        let inner = s.inner.lock();
+        (
+            inner.pending.clone(),
+            inner.pending_email.clone(),
+            inner.login_generation,
+        )
+    };
     if !pending.is_empty() {
         match foxy_auth::fxa::fxa_oauth_token(&pending).await {
             Ok(tok) => {
-                let email = fetch_email(&tok.access_token).await.unwrap_or_default();
-                s.inner.lock().pending.clear();
+                {
+                    let mut inner = s.inner.lock();
+                    if inner.login_generation != generation || inner.pending != pending {
+                        return api_err(
+                            StatusCode::BAD_REQUEST,
+                            "sign-in was restarted; sign in again",
+                        );
+                    }
+                    inner.pending.clear();
+                    inner.pending_email.clear();
+                }
+                let email = resolve_pending_email(pending_email, &tok.access_token).await;
                 return finalize_login(&s, &email, &tok, &LoginEmail(email.clone())).await;
             }
             Err(e) => return api_err(StatusCode::UNAUTHORIZED, e.to_string()),
@@ -861,11 +959,14 @@ async fn finalize_login(
         account.added_at = existing.added_at.clone();
     }
     inner.accounts.active = email_resolved.clone();
+    inner.accounts.signed_out = false;
     inner.accounts.upsert(account.clone());
     inner.accounts.save().ok();
     inner.auth = Some(auth_from_account(&account));
     inner.email = email_resolved.clone();
     inner.user = user_from_account(&account);
+    // This sign-in supersedes any older pending attempt still in flight.
+    inner.login_generation += 1;
     drop(inner);
     // Refresh entitlement + locations in background.
     let st = s.clone();
@@ -875,9 +976,14 @@ async fn finalize_login(
         if let Ok(ent) = guardian::fetch_entitlement(&access_token).await {
             {
                 let mut inner = st.inner.lock();
-                inner.user.subscribed = ent.subscribed;
-                inner.user.uid = ent.uid;
-                inner.user.max_bytes = ent.max_bytes.parse().unwrap_or(0);
+                // Only stamp the live user view if this account is still
+                // the signed-in one: after a switch/sign-out the entitlement
+                // must not resurrect fields on another account's view.
+                if inner.email.eq_ignore_ascii_case(&email_resolved) {
+                    inner.user.subscribed = ent.subscribed;
+                    inner.user.uid = ent.uid;
+                    inner.user.max_bytes = ent.max_bytes.parse().unwrap_or(0);
+                }
                 if let Some(acc) = inner.accounts.find_mut(&email_resolved) {
                     acc.subscribed = ent.subscribed;
                     acc.uid = ent.uid;
@@ -899,13 +1005,57 @@ async fn fetch_email(access: &str) -> Result<String, foxy_auth::fxa::FxaError> {
     foxy_auth::fxa::fetch_profile_email(access).await
 }
 
-async fn handle_logout(State(s): State<Arc<AppState>>) -> Response {
-    let _ = s.engine.disconnect().await;
-    let mut inner = s.inner.lock();
+fn remove_account_inner(inner: &mut ServerInner, email: &str) -> bool {
+    let was_active = inner.email.eq_ignore_ascii_case(email);
+    inner.accounts.remove(email);
+    if was_active {
+        // `AccountStore::remove` already promoted the next saved account
+        // (and cleared the signed-out flag); adopt it as the live identity.
+        inner.login_generation += 1;
+        if let Some(a) = inner.accounts.active_account().cloned() {
+            inner.auth = Some(auth_from_account(&a));
+            inner.user = user_from_account(&a);
+            inner.email = a.email;
+        } else {
+            inner.auth = None;
+            inner.email.clear();
+            inner.user = UserInfo::default();
+            inner.accounts.signed_out = true;
+        }
+    }
+    was_active
+}
+
+/// Sign out: end the live session and remember the sign-out across restarts.
+/// Saved accounts and their encrypted secrets are kept — forgetting an
+/// account is the separate, explicit remove action. (The previous behavior
+/// only cleared in-memory state, so the account silently signed back in on
+/// the next launch; deleting the account instead destroyed the credential
+/// and signed the next account in without asking.)
+fn logout_inner(inner: &mut ServerInner) {
     inner.auth = None;
     inner.email.clear();
     inner.user = UserInfo::default();
+    inner.accounts.active.clear();
+    inner.accounts.signed_out = true;
     inner.pending.clear();
+    inner.pending_email.clear();
+    inner.captcha = None;
+    inner.login_generation += 1;
+}
+
+async fn handle_logout(State(s): State<Arc<AppState>>) -> Response {
+    let _ = s.engine.disconnect().await;
+    let mut inner = s.inner.lock();
+    logout_inner(&mut inner);
+    // A sign-out that could not be persisted must not report success: the
+    // next launch would sign the account straight back in.
+    if let Err(e) = inner.accounts.save() {
+        return api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not save the sign-out: {e}"),
+        );
+    }
     api_json(serde_json::json!({ "ok": true }))
 }
 
@@ -926,6 +1076,8 @@ async fn handle_switch_account(
             return api_err(StatusCode::NOT_FOUND, "account not found");
         }
         inner.accounts.active = email.clone();
+        inner.accounts.signed_out = false;
+        inner.login_generation += 1;
         let acc = inner.accounts.active_account().cloned();
         if let Some(a) = acc {
             inner.auth = Some(auth_from_account(&a));
@@ -951,23 +1103,19 @@ async fn handle_remove_account(
     // async disconnect below can be Send (axum requires Send handlers).
     let was_active = {
         let mut inner = s.inner.lock();
-        let was_active = inner.email.eq_ignore_ascii_case(&email);
-        inner.accounts.remove(&email);
-        if was_active {
-            let next = inner.accounts.active_account().cloned();
-            if let Some(a) = next {
-                inner.auth = Some(auth_from_account(&a));
-                inner.email = a.email.clone();
-                inner.user = user_from_account(&a);
-            } else {
-                inner.auth = None;
-                inner.email.clear();
-                inner.user = UserInfo::default();
-            }
+        let was_active = remove_account_inner(&mut inner, &email);
+        // Persist before deleting the encrypted secret: if the save fails
+        // (disk full, AV lock) the account and its secret must both survive
+        // so the next load cannot strand a ghost profile with no tokens.
+        if let Err(e) = inner.accounts.save() {
+            return api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not save the account removal: {e}"),
+            );
         }
-        let _ = inner.accounts.save();
         was_active
     };
+    foxy_core::accounts::AccountStore::forget_secret(&email);
     // Removing the signed-in account must tear down the tunnel, just like
     // switching accounts does; otherwise the deleted account's pass keeps
     // carrying a connection the UI no longer shows.
@@ -1066,6 +1214,14 @@ pub async fn connect_default(s: &Arc<AppState>) -> Result<(), String> {
 
 async fn connect_impl(s: Arc<AppState>, req: ConnectReq) -> Result<(), (StatusCode, String)> {
     let settings = s.settings.get();
+    // Identity epoch: if the user signs out, switches or removes the active
+    // account while the awaits below are in flight, this attempt must not
+    // publish a tunnel for the previous identity (the switch's disconnect
+    // already ran, before the engine generation existed to cancel).
+    let (identity_email, identity_generation) = {
+        let inner = s.inner.lock();
+        (inner.email.clone(), inner.login_generation)
+    };
     let auth = match ensure_valid_auth(&s, "").await {
         Some(a) => a,
         None => return Err((StatusCode::UNAUTHORIZED, "not signed in".to_string())),
@@ -1077,6 +1233,17 @@ async fn connect_impl(s: Arc<AppState>, req: ConnectReq) -> Result<(), (StatusCo
         // accepting an unvalidated edge or losing the saved country.
         let _ = refresh_locations(&s, false).await;
         cached_locations = s.location_cache.lock().locations.clone();
+    }
+    {
+        let inner = s.inner.lock();
+        if inner.login_generation != identity_generation
+            || !inner.email.eq_ignore_ascii_case(&identity_email)
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "account changed; connect again".to_string(),
+            ));
+        }
     }
     let location = resolve_location(&req, &cached_locations, &settings)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
@@ -1190,7 +1357,7 @@ fn resolve_location(
 }
 
 async fn handle_cancel(State(s): State<Arc<AppState>>) -> Response {
-    s.engine.cancel();
+    s.engine.cancel().await;
     api_json(serde_json::json!({ "ok": true }))
 }
 
@@ -1316,6 +1483,10 @@ async fn handle_settings_post(
     State(s): State<Arc<AppState>>,
     Json(patch): Json<serde_json::Value>,
 ) -> Response {
+    // Held across the whole read-modify-write (including the autostart
+    // rollback), so concurrent POSTs cannot base on the same snapshot and
+    // silently clobber each other.
+    let _settings_guard = s.settings_lock.lock().await;
     let previous = s.settings.get();
     let mut next = previous.clone();
     let obj = match patch.as_object() {
@@ -1909,8 +2080,25 @@ pub fn tray_notice(s: &Arc<AppState>) -> (String, String) {
 
 async fn serve_static(
     State(s): State<Arc<AppState>>,
+    headers: HeaderMap,
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
 ) -> Response {
+    // The served page carries the API token, so the static route must hold
+    // the same Host line as `/api/*`: a DNS-rebound origin that can read
+    // this response must not learn the credential it needs. (Any local
+    // process can still read the page — loopback is a trusted-code
+    // boundary, documented in the token middleware — but a browser origin
+    // must never be handed the secret.)
+    let expected_host = s.api_host.lock().clone();
+    if !expected_host.is_empty() {
+        let host = headers
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if host != expected_host {
+            return api_err(StatusCode::FORBIDDEN, "invalid local service host");
+        }
+    }
     // `/` maps to index.html; the fallback route carries no `{path}`
     // parameter, so a `Path` extractor would reject every request here.
     let path = uri.path().trim_start_matches('/');
@@ -1939,12 +2127,13 @@ async fn serve_static(
         );
         // Defense in depth: the page holds a localhost API token, so even an
         // injection should not be able to send it off-box. The bundled page
-        // uses an inline pre-paint script, hence 'unsafe-inline' for scripts.
+        // has no inline scripts (external module only), so script-src needs
+        // no 'unsafe-inline'; inline style attributes keep theirs.
         if mime.starts_with("text/html") {
             headers.insert(
                 axum::http::header::CONTENT_SECURITY_POLICY,
                 axum::http::HeaderValue::from_static(
-                    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+                    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
                 ),
             );
         }
@@ -2046,20 +2235,23 @@ where
     match refresh(refresh_token).await {
         Ok(tok) => {
             let mut inner = s.inner.lock();
-            if let Some(acc) = inner.accounts.find_mut(&email) {
-                foxy_core::accounts::apply_token_fields(
-                    acc,
-                    &tok.access_token,
-                    &tok.refresh_token,
-                    &tok.scope,
-                    tok.expires_in,
-                );
-                auth = auth_from_account(acc);
-                if inner.email.eq_ignore_ascii_case(&email) {
-                    inner.auth = Some(auth.clone());
-                }
-                let _ = inner.accounts.save();
+            // The account may have been removed (or signed out and the
+            // store replaced) while the refresh was in flight. Returning
+            // the pre-refresh auth here would hand the caller expired
+            // credentials for an account that no longer exists.
+            let acc = inner.accounts.find_mut(&email)?;
+            foxy_core::accounts::apply_token_fields(
+                acc,
+                &tok.access_token,
+                &tok.refresh_token,
+                &tok.scope,
+                tok.expires_in,
+            );
+            auth = auth_from_account(acc);
+            if inner.email.eq_ignore_ascii_case(&email) {
+                inner.auth = Some(auth.clone());
             }
+            let _ = inner.accounts.save();
             Some(auth)
         }
         Err(_) => None,
@@ -2155,7 +2347,7 @@ fn write_api_token_file(token: &str) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Err(e) = std::fs::write(&path, token) {
+    if let Err(e) = foxy_core::atomic::write(&path, token.as_bytes()) {
         foxy_core::log::warn_at(
             foxy_core::log::Layer::Application,
             format!("could not publish the local service token: {e}"),
@@ -2190,6 +2382,8 @@ mod tests {
                 email: String::new(),
                 user: UserInfo::default(),
                 pending: String::new(),
+                pending_email: String::new(),
+                login_generation: 0,
                 captcha: None,
             }),
             hooks,
@@ -2203,6 +2397,7 @@ mod tests {
             location_refresh: tokio::sync::Mutex::new(()),
             refresh_lock: tokio::sync::Mutex::new(()),
             probe_lock: tokio::sync::Mutex::new(()),
+            settings_lock: tokio::sync::Mutex::new(()),
             metric_location_refresh: std::sync::atomic::AtomicU64::new(0),
             metric_probe_batches: std::sync::atomic::AtomicU64::new(0),
             metric_hook_timeouts: std::sync::atomic::AtomicU64::new(0),
@@ -2377,6 +2572,38 @@ mod tests {
             .unwrap();
         // The JS source mentions the meta name, but must not carry a token.
         assert!(!String::from_utf8_lossy(&body).contains("content=\"test-token\""));
+    }
+
+    #[tokio::test]
+    async fn static_route_refuses_a_foreign_host() {
+        // The page dispenses the API token, so a rebound origin's Host must
+        // not receive it (the /api/* middleware already enforced this).
+        let state = test_state(HostHooks::default());
+        *state.api_host.lock() = "127.0.0.1:4242".to_string();
+        let app = router(state);
+        let rebound = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("host", "attacker.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rebound.status(), StatusCode::FORBIDDEN);
+        let own = app
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("host", "127.0.0.1:4242")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(own.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -2609,6 +2836,7 @@ mod tests {
                 stored_account("me@example.test", 10, 20),
                 stored_account("other@example.test", 30, 40),
             ],
+            ..Default::default()
         };
         let mut status = Status {
             state: foxy_core::ConnState::Connected,
@@ -2639,6 +2867,7 @@ mod tests {
         let mixed_case = AccountStore {
             active: "ME@Example.test".to_string(),
             accounts: vec![stored_account("me@example.test", 10, 20)],
+            ..Default::default()
         };
         status.state = foxy_core::ConnState::Connected;
         assert_eq!(
@@ -2698,5 +2927,59 @@ mod tests {
             assert!(task.await.unwrap().is_some());
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn logout_clears_active_account_and_pending_state() {
+        let state = test_state(HostHooks::default());
+        let dir = std::env::temp_dir().join(format!(
+            "foxy-logout-test-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let accounts_file = dir.join("accounts.json");
+
+        {
+            let mut inner = state.inner.lock();
+            let a = stored_account("first@example.invalid", 10, 100);
+            let b = stored_account("second@example.invalid", 20, 100);
+            inner.accounts.accounts = vec![a.clone(), b];
+            inner.accounts.active = a.email.clone();
+            inner.auth = Some(auth_from_account(&a));
+            inner.email = a.email.clone();
+            inner.user = user_from_account(&a);
+            inner.pending = "pending-tok".to_string();
+            inner.pending_email = "third@example.invalid".to_string();
+
+            // Sign-out ends the live session and is remembered, but it is
+            // NOT account removal: both saved accounts (and their secrets)
+            // stay, and no other account is silently signed in.
+            logout_inner(&mut inner);
+            assert!(inner.email.is_empty());
+            assert!(inner.auth.is_none());
+            assert!(!inner.user.signed_in);
+            assert_eq!(inner.accounts.accounts.len(), 2);
+            assert!(inner.accounts.active.is_empty());
+            assert!(inner.accounts.signed_out);
+            assert!(inner.pending.is_empty());
+            assert!(inner.pending_email.is_empty());
+            assert!(inner.captcha.is_none());
+            inner.accounts.save_at(&accounts_file).unwrap();
+        }
+
+        // The sign-out survives a reload: normalize must not re-activate
+        // the first saved account.
+        let reloaded = AccountStore::load_from(&accounts_file).unwrap();
+        assert_eq!(reloaded.accounts.len(), 2);
+        assert!(reloaded.active.is_empty());
+        assert!(reloaded.signed_out);
+        assert!(reloaded.active_account().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_pending_email_prefers_pending_over_active() {
+        let resolved = resolve_pending_email("new@example.com".to_string(), "unused-token").await;
+        assert_eq!(resolved, "new@example.com");
     }
 }

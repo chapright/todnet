@@ -12,6 +12,7 @@ chrono.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 reqwest.workspace = true
+tokio.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true
 pbkdf2.workspace = true

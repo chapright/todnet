@@ -250,9 +250,13 @@ pub fn error_at(layer: Layer, message: impl Into<String>) {
 /// before the release profile's `panic = "abort"` ends the process.
 ///
 /// Without this, a panic in a release build (windowed subsystem on Windows,
-/// NativeActivity on Android) disappears with no diagnostic at all. Logging
-/// is wrapped in `catch_unwind` so a panic while the log lock is held cannot
-/// recurse into a second panic from inside the hook.
+/// NativeActivity on Android) disappears with no diagnostic at all.
+///
+/// The hook must never block on the log lock: a panic raised while `push`
+/// holds the (non-reentrant) mutex would deadlock the process — window up,
+/// locks held, `panic = "abort"` never reached — instead of dying with a
+/// log line. `catch_unwind` cannot help there (a block is not an unwind),
+/// so the hook uses `try_lock` and records into the ring best-effort.
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let payload = info.payload();
@@ -268,9 +272,28 @@ pub fn install_panic_hook() {
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_else(|| "unknown location".to_string());
         let line = format!("panic at {location}: {message}");
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            error_at(Layer::Platform, line.clone());
-        }));
+        if let Ok(mut s) = state().try_lock() {
+            s.seq += 1;
+            let seq = s.seq;
+            let entry = LogEntry {
+                time: chrono::Utc::now().to_rfc3339(),
+                level: Level::ERROR,
+                message: line.clone(),
+            };
+            s.ring.push_back(LogRecord {
+                seq,
+                entry: entry.clone(),
+            });
+            while s.ring.len() > RING_SIZE {
+                s.ring.pop_front();
+            }
+            if let Some(f) = &mut s.file {
+                use std::io::Write as _;
+                let _ = writeln!(f, "{} {} {}", entry.time, entry.level, entry.message)
+                    .and_then(|_| f.flush());
+            }
+            drop(s);
+        }
         eprintln!("{line}");
     }));
 }

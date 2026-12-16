@@ -8,6 +8,28 @@ use serde::{Deserialize, Serialize};
 
 use crate::endpoints;
 
+/// Parse a `Retry-After` header in either RFC 7231 form: delta-seconds or
+/// an HTTP-date (IMF-fixdate). Only parsing delta-seconds misclassified a
+/// date-form 429 as quota exhaustion ("monthly allowance used up") when the
+/// server was merely rate limiting.
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    parse_retry_after_value(
+        headers
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())?,
+    )
+}
+
+fn parse_retry_after_value(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(secs);
+    }
+    let when = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    let delta = when.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    Some(u64::try_from(delta.num_seconds().max(0)).unwrap_or(0))
+}
+
 fn guardian_failure_summary(error: &GuardianError) -> String {
     match error {
         GuardianError::QuotaExceeded(_) => "quota_exceeded status=429".to_string(),
@@ -224,10 +246,7 @@ pub async fn fetch_proxy_pass_at(
     let headers = resp.headers().clone();
     let body = resp.text().await.unwrap_or_default();
     if status.as_u16() == 429 {
-        let retry_after = headers
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok());
+        let retry_after = parse_retry_after(&headers);
         let error = if retry_after.is_some() {
             GuardianError::RateLimited(retry_after)
         } else {
@@ -460,6 +479,25 @@ mod tests {
         });
         let payload = enc(&serde_json::to_vec(&claims).unwrap());
         format!("{header}.{payload}.signature")
+    }
+
+    #[test]
+    fn retry_after_parses_delta_seconds_and_http_dates() {
+        assert_eq!(parse_retry_after_value("120"), Some(120));
+        assert_eq!(parse_retry_after_value(" 45 "), Some(45));
+        assert_eq!(parse_retry_after_value("not-a-date"), None);
+        // IMF-fixdate ~120s in the future must read as a rate limit, not as
+        // quota exhaustion.
+        let future = (chrono::Utc::now() + chrono::Duration::seconds(120))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let parsed = parse_retry_after_value(&future).expect("HTTP-date parsed");
+        assert!((115..=121).contains(&parsed), "got {parsed} for {future}");
+        // A date in the past clamps to zero rather than failing.
+        let past = (chrono::Utc::now() - chrono::Duration::seconds(120))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        assert_eq!(parse_retry_after_value(&past), Some(0));
     }
 
     #[test]

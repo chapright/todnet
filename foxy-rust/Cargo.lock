@@ -959,6 +959,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+ "tokio",
  "uuid",
  "webpki-roots 0.26.11",
 ]
