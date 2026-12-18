@@ -1,6 +1,7 @@
 # Rune migration plan — replacing the WebView2 shell
 
-Status: proposed. Spike-proven (see §1); no production code changed yet.
+Status: P0 hardening spike complete — gate passed with open manual checks
+(§1.1). No production code changed yet.
 Scope: **Windows shell only.** Engine (`foxy-net`), auth (`foxy-auth`), core
 state/settings/accounts (`foxy-core`), and the local control API (`foxy-api`)
 are unchanged. Android has no dependency on `ui/` and is out of scope.
@@ -35,6 +36,33 @@ rewritten, so a pinned rev is reproducible). Proven:
 Not yet proven (gated in P0): real OS IME composition (scripted char events
 bypass IME), tray interaction visuals, lean-profile size/startup, GPU-less
 fallback (`CpuFirst`), password-field masking.
+
+### 1.1 P0 outcome (2026-12-18) — gate passed, two manual checks open
+
+- **Lean recipe settled**: `flat-core` is unusable for a real app (strips
+  `App`, `Tray`, `TextEdit`, text, most `El` methods). The lean real-app set
+  is `default-features = false` + `full-runtime`, `direct-dx12`,
+  `text-system-core`, `text-edit`, `desktop-shell`, `accessibility`,
+  `cpu-boot`, `virtual-list` — i.e. default minus media/pdf/spellcheck/
+  shader-compiler/web extras. Under this workspace's release profile
+  (lto/codegen-units=1/strip/abort) the spike exe is **14.56 MB** (vs
+  43.0 MB at default features; current Todnet exe is 8.5 MB *including*
+  engine+API, so expect total growth of roughly +8–12 MB).
+- **Startup**: window ~1.0 s after launch warm; ~2.3 s on first-ever run
+  (direct-DX12 shader compile, then cached). Cold release build of the
+  spike took ~22 min with LTO — CI target caching is mandatory.
+- **Password masking**: `TextEdit::secure()` renders bullets (snapshot
+  verified). **GPU-less fallback**: `RUNE_CPU_FIRST=only` renders via CPU
+  path (`gpu init 2.0 ms` vs 255 ms, identical output).
+- **Tray**: hidden `RuneTray` notification-icon window registered and
+  `Shell_NotifyIconW` succeeding across launches (window enumeration);
+  icon sits in the overflow area like any new icon. Menu *click*
+  interaction not yet exercised.
+- **Still open (manual, ~10 min)**: type with a real Persian keyboard
+  layout in the spike window (IME candidate/composition behavior) and
+  click the tray icon/menu. Until then P1 should not start; everything
+  else in P0 is done. Spike binary:
+  `%TEMP%\opencode\rune\target\release\todnet-spike.exe`.
 
 ## 2. Target architecture
 
