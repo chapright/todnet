@@ -17,11 +17,11 @@ default-members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.2"
 edition = "2021"
 license = "MIT"
 authors = ["Todnet Rust"]
-repository = "https://github.com/example/todnet-rust"
+repository = "https://github.com/chapright/todnet"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
