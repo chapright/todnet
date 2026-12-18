@@ -552,9 +552,11 @@ async fn handle_state(State(s): State<Arc<AppState>>) -> Response {
 }
 
 /// Copy the connected tunnel's allowance into the saved account, at most once
-/// a minute and only when it changed. Guardian reports the remaining data on
-/// every proxy pass, so this is the only quota figure the app can trust; the
-/// saved copy keeps the sidebar honest after a disconnect.
+/// a minute and only when it changed. The engine's figure is anchored to
+/// Guardian's ceiling and decremented by the bytes the tunnel actually
+/// carried (Guardian's per-pass remaining never moves), reconciled downward
+/// whenever Guardian reports less; the saved copy keeps the estimate honest
+/// after a disconnect and seeds the next session's anchor.
 fn note_live_quota(s: &AppState, inner: &mut ServerInner, status: &Status) {
     if status.state != foxy_core::ConnState::Connected {
         return;
@@ -1247,6 +1249,22 @@ async fn connect_impl(s: Arc<AppState>, req: ConnectReq) -> Result<(), (StatusCo
     }
     let location = resolve_location(&req, &cached_locations, &settings)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    // The saved allowance estimate from the last session seeds the engine's
+    // quota anchor (Guardian's per-pass figure alone never decrements).
+    let (quota_left_hint, quota_hint_at) = {
+        let inner = s.inner.lock();
+        match inner
+            .accounts
+            .accounts
+            .iter()
+            .find(|a| a.email.eq_ignore_ascii_case(&identity_email))
+        {
+            Some(account) if account.quota_max > 0 => {
+                (Some(account.quota_left), account.quota_at.clone())
+            }
+            _ => (None, None),
+        }
+    };
     let cfg = ConnectConfig {
         auth,
         location,
@@ -1260,6 +1278,8 @@ async fn connect_impl(s: Arc<AppState>, req: ConnectReq) -> Result<(), (StatusCo
         bypass_domains: settings.bypass_domains.clone(),
         tun_mode: req.tun_mode.unwrap_or(settings.tun_mode),
         doh_endpoint: settings.doh_endpoint.clone(),
+        quota_left_hint,
+        quota_hint_at,
         latencies: {
             let mut m = HashMap::new();
             for l in &cached_locations {

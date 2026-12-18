@@ -344,6 +344,14 @@ pub struct ConnectConfig {
     /// Optional DoH hostname override for TUN mode (empty = Mozilla default).
     pub doh_endpoint: String,
     pub latencies: std::collections::HashMap<String, i64>,
+    /// Saved allowance estimate from a previous session (bytes remaining,
+    /// and when it was saved). Guardian's per-pass remaining figure does
+    /// not move between issuances — every fresh pass reports the full plan
+    /// ceiling — so the engine anchors to the lower of this hint and the
+    /// fresh Guardian figure, then subtracts locally transferred bytes.
+    /// A hint saved before the current allowance period's reset is ignored.
+    pub quota_left_hint: Option<i64>,
+    pub quota_hint_at: Option<String>,
 }
 
 pub struct Engine {
@@ -385,6 +393,12 @@ pub struct Engine {
     last_pass: Mutex<Option<foxy_auth::ProxyPassInfo>>,
     /// Background task that renews the proxy pass shortly before expiry.
     pass_renewal: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Allowance anchor: (bytes remaining, transferred-bytes counter at
+    /// anchor time). Guardian reports the plan ceiling on every pass, not
+    /// a decremented remaining figure, so the displayed allowance is this
+    /// anchor minus what the tunnel has actually carried since. Re-anchored
+    /// only downward, when Guardian reports less than the local estimate.
+    quota_anchor: Mutex<Option<(i64, i64)>>,
 }
 
 /// How long the engine keeps trying to replace a closed upstream session
@@ -442,6 +456,7 @@ impl Engine {
             rapid_deaths: AtomicU32::new(0),
             last_pass: Mutex::new(None),
             pass_renewal: Mutex::new(None),
+            quota_anchor: Mutex::new(None),
         }
     }
 
@@ -453,7 +468,57 @@ impl Engine {
         st.bytes_up = up;
         st.bytes_down = down;
         st.route_events = self.dialer.recent_events();
+        // Guardian's remaining figure never moves between pass issuances, so
+        // the stored value is only the anchor's starting point: report the
+        // allowance as the anchor minus the bytes actually carried since.
+        if st.state == ConnState::Connected {
+            if let Some(left) = self.effective_quota_left() {
+                st.quota_left = Some(left);
+            }
+        }
         st
+    }
+
+    /// Total bytes carried by this connection's counters (both directions).
+    fn transferred_bytes(&self) -> i64 {
+        let (_, _, up, down) = self.stats.snapshot();
+        up.saturating_add(down)
+    }
+
+    /// Remaining allowance right now, per the anchor, if one is set.
+    fn effective_quota_left(&self) -> Option<i64> {
+        let (left, at_bytes) = (*self.quota_anchor.lock())?;
+        let used = self.transferred_bytes().saturating_sub(at_bytes).max(0);
+        Some(left.saturating_sub(used).max(0))
+    }
+
+    /// Fold a fresh Guardian remaining figure into the allowance anchor and
+    /// return the effective remaining allowance now. The anchor is only
+    /// ever moved *down* by Guardian: a fresh figure above the local
+    /// estimate is the known-stale ceiling (Guardian reports the full plan
+    /// allowance on every pass, however much was transferred), while a
+    /// figure below the estimate means the server's metering caught up and
+    /// wins. `hint` (a previous session's saved estimate) only seeds the
+    /// first anchor of a connection.
+    fn anchor_quota(&self, guardian_left: i64, hint: Option<i64>) -> i64 {
+        let total = self.transferred_bytes();
+        let mut anchor = self.quota_anchor.lock();
+        if let Some((left, at_bytes)) = *anchor {
+            let used = total.saturating_sub(at_bytes).max(0);
+            let effective = left.saturating_sub(used).max(0);
+            if guardian_left > 0 && guardian_left < effective {
+                *anchor = Some((guardian_left, total));
+                return guardian_left;
+            }
+            return effective;
+        }
+        let baseline = match hint {
+            Some(saved) if guardian_left > 0 => saved.min(guardian_left).max(0),
+            Some(saved) => saved.max(0),
+            None => guardian_left.max(0),
+        };
+        *anchor = Some((baseline, total));
+        baseline
     }
 
     pub fn proxy_owned(&self) -> bool {
@@ -711,6 +776,7 @@ impl Engine {
         self.last_pass.lock().take();
         self.stop_pass_renewal();
         self.stats.reset();
+        *self.quota_anchor.lock() = None;
         let still_blocked = self.still_blocked(false);
         self.dialer.set_blocked(still_blocked);
         self.update_status_if_gen(gen, |st| {
@@ -749,6 +815,9 @@ impl Engine {
                     .to_string(),
             );
         }
+        // A fresh attempt re-anchors the allowance from this attempt's pass
+        // (and the saved-estimate hint) at publication time.
+        *self.quota_anchor.lock() = None;
 
         // Resolve location.
         let location = match cfg.location.clone() {
@@ -960,6 +1029,12 @@ impl Engine {
         }
         let connected_at = chrono::Utc::now().to_rfc3339();
         let expires = pass.expires_at().to_rfc3339();
+        // Seed the allowance anchor: the lower of Guardian's figure and the
+        // saved estimate from a previous session in the same period.
+        let hint = cfg
+            .quota_left_hint
+            .filter(|_| quota_hint_current(cfg.quota_hint_at.as_deref(), &pass.quota_reset));
+        let effective_left = self.anchor_quota(foxy_core::parse_quota(&pass.quota_left), hint);
         let mut socks = Some(socks);
         let mut http = Some(http);
         // Previous generations' slots, taken out at publication so they can
@@ -992,7 +1067,7 @@ impl Engine {
                 status.expires_at = Some(expires.clone());
                 status.connected_at = Some(connected_at);
                 status.quota_max = Some(foxy_core::parse_quota(&pass.quota_max));
-                status.quota_left = Some(foxy_core::parse_quota(&pass.quota_left));
+                status.quota_left = Some(effective_left);
                 status.quota_reset = if pass.quota_reset.is_empty() {
                     None
                 } else {
@@ -1384,6 +1459,7 @@ impl Engine {
         self.last_pass.lock().take();
         self.stop_pass_renewal();
         self.stats.reset();
+        *self.quota_anchor.lock() = None;
     }
 
     /// Replace the upstream edge connection for a live `gen`, keeping the
@@ -1458,12 +1534,14 @@ impl Engine {
                     };
 
                     *self.last_pass.lock() = Some(pass.clone());
+                    let effective_left =
+                        self.anchor_quota(foxy_core::parse_quota(&pass.quota_left), None);
                     let applied = self.update_status_if_gen(gen, |status| {
                         status.state = ConnState::Connected;
                         status.error = None;
                         status.expires_at = Some(pass.expires_at().to_rfc3339());
                         status.quota_max = Some(foxy_core::parse_quota(&pass.quota_max));
-                        status.quota_left = Some(foxy_core::parse_quota(&pass.quota_left));
+                        status.quota_left = Some(effective_left);
                         status.quota_reset = if pass.quota_reset.is_empty() {
                             None
                         } else {
@@ -1636,10 +1714,12 @@ impl Engine {
                             break;
                         }
                         *engine.last_pass.lock() = Some(fresh.clone());
+                        let effective_left =
+                            engine.anchor_quota(foxy_core::parse_quota(&fresh.quota_left), None);
                         if !engine.update_status_if_gen(gen, |status| {
                             status.expires_at = Some(fresh.expires_at().to_rfc3339());
                             status.quota_max = Some(foxy_core::parse_quota(&fresh.quota_max));
-                            status.quota_left = Some(foxy_core::parse_quota(&fresh.quota_left));
+                            status.quota_left = Some(effective_left);
                             status.quota_reset = if fresh.quota_reset.is_empty() {
                                 None
                             } else {
@@ -1757,6 +1837,7 @@ impl Engine {
         self.stop_pass_renewal();
         self.rapid_deaths.store(0, Ordering::Relaxed);
         self.stats.reset();
+        *self.quota_anchor.lock() = None;
         // Guarded: a newer connect that started during teardown owns the
         // status now and must not be overwritten back to Disconnected.
         self.update_status_if_gen(gen, |st| {
@@ -1893,6 +1974,24 @@ fn next_renewal_at(
     let lead = expires - chrono::Duration::seconds(120);
     let floor = now + chrono::Duration::seconds(30);
     lead.max(floor)
+}
+
+/// Whether a saved allowance estimate still belongs to the current
+/// allowance period. An estimate saved before the period's reset instant
+/// describes a previous period's remaining bytes and must not cap the new
+/// period. Unparseable inputs stay valid: a missing reset date has nothing
+/// to compare against, and a missing save time is the pre-existing format.
+fn quota_hint_current(saved_at: Option<&str>, reset: &str) -> bool {
+    let Some(saved_at) = saved_at else {
+        return true;
+    };
+    let (Ok(saved), Ok(reset_at)) = (
+        chrono::DateTime::parse_from_rfc3339(saved_at),
+        chrono::DateTime::parse_from_rfc3339(reset),
+    ) else {
+        return true;
+    };
+    saved.timestamp() >= reset_at.timestamp()
 }
 
 async fn fetch_pass_with_retry(access: &str) -> Result<foxy_auth::ProxyPassInfo, String> {
@@ -2094,6 +2193,8 @@ mod tests {
             bypass_domains: Vec::new(),
             doh_endpoint: String::new(),
             latencies: std::collections::HashMap::new(),
+            quota_left_hint: None,
+            quota_hint_at: None,
         }
     }
 
@@ -2156,5 +2257,69 @@ mod tests {
             next_renewal_at(expired, now),
             now + chrono::Duration::seconds(30)
         );
+    }
+
+    #[test]
+    fn allowance_anchor_decrements_with_transferred_bytes() {
+        let engine = Engine::new();
+        // Guardian reports the full ceiling on every pass; the saved hint
+        // from a previous session is lower, so the anchor starts there.
+        assert_eq!(engine.anchor_quota(1_000, Some(800)), 800);
+        engine.stats.add_up(120);
+        engine.stats.add_down(280);
+        assert_eq!(engine.effective_quota_left(), Some(400));
+        // A stale Guardian ceiling must not raise the estimate back up.
+        assert_eq!(engine.anchor_quota(1_000, None), 400);
+        // ...but a lower Guardian figure means the server's metering caught
+        // up, and wins.
+        assert_eq!(engine.anchor_quota(250, None), 250);
+        engine.stats.add_down(50);
+        assert_eq!(engine.effective_quota_left(), Some(200));
+        // The floor is zero, never negative.
+        engine.stats.add_up(10_000);
+        assert_eq!(engine.effective_quota_left(), Some(0));
+    }
+
+    #[test]
+    fn allowance_anchor_without_hint_seeds_from_guardian() {
+        let engine = Engine::new();
+        assert_eq!(engine.anchor_quota(500, None), 500);
+        // A hint above Guardian's figure loses to Guardian.
+        let engine = Engine::new();
+        assert_eq!(engine.anchor_quota(500, Some(900)), 500);
+    }
+
+    #[test]
+    fn connected_status_reports_live_allowance() {
+        let engine = Engine::new();
+        engine.anchor_quota(1_000, None);
+        engine.update_status(|st| {
+            st.state = ConnState::Connected;
+            st.quota_max = Some(1_000);
+            st.quota_left = Some(1_000);
+        });
+        engine.stats.add_up(300);
+        assert_eq!(engine.status().quota_left, Some(700));
+    }
+
+    #[test]
+    fn quota_hint_expires_at_period_reset() {
+        // Saved in the previous period (reset 2027-01-01): not current.
+        assert!(!quota_hint_current(
+            Some("2026-12-31T23:59:59+00:00"),
+            "2027-01-01T00:00:00.000Z"
+        ));
+        // Saved after the reset: current.
+        assert!(quota_hint_current(
+            Some("2027-01-01T00:00:01+00:00"),
+            "2027-01-01T00:00:00.000Z"
+        ));
+        // Missing/unparseable dates never expire the hint.
+        assert!(quota_hint_current(None, "2027-01-01T00:00:00.000Z"));
+        assert!(quota_hint_current(
+            Some("garbage"),
+            "2027-01-01T00:00:00.000Z"
+        ));
+        assert!(quota_hint_current(Some("2026-01-01T00:00:00+00:00"), ""));
     }
 }
