@@ -1587,10 +1587,10 @@ impl Engine {
         }
     }
 
-    /// Refresh the proxy pass shortly before it expires. The pass is only
-    /// used for a future dial, so renewing it never disturbs the live
-    /// session; it just means the next edge reconnect needs no Guardian
-    /// round trip.
+    /// Refresh the proxy pass shortly before it expires and hand the new
+    /// token to the live session. Runs for the whole life of the session,
+    /// renewing repeatedly; stopping it would leave the session on a token
+    /// the edge refuses once it expires.
     fn spawn_pass_renewal(
         self: &Arc<Self>,
         gen: u64,
@@ -1599,10 +1599,11 @@ impl Engine {
     ) {
         let engine = self.clone();
         let handle = tokio::spawn(async move {
-            let expires = pass.expires_at();
+            let mut expires = pass.expires_at();
             // Renew two minutes before expiry, like the Go controller
             // (`proxyPassRenewLead`), then retry every 30 s until it works.
-            let mut renew_at = expires - chrono::Duration::seconds(120);
+            let mut renew_at = next_renewal_at(expires, chrono::Utc::now());
+            let mut expiry_warned = false;
             loop {
                 let now = chrono::Utc::now();
                 if now > expires + chrono::Duration::seconds(120) {
@@ -1675,18 +1676,39 @@ impl Engine {
                                 }
                             ),
                         );
-                        break;
+                        // Keep renewing for the life of the session. A single
+                        // renewal left the live session holding a pass that
+                        // expired ~8 minutes later: the edge then answered 401
+                        // to every new CONNECT and the replacement had to ask
+                        // Guardian for a pass with the tunnel already dead.
+                        expires = fresh.expires_at();
+                        renew_at = next_renewal_at(expires, chrono::Utc::now());
+                        expiry_warned = false;
                     }
-                    Ok(Err(error)) => foxy_core::log::warn_at(
-                        foxy_core::log::Layer::Session,
-                        format!("session={gen} proxy pass renewal failed: {error}"),
-                    ),
-                    Err(_) => foxy_core::log::warn_at(
-                        foxy_core::log::Layer::Session,
-                        format!("session={gen} proxy pass renewal timed out"),
-                    ),
+                    Ok(Err(error)) => {
+                        foxy_core::log::warn_at(
+                            foxy_core::log::Layer::Session,
+                            format!("session={gen} proxy pass renewal failed: {error}"),
+                        );
+                        renew_at = chrono::Utc::now() + chrono::Duration::seconds(30);
+                    }
+                    Err(_) => {
+                        foxy_core::log::warn_at(
+                            foxy_core::log::Layer::Session,
+                            format!("session={gen} proxy pass renewal timed out"),
+                        );
+                        renew_at = chrono::Utc::now() + chrono::Duration::seconds(30);
+                    }
                 }
-                renew_at = chrono::Utc::now() + chrono::Duration::seconds(30);
+                if !expiry_warned && chrono::Utc::now() >= expires {
+                    expiry_warned = true;
+                    foxy_core::log::warn_at(
+                        foxy_core::log::Layer::Session,
+                        format!(
+                            "session={gen} proxy pass expired without a successful renewal; the edge will refuse new flows until one lands"
+                        ),
+                    );
+                }
             }
         });
         let mut slot = self.pass_renewal.lock();
@@ -1859,6 +1881,18 @@ async fn pin_control_plane_hosts() -> HostPins {
         );
     }
     HostPins(pins)
+}
+
+/// When the next pass renewal should fire. Normally two minutes before the
+/// current pass expires (Go's `proxyPassRenewLead`); always at least 30 s out
+/// so a short-dated pass or retry after a failure can never spin the loop.
+fn next_renewal_at(
+    expires: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    let lead = expires - chrono::Duration::seconds(120);
+    let floor = now + chrono::Duration::seconds(30);
+    lead.max(floor)
 }
 
 async fn fetch_pass_with_retry(access: &str) -> Result<foxy_auth::ProxyPassInfo, String> {
@@ -2097,5 +2131,30 @@ mod tests {
         assert_eq!(err, "already connecting");
         assert!(engine.dialer.blocked.load(Ordering::Relaxed));
         assert!(engine.status().blocked);
+    }
+
+    #[test]
+    fn renewal_schedule_renews_before_expiry_and_never_spins() {
+        let now = chrono::Utc::now();
+        // A normal ten-minute pass is renewed eight minutes in (two before
+        // expiry), not once and never again.
+        let ten_minutes = now + chrono::Duration::seconds(600);
+        assert_eq!(
+            next_renewal_at(ten_minutes, now),
+            ten_minutes - chrono::Duration::seconds(120)
+        );
+        // A pass already inside the lead window (or a retry after a failed or
+        // timed-out renewal) must wait the retry cadence rather than fire
+        // immediately in a tight loop.
+        let almost_expired = now + chrono::Duration::seconds(10);
+        assert_eq!(
+            next_renewal_at(almost_expired, now),
+            now + chrono::Duration::seconds(30)
+        );
+        let expired = now - chrono::Duration::seconds(60);
+        assert_eq!(
+            next_renewal_at(expired, now),
+            now + chrono::Duration::seconds(30)
+        );
     }
 }
