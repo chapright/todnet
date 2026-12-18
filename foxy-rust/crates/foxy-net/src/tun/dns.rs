@@ -47,6 +47,20 @@ const DNS_UPSTREAM_TIMEOUT: Duration = Duration::from_millis(2500);
 const DNS_UPSTREAM_COOLDOWN: Duration = Duration::from_secs(60);
 /// How long a pooled DoH connection is kept before it is dropped.
 const DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// A fresh connection setup (MASQUE CONNECT + TLS + HTTP/2) cannot finish in
+/// less than this. A lookup whose remaining budget drops below it while it
+/// waits behind another lookup's setup attempt must not start a handshake
+/// that is already doomed: the attempt would time out, bench the endpoint
+/// for a minute, and still leave no connection for the next lookup.
+const DNS_MIN_CONNECT_REMAINING: Duration = Duration::from_secs(1);
+/// Below this remaining budget even an exchange on an established pooled
+/// connection cannot complete an answer round trip; fail as contended
+/// instead of timing out and invalidating a healthy connection.
+const DNS_MIN_EXCHANGE_REMAINING: Duration = Duration::from_millis(200);
+/// After a *fresh* setup that finished just inside the deadline, the first
+/// exchange still deserves one round trip. The grace is deliberately small
+/// so two endpoints plus grace stay inside the overall lookup budget.
+const DNS_FRESH_EXCHANGE_GRACE: Duration = Duration::from_millis(300);
 /// The budget for the warm-up, which runs while nothing is waiting on a
 /// lookup.
 const DNS_WARMUP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -82,6 +96,30 @@ enum DohError {
     Http(u16),
     Transport(String),
     Protocol(String),
+}
+
+/// Why one attempt against an endpoint failed. The distinction matters for
+/// benching: a *contended* attempt never touched the network — it timed out
+/// waiting for another lookup's connection setup, or had too little budget
+/// left to start one. Benching the endpoint for that punishes an endpoint
+/// whose connection may have just become healthy, and under a retry storm
+/// the bench horizon kept sliding forward so recovery waited for the storm
+/// to pause instead of for the network to come back.
+#[derive(Debug)]
+enum PostError {
+    /// The endpoint was tried and failed (setup or exchange). Bench it.
+    Failed(String),
+    /// Another lookup is establishing the connection, or this attempt had
+    /// no usable budget left to start. Do not bench the endpoint.
+    Contended(String),
+}
+
+impl PostError {
+    fn message(&self) -> &str {
+        match self {
+            Self::Failed(message) | Self::Contended(message) => message,
+        }
+    }
 }
 
 impl std::fmt::Display for DohError {
@@ -323,10 +361,14 @@ impl DnsRelay {
                 "DNS-over-HTTPS relay warmed up through the tunnel".to_string(),
             ),
             Err(e) => {
-                self.mark_down(0, &e);
+                // A contended warm-up means another lookup is already
+                // establishing the connection; only a real failure benches.
+                if matches!(e, PostError::Failed(_)) {
+                    self.mark_down(0, e.message());
+                }
                 foxy_core::log::debug_at(
                     foxy_core::log::Layer::Network,
-                    format!("DNS-over-HTTPS warmup failed: {e}"),
+                    format!("DNS-over-HTTPS warmup failed: {}", e.message()),
                 );
             }
         }
@@ -490,8 +532,14 @@ impl DnsRelay {
                     return Ok((resp, self.endpoints[idx].host.clone()));
                 }
                 Err(e) => {
-                    self.mark_down(idx, &e);
-                    last = e;
+                    // Only a real attempt failure benches the endpoint. A
+                    // contended attempt (another lookup is establishing the
+                    // connection, or this one's budget ran out queued behind
+                    // it) says nothing about the endpoint's health.
+                    if matches!(e, PostError::Failed(_)) {
+                        self.mark_down(idx, e.message());
+                    }
+                    last = e.message().to_string();
                 }
             }
         }
@@ -508,43 +556,61 @@ impl DnsRelay {
         query: &[u8],
         budget: Duration,
         ignore_bench: bool,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, PostError> {
         let endpoint = &self.endpoints[idx];
         if !ignore_bench && endpoint.is_benched() {
-            return Err(format!("{} is temporarily benched", endpoint.host));
+            // Nothing was attempted (another lookup benched it in the
+            // meantime), so this must not extend the bench either.
+            return Err(PostError::Contended(format!(
+                "{} is temporarily benched",
+                endpoint.host
+            )));
         }
 
-        // The budget covers connection setup as well as the exchange:
-        // `lease` holds the endpoint lock across dial+TLS+H2, so an
-        // unbounded setup at a stalling resolver would wedge the endpoint
-        // (warmup has no outer caller timeout to free it).
-        let lease = tokio::time::timeout(budget, self.lease(idx))
-            .await
-            .map_err(|_| {
-                format!(
-                    "{} connection setup did not answer within {budget:?}",
-                    endpoint.host
-                )
-            })??;
-        let result = tokio::time::timeout(budget, self.exchange_doh(&lease, query)).await;
+        // One deadline covers connection setup *and* the exchange, so a
+        // single endpoint attempt costs at most `budget` and two endpoints
+        // fit inside the overall lookup timeout. The previous split budgets
+        // let one endpoint burn twice its share: a pooled primary timing out
+        // (2.5s) plus a cold fallback setup timing out (2.5s) already
+        // produced the 5s failures in the log, and when the primary also
+        // needed a fresh setup the fallback was cut off mid-handshake by
+        // the outer lookup timeout.
+        //
+        // `lease` holds the endpoint lock across dial+TLS+H2, so the
+        // deadline is what bounds a stalling setup (warmup has no outer
+        // caller timeout to free it).
+        let deadline = tokio::time::Instant::now() + budget;
+        let (lease, fresh) = self.lease(idx, deadline, budget).await?;
+        // A fresh setup that finished just inside the deadline still
+        // deserves one round trip for the exchange itself.
+        let exchange_deadline = if fresh {
+            deadline.max(tokio::time::Instant::now() + DNS_FRESH_EXCHANGE_GRACE)
+        } else {
+            deadline
+        };
+        let result =
+            tokio::time::timeout_at(exchange_deadline, self.exchange_doh(&lease, query)).await;
+        let failed = |message: String| PostError::Failed(message);
         match result {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(DohError::Http(status))) => {
-                Err(format!("{} returned HTTP {status}", endpoint.host))
+                Err(failed(format!("{} returned HTTP {status}", endpoint.host)))
             }
-            Ok(Err(DohError::Protocol(message))) => Err(format!("{}: {message}", endpoint.host)),
+            Ok(Err(DohError::Protocol(message))) => {
+                Err(failed(format!("{}: {message}", endpoint.host)))
+            }
             Ok(Err(DohError::Transport(message))) => {
                 self.invalidate(idx, lease.id).await;
-                Err(format!("{}: {message}", endpoint.host))
+                Err(failed(format!("{}: {message}", endpoint.host)))
             }
             Err(_) => {
                 // A timed-out request may have left the shared HTTP/2
                 // connection wedged. Do not return it to the pool.
                 self.invalidate(idx, lease.id).await;
-                Err(format!(
+                Err(failed(format!(
                     "{} did not answer within {:?}",
                     self.endpoints[idx].host, budget
-                ))
+                )))
             }
         }
     }
@@ -553,27 +619,62 @@ impl DnsRelay {
     /// when there is no live one. The endpoint lock makes setup singleflight:
     /// concurrent DNS queries wait for one handshake instead of opening
     /// hundreds of tunnels.
-    async fn lease(&self, idx: usize) -> Result<DohLease, String> {
+    ///
+    /// The deadline bounds each waiting phase, but a lookup that spent its
+    /// budget *queued behind another lookup's setup* must not then start a
+    /// handshake with no time left: that attempt is guaranteed to time out
+    /// (and, historically, to bench a healthy endpoint). It reports
+    /// `Contended` instead, so the caller tries the next endpoint or fails
+    /// fast and the next lookup retries the setup with a full budget. The
+    /// second return value marks a connection opened by this call.
+    async fn lease(
+        &self,
+        idx: usize,
+        deadline: tokio::time::Instant,
+        budget: Duration,
+    ) -> Result<(DohLease, bool), PostError> {
         let endpoint = &self.endpoints[idx];
-        let mut pooled = endpoint.conn.lock().await;
+        let contended = || {
+            PostError::Contended(format!(
+                "{} connection setup is still in progress",
+                endpoint.host
+            ))
+        };
+        let mut pooled = tokio::time::timeout_at(deadline, endpoint.conn.lock())
+            .await
+            .map_err(|_| contended())?;
         if let Some(conn) = pooled.as_ref() {
             if conn.is_usable() {
-                return Ok(conn.lease());
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining < DNS_MIN_EXCHANGE_REMAINING {
+                    return Err(contended());
+                }
+                return Ok((conn.lease(), false));
             }
         }
         // Drop the stale connection before opening its replacement.
         *pooled = None;
 
-        let _setup = self
-            .setup_limit
-            .clone()
-            .acquire_owned()
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining < DNS_MIN_CONNECT_REMAINING {
+            return Err(contended());
+        }
+        let _setup = tokio::time::timeout_at(deadline, self.setup_limit.clone().acquire_owned())
             .await
-            .map_err(|_| "the DNS connection limit was closed".to_string())?;
-        let conn = self.connect(idx).await?;
+            .map_err(|_| contended())?
+            .map_err(|_| PostError::Failed("the DNS connection limit was closed".to_string()))?;
+        let conn = tokio::time::timeout_at(deadline, self.connect(idx))
+            .await
+            .map_err(|_| {
+                PostError::Failed(format!(
+                    "{} connection setup did not answer within {budget:?}",
+                    endpoint.host
+                ))
+            })?
+            .map_err(PostError::Failed)?;
         let lease = conn.lease();
         *pooled = Some(conn);
-        Ok(lease)
+        Ok((lease, true))
     }
 
     async fn invalidate(&self, idx: usize, id: u64) {
@@ -1192,5 +1293,71 @@ mod tests {
         drop(guard);
         assert!(waiting.await.unwrap().is_err());
         assert!(relay.in_flight.lock().get(&key).is_none());
+    }
+
+    fn relay_without_session() -> DnsRelay {
+        let session = Arc::new(Mutex::new(None::<Arc<crate::masque::MasqueSession>>));
+        let bypass = Arc::new(crate::bypass::SharedBypass::new(&[]));
+        DnsRelay::new(Arc::new(Dialer::new(session, bypass, false)), "")
+    }
+
+    #[tokio::test]
+    async fn lease_waiting_on_another_setup_is_contended_not_failed() {
+        let relay = relay_without_session();
+        // Another lookup is holding the endpoint lock to establish the
+        // connection. A waiter whose budget expires in the queue has not
+        // tried the endpoint at all: classifying it as a failure benching
+        // the endpoint for 60s is what turned a brief upstream stall into
+        // a minute-long DNS outage under Windows' retry storm.
+        let _setup_in_progress = relay.endpoints[0].conn.lock().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let err = match relay.lease(0, deadline, Duration::from_millis(50)).await {
+            Ok(_) => panic!("lease should fail"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, PostError::Contended(_)),
+            "expected contended, got {err:?}"
+        );
+        assert!(err.message().contains("still in progress"));
+    }
+
+    #[tokio::test]
+    async fn lease_without_a_session_is_a_real_failure() {
+        let relay = relay_without_session();
+        let deadline = tokio::time::Instant::now() + DNS_UPSTREAM_TIMEOUT;
+        let err = match relay.lease(0, deadline, DNS_UPSTREAM_TIMEOUT).await {
+            Ok(_) => panic!("lease should fail"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, PostError::Failed(_)),
+            "expected failed, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn contended_attempts_do_not_bench_but_failed_attempts_do() {
+        let relay = relay_without_session();
+        let query = build_query("example.com");
+        // Endpoint 0's setup is owned by another lookup (lock held). The
+        // exchange must skip it without benching, then genuinely try
+        // endpoint 1 (no session behind the dialer) and bench only that.
+        let _setup_in_progress = relay.endpoints[0].conn.lock().await;
+        let err = match relay.exchange_uncached(&query).await {
+            Ok(_) => panic!("exchange should fail"),
+            Err(e) => e,
+        };
+        assert!(
+            !relay.endpoints[0].is_benched(),
+            "a contended attempt must not bench the endpoint"
+        );
+        assert!(
+            relay.endpoints[1].is_benched(),
+            "a failed attempt must bench the endpoint"
+        );
+        // The reported error is the last attempt's, i.e. endpoint 1's real
+        // failure, not the contended placeholder.
+        assert!(err.contains("dns.google"), "unexpected error: {err}");
     }
 }
