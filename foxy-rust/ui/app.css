@@ -946,6 +946,21 @@ button.loc-item { width: 100%; font: inherit; color: inherit; }
     var(--glass-tint-hover);
   border-color: var(--accent);
 }
+/* Notices (home error box, logs summary) sit directly on the flag in some
+   views: give them the banner's near-opaque tinted glass so their text
+   never sits on raw dots. */
+.notice {
+  background: var(--glass-banner);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  backdrop-filter: blur(20px) saturate(150%);
+  border: 1px solid var(--glass-border);
+}
+.notice.is-warn {
+  background: var(--glass-banner);
+}
+.notice.is-error {
+  background: var(--glass-banner-error);
+}
 
 @keyframes pulse {
   0%, 100% { opacity: 1; }
