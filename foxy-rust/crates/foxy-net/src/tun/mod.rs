@@ -1146,6 +1146,18 @@ async fn handle_tcp(
         return;
     }
 
+    // Flows addressed to the relay IP itself on non-DNS ports (e.g.
+    // Private DNS trying DoT :853 on the system resolver) can never be
+    // carried — refuse locally instead of a doomed edge round-trip.
+    if dest.port() != 53 && ip_v4(dest.ip()) == Some(netcfg::DNS_ADDRESS) {
+        foxy_core::log::throttled_at(
+            foxy_core::log::Layer::Transport,
+            &format!("relay-addr:{dest}"),
+            format!("flow={flow_id} refusing flow to the tunnel resolver address {dest}"),
+        );
+        return;
+    }
+
     // DNS over TCP is the length-prefixed form of the same relay.
     if dest.port() == 53 {
         foxy_core::log::debug_at(

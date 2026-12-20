@@ -1303,7 +1303,12 @@ impl Engine {
             )
             .await
             {
-                Ok(h) => Some(h),
+                Ok(h) => {
+                    // Android: the TUN just came up; protect() before it
+                    // existed does not stick, so re-protect the edge socket.
+                    session.protect_edge_socket();
+                    Some(h)
+                }
                 Err(e) => {
                     // Tear down listeners before failing the connect.
                     socks.close().await;
@@ -1911,6 +1916,7 @@ impl Engine {
                             pass.expires_at().to_rfc3339()
                         ),
                     );
+                    session.protect_edge_socket();
                     self.watch_session(gen, session);
                     // Renew the pass before it runs out so the next
                     // replacement never has to depend on Guardian at the

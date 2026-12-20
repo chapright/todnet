@@ -392,6 +392,14 @@ async fn handle_tcp_android(
         );
         return;
     }
+    if dest.port() != 53 && ipv4_of(dest.ip()) == Some(std::net::Ipv4Addr::new(198, 18, 0, 2)) {
+        foxy_core::log::throttled_at(
+            foxy_core::log::Layer::Transport,
+            &format!("relay-addr:{dest}"),
+            format!("flow={flow_id} refusing flow to the tunnel resolver address {dest}"),
+        );
+        return;
+    }
     if dest.port() == 53 {
         dns::serve_tcp(tcp, dns).await;
         return;

@@ -209,6 +209,11 @@ struct H2Handle {
     timeout: Duration,
     conn_abort: tokio::task::AbortHandle,
     keepalive_abort: tokio::task::AbortHandle,
+    /// Android: raw fd of the underlying edge TCP socket, so it can be
+    /// (re-)protected after the VpnService TUN comes up — protecting
+    /// before any VPN exists does not stick when routes later change.
+    #[cfg(target_os = "android")]
+    edge_fd: Option<std::os::unix::io::RawFd>,
 }
 
 impl H2Handle {
@@ -432,6 +437,11 @@ pub async fn dial_h2(
         MasqueError::Http2Unavailable
     );
 
+    #[cfg(target_os = "android")]
+    let edge_fd = {
+        use std::os::fd::AsRawFd;
+        Some(tls.get_ref().0.as_raw_fd())
+    };
     let h2_started = std::time::Instant::now();
     foxy_core::log::debug_at(
         foxy_core::log::Layer::Presentation,
@@ -545,6 +555,8 @@ pub async fn dial_h2(
             timeout,
             conn_abort,
             keepalive_abort,
+            #[cfg(target_os = "android")]
+            edge_fd,
         }),
         conn,
         keepalive,
@@ -561,6 +573,25 @@ impl MasqueSession {
     pub fn close(&self) {
         self.handle.abort();
         let _ = self.dead_tx.send(true);
+    }
+
+    /// Android: (re-)protect the edge socket after the VpnService TUN is
+    /// established. Protecting before any VPN exists does not stick once
+    /// routes change, and an unprotected established edge socket can be
+    /// re-routed into our own TUN on its next idle/retransmit, blackholing
+    /// the session (keepalive ping times out). No-op elsewhere.
+    pub fn protect_edge_socket(&self) {
+        #[cfg(target_os = "android")]
+        if let Some(fd) = self.handle.edge_fd {
+            if crate::process_bypass::protect_registered()
+                && !crate::process_bypass::protect_socket(fd)
+            {
+                foxy_core::log::warn_at(
+                    foxy_core::log::Layer::Session,
+                    "the edge socket could not be protected from the VPN tunnel",
+                );
+            }
+        }
     }
 
     /// A receiver that changes when the edge session is no longer usable.
