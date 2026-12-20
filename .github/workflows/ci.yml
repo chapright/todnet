@@ -109,7 +109,7 @@ jobs:
           name: todnet-windows-release
           path: |
             foxy-rust/dist/Todnet.exe
-            foxy-rust/dist/TodnetRust-*-windows-x64.zip
-            foxy-rust/dist/TodnetRust-*-setup.exe
+            foxy-rust/dist/Todnet-*-windows-x64.zip
+            foxy-rust/dist/Todnet-*-setup.exe
             foxy-rust/dist/SHA256SUMS.txt
           if-no-files-found: error

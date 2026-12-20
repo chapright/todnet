@@ -40,7 +40,12 @@ export function dotSpacingFor(w, h) {
 /// recognizable — e.g. Australia's Union Jack and Southern Cross) while
 /// the unused margins fade softly into the base (handled in drawLayer).
 export function fitTransform(winW, winH, flagW = FLAG_W, flagH = FLAG_H) {
-  const scale = Math.min(winW / flagW, winH / flagH) * 1.15;
+  let scale = Math.min(winW / flagW, winH / flagH) * 1.15;
+  // Portrait phones: contain-fit would leave the flag a thin strip in a
+  // sea of empty base. Scale up until the flag fills ~62% of the height
+  // (cropping the sides, keeping the recognizable center/bands).
+  const minHeight = winH * 0.62;
+  if (flagH * scale < minHeight) scale = minHeight / flagH;
   return {
     scale,
     ox: (winW - flagW * scale) / 2,

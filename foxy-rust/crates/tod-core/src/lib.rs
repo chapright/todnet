@@ -1,4 +1,4 @@
-//! Shared types, persistence and utilities for Todnet Rust.
+//! Shared types, persistence and utilities for Todnet.
 //!
 //! This crate mirrors the Go `internal/store` + `internal/appdir` +
 //! `internal/engine` status shapes so the existing `ui/` frontend works

@@ -71,7 +71,8 @@ impl Default for Settings {
             socks_port: 1080,
             http_port: 8080,
             set_system_proxy: true,
-            tun_mode: false,
+            // Android is a VPN-first platform: default to TUN there.
+            tun_mode: cfg!(target_os = "android"),
             direct_fallback: false,
             kill_switch: false,
             bypass_domains: vec![],

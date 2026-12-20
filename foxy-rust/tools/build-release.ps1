@@ -1,4 +1,4 @@
-﻿# Todnet Rust - Windows release exporter.
+# Todnet - Windows release exporter.
 # Builds Todnet.exe, signs it (when a certificate is supplied), zips it, and
 # runs Inno Setup when available.
 # Usage:
@@ -78,7 +78,7 @@ if ($CertificatePath) {
     Write-Host "WARNING: unsigned development build (-AllowUnsigned). Do not publish these artifacts." -ForegroundColor Yellow
 }
 
-$Zip = Join-Path $Dist "TodnetRust-$Version-windows-x64.zip"
+$Zip = Join-Path $Dist "Todnet-$Version-windows-x64.zip"
 if (Test-Path $Zip) { Remove-Item $Zip -Force }
 Compress-Archive -Force -Path @(
     $DistExe,
@@ -102,7 +102,7 @@ if ($iscc) {
     $isccExe = if ($iscc -is [System.Management.Automation.CommandInfo]) { $iscc.Source } else { $iscc.FullName }
     & $isccExe "/DMyAppVersion=$Version" $Iss
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
-    $Setup = Join-Path $Dist "TodnetRust-$Version-setup.exe"
+    $Setup = Join-Path $Dist "Todnet-$Version-setup.exe"
     if ($CertificatePath -and (Test-Path $Setup)) {
         Write-Host "Signing installer..." -ForegroundColor Cyan
         Invoke-SignTool -Targets @($Setup)
@@ -114,9 +114,9 @@ if ($iscc) {
 
 # Only checksum this release's artifacts. Never publish a private key, and
 # never include stale files left in dist by an earlier build.
-$ReleaseFiles = @("Todnet.exe", "TodnetRust-$Version-windows-x64.zip")
-if (Test-Path (Join-Path $Dist "TodnetRust-$Version-setup.exe")) {
-    $ReleaseFiles += "TodnetRust-$Version-setup.exe"
+$ReleaseFiles = @("Todnet.exe", "Todnet-$Version-windows-x64.zip")
+if (Test-Path (Join-Path $Dist "Todnet-$Version-setup.exe")) {
+    $ReleaseFiles += "Todnet-$Version-setup.exe"
 }
 $sumFile = Join-Path $Dist "SHA256SUMS.txt"
 $lines = foreach ($name in $ReleaseFiles) {

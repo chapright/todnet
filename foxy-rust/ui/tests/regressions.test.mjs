@@ -186,8 +186,9 @@ test('flag background helpers validate codes and grid sizing', () => {
   assert.ok(Math.abs(wide.scale - Math.min(1600 / 256, 900 / 192) * 1.15) < 1e-9);
   assert.ok(wide.ox > 0 && wide.oy < 0);
   assert.ok(Math.abs(wide.oy) <= (192 * wide.scale) * 0.075);
+  // Portrait phone: boosted so the flag fills ~62% of the height.
   const tall = fitTransform(500, 1000);
-  assert.ok(Math.abs(tall.scale - Math.min(500 / 256, 1000 / 192) * 1.15) < 1e-9);
+  assert.ok(Math.abs(tall.scale - (1000 * 0.62) / 192) < 1e-9);
   assert.ok(tall.ox < 0 && tall.oy > 0);
 
   // Animated wave moves and shades; reduced-motion is a neutral static dot.

@@ -1,4 +1,4 @@
-# Todnet Rust - Android APK exporter.
+# Todnet - Android APK exporter.
 # Requires: JDK 17+ on PATH, ANDROID_HOME set (SDK with platform + NDK),
 #           rustup target aarch64-linux-android installed, and a release
 #           keystore. The old debug-key fallback has been removed: a debug
@@ -122,7 +122,6 @@ $Manifest = @"
     android:versionName="$Version">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <application android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:extractNativeLibs="true"
@@ -149,8 +148,8 @@ $Manifest = @"
 "@
 $Manifest | Set-Content (Join-Path $Stage "AndroidManifest.xml") -Encoding utf8
 
-$Apk = Join-Path $Dist "TodnetRust-$Version-android-$Abi.apk"
-$Unsigned = Join-Path $Dist "TodnetRust-$Version-android-$Abi-unsigned.apk"
+$Apk = Join-Path $Dist "Todnet-$Version-android-$Abi.apk"
+$Unsigned = Join-Path $Dist "Todnet-$Version-android-$Abi-unsigned.apk"
 if (Test-Path $Unsigned) { Remove-Item $Unsigned -Force }
 
 Write-Host "Compiling resources..." -ForegroundColor Cyan
@@ -205,7 +204,7 @@ $dexOut.Dispose()
 $zip.Dispose()
 
 Write-Host "Aligning..." -ForegroundColor Cyan
-$Aligned = Join-Path $Dist "TodnetRust-$Version-android-$Abi-aligned.apk"
+$Aligned = Join-Path $Dist "Todnet-$Version-android-$Abi-aligned.apk"
 if (Test-Path $Aligned) { Remove-Item $Aligned -Force }
 & $zipalign -f 4 $Unsigned $Aligned
 if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }

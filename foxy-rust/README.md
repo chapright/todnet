@@ -73,7 +73,7 @@ Windows (app-private files on Android); a legacy plaintext token in
   the adapter comes up.
 - English + Persian, full RTL, custom title bar, tray, autostart.
 - Desktop (Windows): `Todnet.exe` (zip + optional Inno Setup installer).
-- Android: `TodnetRust-<ver>-android-arm64-v8a.apk` — a standalone app: a
+- Android: `Todnet-<ver>-android-arm64-v8a.apk` — a standalone app: a
   small Java host activity embeds the UI in a WebView while the Rust
   library runs the same control server in-process via JNI (see limitations).
 
@@ -150,7 +150,7 @@ cargo build --release -p todnet-windows
 powershell -ExecutionPolicy Bypass -File tools/build-release.ps1 -CertificatePath cert.pfx -CertificatePassword $env:TODNET_CERT_PASSWORD
 ```
 
-Output: `dist/TodnetRust-1.0.0-windows-x64.zip` (+ `-setup.exe`) and a
+Output: `dist/Todnet-1.0.0-windows-x64.zip` (+ `-setup.exe`) and a
 `SHA256SUMS.txt` covering only this release's artifacts (no BOM, so
 `sha256sum -c` works).
 
@@ -179,7 +179,7 @@ a debug-signed build cannot be shipped by mistake. Credentials may come from
 `TODNET_ANDROID_KEY_PASS` instead of the command line. The script verifies the
 result with `apksigner verify` and `zipalign -c`.
 
-Output: `dist/TodnetRust-1.0.0-android-arm64-v8a.apk`. `versionCode` is derived
+Output: `dist/Todnet-1.0.0-android-arm64-v8a.apk`. `versionCode` is derived
 from the manifest version (1.0.0 → 1000), so it increments with each release.
 
 On the device the app starts the proxies + control server in-process and

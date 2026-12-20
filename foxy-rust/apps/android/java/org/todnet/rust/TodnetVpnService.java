@@ -37,6 +37,18 @@ public class TodnetVpnService extends VpnService {
         }
         Builder builder = new Builder();
         builder.setSession("Todnet");
+        // Persistent system notification while the tunnel is up (the
+        // status-bar VPN key plus an entry in the shade; tapping it
+        // reopens the app).
+        try {
+            Intent open = new Intent(this, MainActivity.class);
+            android.app.PendingIntent pi = android.app.PendingIntent.getActivity(
+                    this, 0, open,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                            | android.app.PendingIntent.FLAG_IMMUTABLE);
+            builder.setConfigureIntent(pi);
+        } catch (Exception ignored) {
+        }
         builder.addAddress("198.18.0.1", 32);
         builder.addAddress("fd00:198:18::1", 64);
         builder.addRoute("0.0.0.0", 0);

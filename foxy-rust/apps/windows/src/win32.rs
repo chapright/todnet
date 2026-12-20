@@ -362,7 +362,7 @@ pub fn remove_legacy_autostart() {
     {
         return;
     }
-    for name in ["Tod", "TodRust", "TodnetRust"] {
+    for name in ["Tod", "TodRust", "Todnet"] {
         let n: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             let _ = RegDeleteValueW(out, PCWSTR(n.as_ptr()));

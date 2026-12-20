@@ -70,6 +70,7 @@ public class MainActivity extends Activity {
             }
         });
         setContentView(webView);
+        applySystemBarInsets();
 
         // nativeStart binds the control server synchronously and returns
         // its port; doing it on a worker keeps the UI thread responsive
@@ -96,6 +97,33 @@ public class MainActivity extends Activity {
                 }
             });
         }).start();
+    }
+
+    /** TargetSdk 35 forces edge-to-edge: without this the WebView (and
+     *  the app topbar) slides under the status/navigation bars and is
+     *  neither visible nor tappable. Pad the decor view by the system
+     *  bar insets instead. */
+    private void applySystemBarInsets() {
+        getWindow().setDecorFitsSystemWindows(false);
+        android.view.View decor = getWindow().getDecorView();
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            decor.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.graphics.Insets bars = insets.getInsets(
+                        android.view.WindowInsets.Type.systemBars());
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                return insets;
+            });
+            decor.requestApplyInsets();
+        } else {
+            @SuppressWarnings("deprecation")
+            android.view.WindowInsets insets = decor.getRootWindowInsets();
+            if (insets != null) {
+                decor.setPadding(insets.getSystemWindowInsetLeft(),
+                        insets.getSystemWindowInsetTop(),
+                        insets.getSystemWindowInsetRight(),
+                        insets.getSystemWindowInsetBottom());
+            }
+        }
     }
 
     private static final int VPN_PREP_REQUEST = 1;

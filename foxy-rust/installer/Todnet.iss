@@ -1,4 +1,4 @@
-; Todnet Rust installer (Inno Setup)
+; Todnet installer (Inno Setup)
 ; Build: iscc /DMyAppVersion=1.0.0 installer\Todnet.iss
 ; (tools\build-release.ps1 does this for you)
 
@@ -18,7 +18,7 @@ DefaultDirName={autopf}\Todnet
 PrivilegesRequired=lowest
 DisableProgramGroupPage=yes
 OutputDir=..\dist
-OutputBaseFilename=TodnetRust-{#MyAppVersion}-setup
+OutputBaseFilename=Todnet-{#MyAppVersion}-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
