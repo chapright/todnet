@@ -44,24 +44,35 @@ export const NO_ROTATE_FLAGS = new Set(['ES', 'AR']);
 /// - Landscape: cover scaling, crop capped at ~20% (1.25× contain), plus a
 ///   small horizontal nudge so emblems sit right of the centered card
 ///   column instead of exactly behind it.
-/// - Portrait (aspect < 0.8): rotate the flag 90° (swap sample axes) and
-///   cover up to ~37% crop — a rotated 2:1 flag fills a phone screen
-///   almost exactly. Upright exceptions keep the contain*1.25 fit.
-export function fitTransform(winW, winH, flagW = FLAG_W, flagH = FLAG_H, code = '') {
-  const rotated =
-    winW / winH < 0.8 && !NO_ROTATE_FLAGS.has(String(code || '').toUpperCase());
-  const fw = rotated ? flagH : flagW;
-  const fh = rotated ? flagW : flagH;
+/// - Portrait (aspect < 0.8): ALWAYS keep the flag upright at full width
+///   (zero horizontal cropping so stars, crosses, and emblems remain 100%
+///   recognizable). Place it in the upper-middle hero region; `drawLayer`
+///   continues the top/bottom rows softly as an ambient waving dot bleed.
+export function fitTransform(winW, winH, flagW = FLAG_W, flagH = FLAG_H, _code = '') {
+  const portrait = winW / winH < 0.8;
+  if (portrait) {
+    const scale = winW / flagW;
+    return {
+      scale,
+      ox: 0,
+      oy: Math.round((winH - flagH * scale) * 0.22),
+      rotated: false,
+      portrait: true,
+      fw: flagW,
+      fh: flagH,
+    };
+  }
+  const fw = flagW;
+  const fh = flagH;
   const contain = Math.min(winW / fw, winH / fh);
   const cover = Math.max(winW / fw, winH / fh);
-  let scale = Math.min(cover, contain * (rotated ? 1.6 : 1.25));
-  let ox = (winW - fw * scale) / 2;
-  if (!rotated && winW > winH) ox += winW * 0.05;
+  const scale = Math.min(cover, contain * 1.25);
   return {
     scale,
-    ox,
+    ox: (winW - fw * scale) / 2 + winW * 0.05,
     oy: (winH - fh * scale) / 2,
-    rotated,
+    rotated: false,
+    portrait: false,
     fw,
     fh,
   };
@@ -186,37 +197,54 @@ function refreshBaseRgb() {
 }
 
 function drawLayer(layer, w, h, spacing, dpr, tSec) {
-  const { scale, ox, oy, rotated, fw, fh } = fitTransform(w, h, FLAG_W, FLAG_H, layer.code);
+  const { scale, ox, oy, rotated, portrait, fw, fh } = fitTransform(w, h, FLAG_W, FLAG_H, layer.code);
   const right = ox + fw * scale;
   const bottom = oy + fh * scale;
   const data = layer.data;
   ctx.globalAlpha = FLAG_OPACITY * layer.alpha;
   for (let y = spacing / 2; y < h; y += spacing) {
-    if (y < oy || y > bottom) continue; // no stray dots outside the flag
+    const outsideTop = y < oy;
+    const outsideBottom = y > bottom;
+    if (!portrait && (outsideTop || outsideBottom)) continue; // landscape keeps hard-masked edges
     for (let x = spacing / 2; x < w; x += spacing) {
-      if (x < ox || x > right) continue;
-      // Sample coordinates in the unrotated flag; rotation maps the
-      // display x axis to flag y (inverted) and display y to flag x.
-      const du = (x - ox) / (fw * scale);
-      const dv = (y - oy) / (fh * scale);
+      if (!portrait && (x < ox || x > right)) continue;
+      // Sample coordinates in the unrotated flag.
+      const du = Math.max(0, Math.min(1, (x - ox) / (fw * scale)));
+      const dv = Math.max(0, Math.min(1, (y - oy) / (fh * scale)));
       const fx = Math.min(FLAG_W - 1, Math.max(0, Math.floor(rotated ? dv * FLAG_W : du * FLAG_W)));
-      const fy = Math.min(FLAG_H - 1, Math.max(0, Math.floor(rotated ? (1 - du) * FLAG_H : dv * FLAG_H)));
+      const fy = outsideTop
+        ? 0
+        : outsideBottom
+          ? FLAG_H - 1
+          : Math.min(FLAG_H - 1, Math.max(0, Math.floor(rotated ? (1 - du) * FLAG_H : dv * FLAG_H)));
       const idx = (fy * FLAG_W + fx) * 4;
       if (data[idx + 3] < 128) continue;
       const wave = waveDisplacement(x, y, tSec, !reducedMotion);
       const radius =
         (spacing * dpr * DOT_FILL_RATIO * 0.5) * (0.94 + 0.12 * wave.crest);
-      // Soft edge fade into the base within ~28px of the flag boundary.
-      const dist = Math.min(x - ox, right - x, y - oy, bottom - y);
       let r = data[idx];
       let g = data[idx + 1];
       let b = data[idx + 2];
-      if (dist < 28) {
-        const fade = Math.max(0, Math.min(1, dist / 28));
-        const smooth = fade * fade * (3 - 2 * fade);
-        r = Math.round(baseRgb[0] + (r - baseRgb[0]) * smooth);
-        g = Math.round(baseRgb[1] + (g - baseRgb[1]) * smooth);
-        b = Math.round(baseRgb[2] + (b - baseRgb[2]) * smooth);
+      if (portrait && (outsideTop || outsideBottom)) {
+        // Ambient bleed above/below the upright flag: sample the edge row
+        // and soften toward baseRgb so the complete flag stands out clearly.
+        const maxDist = outsideTop ? Math.max(1, oy) : Math.max(1, h - bottom);
+        const edgeDist = outsideTop ? oy - y : y - bottom;
+        const norm = Math.min(1, edgeDist / maxDist);
+        const keep = 0.52 * (1 - norm * 0.65); // 0.52 right at edge -> ~0.18 at screen edge
+        r = Math.round(baseRgb[0] + (r - baseRgb[0]) * keep);
+        g = Math.round(baseRgb[1] + (g - baseRgb[1]) * keep);
+        b = Math.round(baseRgb[2] + (b - baseRgb[2]) * keep);
+      } else {
+        // Soft edge fade into the base within ~28px of the flag boundary.
+        const dist = Math.min(x - ox, right - x, y - oy, bottom - y);
+        if (dist < 28) {
+          const fade = Math.max(0, Math.min(1, dist / 28));
+          const smooth = fade * fade * (3 - 2 * fade);
+          r = Math.round(baseRgb[0] + (r - baseRgb[0]) * smooth);
+          g = Math.round(baseRgb[1] + (g - baseRgb[1]) * smooth);
+          b = Math.round(baseRgb[2] + (b - baseRgb[2]) * smooth);
+        }
       }
       ctx.fillStyle = shadeColor(layer, r, g, b, wave.crest);
       ctx.beginPath();

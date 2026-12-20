@@ -186,14 +186,16 @@ test('flag background helpers validate codes and grid sizing', () => {
   assert.ok(Math.abs(wide.scale - Math.min(1600 / 256, 900 / 192) * 1.25) < 1e-9);
   assert.equal(wide.rotated, false);
   assert.ok(wide.oy < 0);
-  // Portrait phone: flag rotates 90 degrees and covers (capped 1.6x).
+  // Portrait phone: keep every flag upright at full width with zero cropping.
   const tall = fitTransform(500, 1000);
-  assert.equal(tall.rotated, true);
-  assert.equal(tall.fw, 192);
-  assert.equal(tall.fh, 256);
-  assert.ok(Math.abs(tall.scale - Math.max(500 / 192, 1000 / 256)) < 1e-9);
-  assert.ok(tall.ox <= 0 && tall.oy <= 0);
-  // Emblem flags stay upright in portrait.
+  assert.equal(tall.rotated, false);
+  assert.equal(tall.portrait, true);
+  assert.equal(tall.fw, 256);
+  assert.equal(tall.fh, 192);
+  assert.ok(Math.abs(tall.scale - 500 / 256) < 1e-9);
+  assert.equal(tall.ox, 0);
+  assert.ok(tall.oy > 0);
+  // Emblem flags also stay upright in portrait.
   const tallEs = fitTransform(500, 1000, 256, 192, 'ES');
   assert.equal(tallEs.rotated, false);
   const tallAr = fitTransform(500, 1000, 256, 192, 'AR');
