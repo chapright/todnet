@@ -8,8 +8,10 @@
 //! external browser hop. `nativeStop` disconnects the engine and drops the
 //! runtime when the activity is destroyed.
 //!
-//! Limitation (honest): system-wide TUN via `VpnService` is not wired —
-//! the APK ships proxy mode (`127.0.0.1:1080`/`8080`). See README.
+//! System-wide TUN comes from `TodnetVpnService` (Java): it establishes
+//! the TUN fd, hands it over `nativeProvideTunFd`, and serves as the
+//! target for `VpnService.protect` calls (edge sockets and per-app-bypass
+//! direct dials must egress physically, not loop into the TUN).
 
 #[cfg(target_os = "android")]
 use std::sync::Arc;
@@ -21,6 +23,77 @@ static ENGINE: std::sync::Mutex<Option<Arc<foxy_net::engine::Engine>>> =
     std::sync::Mutex::new(None);
 #[cfg(target_os = "android")]
 static SERVER: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>> = std::sync::Mutex::new(None);
+#[cfg(target_os = "android")]
+static PORT: std::sync::Mutex<Option<i32>> = std::sync::Mutex::new(None);
+#[cfg(target_os = "android")]
+static SERVICE: std::sync::Mutex<Option<jni::objects::GlobalRef>> = std::sync::Mutex::new(None);
+#[cfg(target_os = "android")]
+static VM_PTR: std::sync::atomic::AtomicPtr<jni::sys::JavaVM> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+#[cfg(target_os = "android")]
+fn with_service_env<R>(f: impl FnOnce(&mut jni::JNIEnv) -> Option<R>) -> Option<R> {
+    let ptr = VM_PTR.load(std::sync::atomic::Ordering::SeqCst);
+    if ptr.is_null() {
+        return None;
+    }
+    let vm = unsafe { jni::JavaVM::from_raw(ptr) }.ok()?;
+    let mut guard = vm.attach_current_thread().ok()?;
+    f(&mut guard)
+}
+
+#[cfg(target_os = "android")]
+fn call_service_protect(fd: std::os::unix::io::RawFd) -> bool {
+    with_service_env(|env| {
+        let guard = SERVICE.lock().unwrap();
+        let service = guard.as_ref()?;
+        env.call_method(
+            service.as_obj(),
+            "protectSocket",
+            "(I)Z",
+            &[jni::objects::JValue::Int(fd)],
+        )
+        .and_then(|v| v.z())
+        .ok()
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(target_os = "android")]
+fn call_service_establish() -> Option<std::os::unix::io::RawFd> {
+    with_service_env(|env| {
+        let guard = SERVICE.lock().unwrap();
+        let service = guard.as_ref()?;
+        let fd = env
+            .call_method(service.as_obj(), "establishTunnel", "()I", &[])
+            .and_then(|v| v.i())
+            .ok()?;
+        (fd >= 0).then_some(fd)
+    })
+}
+
+/// `TodnetVpnService` hands its established TUN fd to Rust and registers
+/// protect/establish callbacks (both also cached for later threads).
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeProvideTunFd(
+    env: jni::JNIEnv,
+    this: jni::objects::JObject,
+    fd: jni::sys::jint,
+) {
+    if let Ok(vm) = env.get_java_vm() {
+        VM_PTR.store(
+            vm.get_java_vm_pointer(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+    if let Ok(global) = env.new_global_ref(&this) {
+        *SERVICE.lock().unwrap() = Some(global);
+    }
+    foxy_net::process_bypass::set_protect_hook(Arc::new(call_service_protect));
+    foxy_net::tun::set_tun_establish_hook(Arc::new(call_service_establish));
+    foxy_net::tun::provide_tun_fd(fd);
+}
 
 /// Starts the control server and returns its loopback port (or -1).
 #[cfg(target_os = "android")]
@@ -30,6 +103,20 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
     this: jni::objects::JObject,
 ) -> jni::sys::jint {
     use foxy_core::log::Layer;
+
+    // Idempotent: an activity recreation must not spawn a second runtime
+    // and orphan the first (its server would keep the old port bound).
+    if let Some(port) = *PORT.lock().unwrap() {
+        return port;
+    }
+    // Cache the VM now so later Rust threads can attach for JNI callbacks
+    // (protect/establish) even before the service registers its hooks.
+    if let Ok(vm) = env.get_java_vm() {
+        VM_PTR.store(
+            vm.get_java_vm_pointer(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
 
     // Store settings/accounts under the app's private files dir, not the
     // cache (which the system may evict).
@@ -113,6 +200,7 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
         return -1;
     };
     let port = addr.port();
+    *PORT.lock().unwrap() = Some(port as i32);
     *ENGINE.lock().unwrap() = Some(engine);
     *SERVER.lock().unwrap() = Some(handle);
     *RUNTIME.lock().unwrap() = Some(rt);
@@ -132,6 +220,7 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStop(
     _env: jni::JNIEnv,
     _this: jni::objects::JObject,
 ) {
+    *PORT.lock().unwrap() = None;
     let engine = ENGINE.lock().unwrap().take();
     let server = SERVER.lock().unwrap().take();
     let rt = RUNTIME.lock().unwrap().take();

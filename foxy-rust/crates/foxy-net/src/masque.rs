@@ -275,6 +275,35 @@ fn client_builder() -> h2::client::Builder {
     builder
 }
 
+/// Android: connect to the edge on a socket first protected via
+/// `VpnService.protect`, so the edge connection itself egresses physically
+/// instead of looping into our own TUN.
+#[cfg(target_os = "android")]
+async fn connect_edge_tcp(
+    addr: std::net::SocketAddr,
+    timeout: Duration,
+) -> anyhow::Result<tokio::net::TcpStream> {
+    use std::os::fd::AsRawFd;
+    let task = tokio::task::spawn_blocking(move || -> std::io::Result<std::net::TcpStream> {
+        let domain = if addr.is_ipv6() {
+            socket2::Domain::IPV6
+        } else {
+            socket2::Domain::IPV4
+        };
+        let sock =
+            socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+        crate::process_bypass::protect_socket(sock.as_raw_fd());
+        sock.connect_timeout(&socket2::SockAddr::from(addr), timeout)?;
+        Ok(std::net::TcpStream::from(sock))
+    });
+    match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(Ok(stream))) => Ok(tokio::net::TcpStream::from_std(stream)?),
+        Ok(Ok(Err(e))) => Err(e.into()),
+        Ok(Err(e)) => Err(anyhow::anyhow!("edge connect task failed: {e}")),
+        Err(_) => Err(anyhow::anyhow!("tcp connect to {addr} timed out")),
+    }
+}
+
 pub async fn dial_h2(
     edge: &EdgeAddr,
     bearer_token: &str,
@@ -329,6 +358,9 @@ pub async fn dial_h2(
             format!("edge TCP connecting peer={addr} host={}", edge.host),
         );
         let attempt = async {
+            #[cfg(target_os = "android")]
+            let tcp = connect_edge_tcp(*addr, timeout).await?;
+            #[cfg(not(target_os = "android"))]
             let tcp = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr))
                 .await
                 .map_err(|_| anyhow::anyhow!("tcp connect to {addr} timed out"))??;

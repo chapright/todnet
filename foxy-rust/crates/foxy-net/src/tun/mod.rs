@@ -25,9 +25,11 @@ use crate::stats::Stats;
 #[cfg(target_os = "windows")]
 use tokio::io::AsyncWrite;
 
-#[cfg(target_os = "windows")]
+#[cfg(target_os = "android")]
+pub mod android;
+#[cfg(any(target_os = "windows", target_os = "android"))]
 pub mod dns;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "android"))]
 pub mod icmp;
 #[cfg(target_os = "windows")]
 pub mod netcfg;
@@ -715,7 +717,33 @@ async fn wait_for_resolver(
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "android")]
+pub async fn start_tun(
+    dialer: Arc<Dialer>,
+    stats: Arc<Stats>,
+    _edge_ips: Vec<std::net::IpAddr>,
+    _kill_switch: bool,
+    doh_host: &str,
+) -> Result<TunHandle, String> {
+    android::start(dialer, stats, doh_host).await
+}
+
+/// Android JNI entry: publish the VpnService TUN fd for the next connect.
+#[cfg(target_os = "android")]
+pub fn provide_tun_fd(fd: i32) {
+    android::provide_tun_fd(fd);
+}
+
+/// Android JNI entry: register the re-establish callback used when a
+/// connect happens after a previous tunnel fd was consumed/closed.
+#[cfg(target_os = "android")]
+pub fn set_tun_establish_hook(
+    hook: Arc<dyn Fn() -> Option<std::os::unix::io::RawFd> + Send + Sync>,
+) {
+    android::set_establish_hook(hook);
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
 pub async fn start_tun(
     _dialer: Arc<Dialer>,
     _stats: Arc<Stats>,

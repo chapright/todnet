@@ -311,6 +311,7 @@ async function refreshState() {
     const prevLang = getLocale();
     const prevStatus = state.status && state.status.state;
     state = { ...fresh, settings: fresh.settings || {} };
+    document.body.classList.toggle('is-android', state.platform === 'android');
     if (state.settings.theme) applyTheme(state.settings.theme);
     if (state.settings.language && state.settings.language !== prevLang) {
       applyLang(state.settings.language, { rebuild: true });
@@ -995,7 +996,9 @@ function buildVpnView() {
               doConnect();
             },
           }));
-          actions.push(btn(t('mode.elevate'), { variant: 'primary', size: 'sm', onClick: () => endpoints.elevate().catch(() => {}) }));
+          if (state.platform !== 'android') {
+            actions.push(btn(t('mode.elevate'), { variant: 'primary', size: 'sm', onClick: () => endpoints.elevate().catch(() => {}) }));
+          }
         } else {
           actions.push(btn(t('nav.locations'), { size: 'sm', onClick: () => navigate('locations') }));
           actions.push(btn(t('set.diag'), { variant: 'ghost', size: 'sm', onClick: async () => copyText(await endpoints.diagnostics(), t('set.diagCopied')) }));
@@ -1281,6 +1284,10 @@ function buildSettingsView() {
     el('div', { class: 'row-main' }, [el('div', { class: 'row-title', text: title }), sub]),
     control,
   ]);
+  // Windows-only rows (hidden on Android via body.is-android CSS).
+  const sysProxyRow = row(t('set.sysProxy'), sysProxy);
+  const startupRow = row(t('set.startup'), startup);
+  const minimizedRow = row(t('set.minimized'), minimized);
 
   wrap.append(
     el('div', { class: 'view-head' }, [el('h1', { class: 'view-title', text: t('nav.settings') })]),
@@ -1293,9 +1300,9 @@ function buildSettingsView() {
       row(t('set.killSwitch'), killSwitch, el('div', { class: 'row-sub', text: t('set.killSwitchSub') })),
       row(t('set.directFallback'), directFallback, directSub),
       el('div', { class: 'row-sep' }),
-      row(t('set.sysProxy'), sysProxy),
-      row(t('set.startup'), startup),
-      row(t('set.minimized'), minimized),
+      sysProxyRow,
+      startupRow,
+      minimizedRow,
     ]),
     el('div', { class: 'section-label', text: t('set.sec.appearance') }),
     el('div', { class: 'card' }, [
@@ -1356,6 +1363,11 @@ function buildSettingsView() {
     setText(directSub, cfg.killSwitch ? t('set.killBlocked') : t('set.directFallbackSub'));
     sysProxy.setAttribute('aria-checked', String(cfg.setSystemProxy !== false));
     sysProxy.disabled = !!cfg.tunMode;
+    // Windows-only rows have no meaning in the Android app.
+    const isAndroid = state.platform === 'android';
+    sysProxyRow.hidden = isAndroid;
+    startupRow.hidden = isAndroid;
+    minimizedRow.hidden = isAndroid;
     startup.setAttribute('aria-checked', String(!!cfg.launchAtStartup));
     minimized.setAttribute('aria-checked', String(!!cfg.startMinimized));
 

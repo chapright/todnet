@@ -1,6 +1,8 @@
 package org.todnet.rust;
 
 import android.app.Activity;
+import android.content.Intent;
+import android.net.VpnService;
 import android.os.Bundle;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -26,7 +28,10 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
 
         webView = new WebView(this);
-        webView.setWebContentsDebuggingEnabled(true);
+        webView.setBackgroundColor(0xFF0E0E11);
+        boolean debuggable = (getApplicationInfo().flags
+                & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        webView.setWebContentsDebuggingEnabled(debuggable);
         webView.getSettings().setJavaScriptEnabled(true);
         webView.getSettings().setDomStorageEnabled(true);
         webView.setWebViewClient(new WebViewClient());
@@ -40,6 +45,7 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 if (port > 0) {
                     webView.loadUrl("http://127.0.0.1:" + port + "/?native=1");
+                    startVpnService();
                 } else {
                     Toast.makeText(this,
                             "Todnet could not start its local service",
@@ -47,6 +53,27 @@ public class MainActivity extends Activity {
                 }
             });
         }).start();
+    }
+
+    private static final int VPN_PREP_REQUEST = 1;
+
+    /** Starts the VpnService (asking the system permission first if
+     *  needed). The service establishes the TUN fd Rust pumps packets on. */
+    private void startVpnService() {
+        Intent intent = VpnService.prepare(this);
+        if (intent != null) {
+            startActivityForResult(intent, VPN_PREP_REQUEST);
+        } else {
+            startService(new Intent(this, TodnetVpnService.class));
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == VPN_PREP_REQUEST && resultCode == RESULT_OK) {
+            startService(new Intent(this, TodnetVpnService.class));
+        }
     }
 
     @Override

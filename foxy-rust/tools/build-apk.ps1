@@ -133,6 +133,13 @@ $Manifest = @"
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <service android:name=".TodnetVpnService"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>
 "@
@@ -152,7 +159,7 @@ Write-Host "Compiling the Java host activity..." -ForegroundColor Cyan
 if (-not (Get-Command javac -ErrorAction SilentlyContinue)) { throw "javac not found on PATH. Install JDK 17+." }
 $ClassesDir = Join-Path $Stage "classes"
 New-Item -ItemType Directory -Force -Path $ClassesDir | Out-Null
-& javac -cp $AndroidJar -d $ClassesDir (Join-Path $Root "apps\android\java\org\todnet\rust\MainActivity.java")
+& javac -cp $AndroidJar -sourcepath (Join-Path $Root "apps\android\java") -d $ClassesDir (Join-Path $Root "apps\android\java\org\todnet\rust\MainActivity.java")
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 $DexDir = Join-Path $Stage "dex"
 New-Item -ItemType Directory -Force -Path $DexDir | Out-Null

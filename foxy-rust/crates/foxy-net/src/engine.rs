@@ -204,10 +204,72 @@ impl Dialer {
             format!("flow={flow_id} route=direct-process-bypass target={authority} exe={exe_path}"),
         );
         self.record("direct-process-bypass", flow_id, &authority, exe_path);
-        direct_dial(&authority)
-            .await
-            .map(|s| Box::new(s) as AnyStream)
-            .map_err(|e| e.to_string())
+        #[cfg(not(target_os = "android"))]
+        {
+            direct_dial(&authority)
+                .await
+                .map(|s| Box::new(s) as AnyStream)
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(target_os = "android")]
+        {
+            // No route pinning on Android: protect the socket so it
+            // egresses physically instead of looping into the TUN.
+            use std::os::fd::AsRawFd;
+            let (host, port) = crate::bypass::split_authority(&authority, 0)
+                .ok_or("invalid destination authority")?;
+            let lookup_host = if host.contains(':') {
+                format!("[{host}]")
+            } else {
+                host.clone()
+            };
+            let addrs: Vec<SocketAddr> = crate::addressing::ipv4_first(
+                tokio::net::lookup_host(format!("{lookup_host}:{port}"))
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
+            let task = tokio::task::spawn_blocking(move || {
+                let mut last: Option<std::io::Error> = None;
+                for addr in &addrs {
+                    let domain = if addr.is_ipv6() {
+                        socket2::Domain::IPV6
+                    } else {
+                        socket2::Domain::IPV4
+                    };
+                    let sock = match socket2::Socket::new(
+                        domain,
+                        socket2::Type::STREAM,
+                        Some(socket2::Protocol::TCP),
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            last = Some(e);
+                            continue;
+                        }
+                    };
+                    crate::process_bypass::protect_socket(sock.as_raw_fd());
+                    match sock
+                        .connect_timeout(&socket2::SockAddr::from(*addr), Duration::from_secs(10))
+                    {
+                        Ok(()) => return Ok(std::net::TcpStream::from(sock)),
+                        Err(e) => last = Some(e),
+                    }
+                }
+                Err(last.unwrap_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        "destination did not resolve",
+                    )
+                }))
+            });
+            match task.await {
+                Ok(Ok(stream)) => tokio::net::TcpStream::from_std(stream)
+                    .map(|s| Box::new(s) as AnyStream)
+                    .map_err(|e| e.to_string()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(e) => Err(format!("direct dial task failed: {e}")),
+            }
+        }
     }
 
     fn record(&self, route: &str, flow_id: u64, target: &str, reason: &str) {

@@ -15,6 +15,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(target_os = "android")]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -68,7 +70,30 @@ fn self_exe_path() -> String {
 /// One owner-PID table row key.
 pub type TupleKey = (Ipv4Addr, u16, Ipv4Addr, u16);
 
+/// Android `VpnService.protect(fd)` hook, registered by the app host at
+/// startup. Sockets for the VPN edge itself and for per-app-bypassed
+/// flows must be protected so they egress physically instead of looping
+/// into our own TUN. Returns false on other platforms / when unset.
+#[cfg(target_os = "android")]
+static PROTECT_HOOK: Mutex<Option<Arc<dyn Fn(std::os::unix::io::RawFd) -> bool + Send + Sync>>> =
+    Mutex::new(None);
+
+#[cfg(target_os = "android")]
+pub fn set_protect_hook(hook: Arc<dyn Fn(std::os::unix::io::RawFd) -> bool + Send + Sync>) {
+    *PROTECT_HOOK.lock() = Some(hook);
+}
+
+#[cfg(target_os = "android")]
+pub fn protect_socket(fd: std::os::unix::io::RawFd) -> bool {
+    match PROTECT_HOOK.lock().as_ref() {
+        Some(hook) => hook(fd),
+        None => false,
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const AF_INET: u32 = 2;
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
 /// MIB_TCPROW_OWNER_PID is six u32s.
 const ROW_SIZE: usize = 24;

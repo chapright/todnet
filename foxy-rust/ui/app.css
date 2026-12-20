@@ -976,4 +976,26 @@ button.loc-item { width: 100%; font: inherit; color: inherit; }
   .acct-pill { max-width: 110px; }
   .metrics-grid { grid-template-columns: minmax(0, 1fr); }
   .viewport { padding: 14px; }
+  /* Phone layout: roomier touch targets, no zoom-on-focus for inputs
+     (16px), single-column lists, rows wrap instead of overflowing. */
+  .tab { min-height: 44px; padding-inline: 10px; }
+  .btn { min-height: 44px; }
+  .cta { height: 50px; }
+  .input { font-size: 16px; height: 44px; }
+  .loc-item { padding: 14px 12px; }
+  .setting-row { flex-wrap: wrap; row-gap: 6px; }
+  .seg { max-width: 100%; }
+  .hero-title { font-size: 20px; }
+  .status-card { padding: 16px; }
+  .modal { max-width: calc(100vw - 24px); }
+  .loc-list { grid-template-columns: minmax(0, 1fr); padding: 10px; }
+  .log-row { font-size: 11px; }
+}
+
+/* Android app: no window chrome, no desktop-only affordances. */
+body.is-android .win-controls {
+  display: none;
+}
+body.is-android .topbar {
+  padding-inline: 12px;
 }
