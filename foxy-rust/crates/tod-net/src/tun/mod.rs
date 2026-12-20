@@ -1,4 +1,4 @@
-//! TUN mode (Windows, administrator only).
+﻿//! TUN mode (Windows, administrator only).
 //!
 //! Mirrors Go `internal/tun`: a virtual adapter carries every IPv4 packet the
 //! machine sends, a userspace TCP/IP stack (`ipstack`) terminates TCP, and
@@ -117,7 +117,7 @@ pub struct TunHandle {
     #[allow(dead_code)] // held for its Drop side effect, by design
     adapter_keepalive: Arc<parking_lot::Mutex<tun::DeviceWriter>>,
     /// Set by `stop_forwarding()` so the forwarder drains and drops packets
-    /// without ever exiting — exiting would close the Wintun adapter.
+    /// without ever exiting â€” exiting would close the Wintun adapter.
     #[cfg(any(target_os = "windows", target_os = "android"))]
     drain: Arc<std::sync::atomic::AtomicBool>,
     /// Set by `close()` so the forwarder knows this is a real teardown and not
@@ -136,7 +136,7 @@ impl TunHandle {
     /// True only when IPv6 can still leave outside the tunnel: the
     /// sinkhole failed to install *and* some physical adapter actually
     /// holds a global IPv6 address worth leaking. With the sinkhole in
-    /// place — or no global IPv6 at all — there is nothing to warn about.
+    /// place â€” or no global IPv6 at all â€” there is nothing to warn about.
     pub fn ipv6_unprotected(&self) -> bool {
         #[cfg(target_os = "windows")]
         {
@@ -161,6 +161,34 @@ impl TunHandle {
         &self.adapter_ip
     }
 
+    /// Pin one address to the physical gateway for the adapter's lifetime
+    /// (tracked in `routes`, removed on close). Used for a rotation
+    /// target edge resolved while the old session was still alive: after
+    /// the session closes, that IP must not route back into this adapter.
+    #[cfg(target_os = "windows")]
+    pub fn pin_host(&self, ip: std::net::Ipv4Addr) {
+        let Ok((gw, idx)) = netcfg::physical_gateway(netcfg::ADAPTER_NAME) else {
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Physical,
+                format!("tun: could not pin rotation edge {ip}: no physical gateway"),
+            );
+            return;
+        };
+        match netcfg::add_host_route(ip, gw, idx) {
+            Ok(route) => {
+                self.routes.lock().push(route);
+                tod_core::log::info_at(
+                    tod_core::log::Layer::Network,
+                    format!("tun: keeping {ip} on the physical interface ({gw})"),
+                );
+            }
+            Err(e) => tod_core::log::warn_at(
+                tod_core::log::Layer::Physical,
+                format!("tun: could not pin rotation edge {ip}: {e}"),
+            ),
+        }
+    }
+
     /// Stop carrying packets while leaving the adapter, address and routes in
     /// force. Used by the kill switch: packets enter the adapter and are
     /// dropped rather than falling back to the physical link.
@@ -176,7 +204,7 @@ impl TunHandle {
             self.drain.store(true, std::sync::atomic::Ordering::SeqCst);
             tod_core::log::warn_at(
                 tod_core::log::Layer::DataLink,
-                "tun: kill switch requested — keeping adapter up and draining packets",
+                "tun: kill switch requested â€” keeping adapter up and draining packets",
             );
             #[cfg(target_os = "windows")]
             {
@@ -401,7 +429,7 @@ pub async fn start_tun(
         tod_core::log::warn_at(
             tod_core::log::Layer::Network,
             format!(
-                "tun: Windows reports no resolver on {:?} — lookups will fall back to the physical adapter's DNS",
+                "tun: Windows reports no resolver on {:?} â€” lookups will fall back to the physical adapter's DNS",
                 netcfg::ADAPTER_NAME
             ),
         );
@@ -409,7 +437,7 @@ pub async fn start_tun(
         tod_core::log::warn_at(
             tod_core::log::Layer::Network,
             format!(
-                "tun: Windows kept {resolver:?} as the resolver on {:?} instead of {} — DNS is NOT going through the tunnel",
+                "tun: Windows kept {resolver:?} as the resolver on {:?} instead of {} â€” DNS is NOT going through the tunnel",
                 netcfg::ADAPTER_NAME,
                 netcfg::DNS_ADDRESS
             ),
@@ -533,7 +561,7 @@ async fn configure_network(
     // end of this function): a ULA address plus a metric-1 ::/0 route pulls
     // every IPv6 packet into the adapter, where the forwarder refuses it
     // so clients fall back to IPv4. No firewall rule is involved (that
-    // approach was unreliable — see netcfg::block_ipv6), and all of the
+    // approach was unreliable â€” see netcfg::block_ipv6), and all of the
     // state is scoped to this interface, so it cannot outlive the process.
 
     // Pin the edge to the physical gateway before the default route moves,
@@ -634,7 +662,7 @@ async fn configure_network(
 
     // Local traffic must never enter the tunnel. The physical interface only
     // carries its own subnet, so a corporate 10.x host, a NAS on 192.168.x or
-    // the router's admin page would otherwise be sent to the edge — which
+    // the router's admin page would otherwise be sent to the edge â€” which
     // answers 502 "Destination IP Prohibited" and looks like a broken tunnel.
     if let Some((gw, gw_idx)) = gateway {
         let (rs, errs) = netcfg::add_bypass_routes(gw, gw_idx);
@@ -865,8 +893,8 @@ impl RawEmitter {
     }
 }
 
-/// `DeviceWriter` completes every write synchronously — the wintun send ring
-/// never blocks — so one packet can be written with a no-op waker.
+/// `DeviceWriter` completes every write synchronously â€” the wintun send ring
+/// never blocks â€” so one packet can be written with a no-op waker.
 #[cfg(target_os = "windows")]
 fn write_all_now(writer: &mut tun::DeviceWriter, packet: &[u8]) -> std::io::Result<()> {
     use std::pin::Pin;
@@ -1031,7 +1059,7 @@ async fn forward_loop(
                 blocked = true;
                 tod_core::log::warn_at(
                     tod_core::log::Layer::DataLink,
-                    "tun: kill switch active — adapter and routes stay up, packets are dropped",
+                    "tun: kill switch active â€” adapter and routes stay up, packets are dropped",
                 );
             }
             while children.try_join_next().is_some() {}
@@ -1148,7 +1176,7 @@ async fn handle_tcp(
 
     // Flows addressed to the relay IP itself on non-DNS ports (e.g.
     // Private DNS trying DoT :853 on the system resolver) can never be
-    // carried — refuse locally instead of a doomed edge round-trip.
+    // carried â€” refuse locally instead of a doomed edge round-trip.
     if dest.port() != 53 && ip_v4(dest.ip()) == Some(netcfg::DNS_ADDRESS) {
         tod_core::log::throttled_at(
             tod_core::log::Layer::Transport,
@@ -1390,7 +1418,7 @@ fn authority_of(addr: std::net::SocketAddr) -> String {
 
 /// Turns the edge's HTTP status into something a user can act on.
 /// "502 Bad Gateway: Destination IP Prohibited" is Fastly's egress policy
-/// refusing a destination — nothing about the local machine is wrong.
+/// refusing a destination â€” nothing about the local machine is wrong.
 #[cfg(target_os = "windows")]
 fn explain_dial_error(err: &str) -> String {
     if err.contains("Destination IP Prohibited") {

@@ -631,6 +631,9 @@ pub struct Engine {
     last_config: Mutex<Option<ConnectConfig>>,
     /// Edge to use for the next rebuild, set by egress-timeout rotation.
     next_rebuild_location: Mutex<Option<Location>>,
+    /// IPs resolved for the pending rotation target while the old session
+    /// was still alive (see `request_edge_rotation`).
+    next_rebuild_ips: Mutex<Option<(String, Vec<std::net::IpAddr>)>>,
     last_rotation: Mutex<Option<std::time::Instant>>,
     /// Replacements whose new session died almost immediately. Reset by any
     /// session that lives for longer than [`RAPID_DEATH_WINDOW`] so a single
@@ -691,41 +694,64 @@ impl Engine {
     /// rotations are rate-limited so a single dead destination cannot
     /// flap the whole tunnel.
     fn request_edge_rotation(self: &Arc<Self>, authority: String) {
-        let alternate = {
-            let Some(cfg) = self.last_config.lock().clone() else {
-                return;
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let (alternate, tun_mode) = {
+                let Some(cfg) = engine.last_config.lock().clone() else {
+                    return;
+                };
+                let Some(alternate) = pick_alternate(&cfg) else {
+                    tod_core::log::warn_at(
+                        tod_core::log::Layer::Session,
+                        format!(
+                            "egress to {authority} keeps timing out and no alternate edge is available; staying on the current edge"
+                        ),
+                    );
+                    return;
+                };
+                (alternate, cfg.tun_mode)
             };
-            pick_alternate(&cfg)
-        };
-        let Some(alternate) = alternate else {
+            {
+                let mut last = engine.last_rotation.lock();
+                if let Some(at) = *last {
+                    if at.elapsed() < Duration::from_secs(600) {
+                        return;
+                    }
+                }
+                *last = Some(std::time::Instant::now());
+            }
             tod_core::log::warn_at(
                 tod_core::log::Layer::Session,
                 format!(
-                    "egress to {authority} keeps timing out and no alternate edge is available; staying on the current edge"
+                    "egress to {authority} keeps timing out; rotating the upstream session to {} ({})",
+                    alternate.host, alternate.country_name
                 ),
             );
-            return;
-        };
-        {
-            let mut last = self.last_rotation.lock();
-            if let Some(at) = *last {
-                if at.elapsed() < Duration::from_secs(600) {
-                    return;
+            // Resolve and (on Windows TUN) pin the new edge BEFORE closing
+            // the live session. Afterwards, DNS resolves through the dead
+            // tunnel relay and the unpinned new edge IP routes back into
+            // the adapter — the rebuild dial would loop into the very
+            // session it is trying to replace and time out.
+            let mut ips: Vec<std::net::IpAddr> = Vec::new();
+            if let Ok(edge) = crate::masque::normalize_proxy_url(&alternate.host).await {
+                ips = edge.ips.clone();
+                #[cfg(target_os = "windows")]
+                if tun_mode {
+                    if let Some(tun) = engine.tun.lock().as_ref() {
+                        for ip in &ips {
+                            if let std::net::IpAddr::V4(v4) = ip {
+                                tun.pin_host(*v4);
+                            }
+                        }
+                    }
                 }
             }
-            *last = Some(std::time::Instant::now());
-        }
-        tod_core::log::warn_at(
-            tod_core::log::Layer::Session,
-            format!(
-                "egress to {authority} keeps timing out; rotating the upstream session to {} ({})",
-                alternate.host, alternate.country_name
-            ),
-        );
-        *self.next_rebuild_location.lock() = Some(alternate);
-        if let Some(session) = self.session.lock().clone() {
-            session.close();
-        }
+            *engine.next_rebuild_ips.lock() = Some((alternate.host.clone(), ips));
+            *engine.next_rebuild_location.lock() = Some(alternate);
+            if let Some(session) = engine.session.lock().clone() {
+                session.close();
+            }
+        });
     }
 
     fn new_inner() -> Self {
@@ -760,6 +786,7 @@ impl Engine {
             sysproxy: Mutex::new(crate::sysproxy::SystemProxy::new()),
             last_config: Mutex::new(None),
             next_rebuild_location: Mutex::new(None),
+            next_rebuild_ips: Mutex::new(None),
             last_rotation: Mutex::new(None),
             rapid_deaths: AtomicU32::new(0),
             last_pass: Mutex::new(None),
@@ -949,6 +976,7 @@ impl Engine {
             ),
         );
         self.bypass.rebuild(&cfg.bypass_domains);
+        *self.next_rebuild_ips.lock() = None;
         self.process_bypass.rebuild(&cfg.bypass_processes);
         self.dialer.set_direct_fallback(cfg.direct_fallback);
         *self.last_config.lock() = None;
@@ -1996,10 +2024,26 @@ impl Engine {
             return Err("the proxy pass expired before the edge could be reached".to_string());
         }
         // Re-resolve for every attempt: a previous address may have been a
-        // transient or synthetic answer.
-        let edge = crate::masque::normalize_proxy_url(&location.host)
-            .await
-            .map_err(|e| format!("invalid edge address: {e}"))?;
+        // transient or synthetic answer. Exception: a rotation target
+        // whose IPs were resolved (and pinned) while the old session was
+        // still alive — re-resolving now would go through the dead
+        // tunnel's DNS relay and stall.
+        let cached_ips = {
+            let guard = self.next_rebuild_ips.lock();
+            match guard.as_ref() {
+                Some((host, ips)) if *host == location.host && !ips.is_empty() => Some(ips.clone()),
+                _ => None,
+            }
+        };
+        let edge = match cached_ips {
+            Some(ips) => {
+                let (host, port) = split_host_port(&location.host);
+                crate::masque::EdgeAddr { host, port, ips }
+            }
+            None => crate::masque::normalize_proxy_url(&location.host)
+                .await
+                .map_err(|e| format!("invalid edge address: {e}"))?,
+        };
         match tokio::time::timeout(
             Duration::from_secs(20),
             dial_h2(&edge, &active.raw_token, Duration::from_secs(20)),
@@ -2386,6 +2430,15 @@ fn map_guardian_err(e: guardian::GuardianError) -> String {
             format!("fetching proxy pass: invalid proxy-pass encoding ({error})")
         }
     }
+}
+
+fn split_host_port(host: &str) -> (String, u16) {
+    if let Some((h, p)) = host.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            return (h.to_string(), port);
+        }
+    }
+    (host.to_string(), 443)
 }
 
 /// Next rotation target: the first alternate in a different host than the

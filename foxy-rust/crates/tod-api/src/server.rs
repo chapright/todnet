@@ -2375,9 +2375,8 @@ async fn ensure_valid_auth_with<F, Fut>(
 ) -> Option<Auth>
 where
     F: Fn(String) -> Fut,
-    Fut: std::future::Future<
-        Output = Result<tod_auth::fxa::TokenResponse, tod_auth::fxa::FxaError>,
-    >,
+    Fut:
+        std::future::Future<Output = Result<tod_auth::fxa::TokenResponse, tod_auth::fxa::FxaError>>,
 {
     // One refresh at a time, per process. The validity re-check happens while
     // holding this lock, so a second caller sees the freshly rotated token

@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
+use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tod_api::server::AppState;
 use tod_net::engine::Engine;
-use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 pub struct Tray {

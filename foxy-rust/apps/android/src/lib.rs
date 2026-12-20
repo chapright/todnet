@@ -19,8 +19,7 @@ use std::sync::Arc;
 #[cfg(target_os = "android")]
 static RUNTIME: std::sync::Mutex<Option<tokio::runtime::Runtime>> = std::sync::Mutex::new(None);
 #[cfg(target_os = "android")]
-static ENGINE: std::sync::Mutex<Option<Arc<tod_net::engine::Engine>>> =
-    std::sync::Mutex::new(None);
+static ENGINE: std::sync::Mutex<Option<Arc<tod_net::engine::Engine>>> = std::sync::Mutex::new(None);
 #[cfg(target_os = "android")]
 static SERVER: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>> = std::sync::Mutex::new(None);
 #[cfg(target_os = "android")]

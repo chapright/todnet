@@ -8,10 +8,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use tao::platform::windows::WindowExtWindows;
 use tod_api::server::{AppState, HostHooks, ResizeEdge, WindowAction, WindowReply, WindowRequest};
 use tod_core::settings::Store;
 use tod_net::engine::Engine;
-use tao::platform::windows::WindowExtWindows;
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
