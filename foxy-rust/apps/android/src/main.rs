@@ -10,17 +10,17 @@ fn main() {}
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
     use std::sync::Arc;
-    let settings = Arc::new(foxy_core::settings::Store::new()?);
-    let engine = foxy_net::engine::Engine::new();
-    let hooks = foxy_api::server::HostHooks::default();
-    let state = foxy_api::server::new_state(
+    let settings = Arc::new(tod_core::settings::Store::new()?);
+    let engine = tod_net::engine::Engine::new();
+    let hooks = tod_api::server::HostHooks::default();
+    let state = tod_api::server::new_state(
         engine,
         settings,
         env!("CARGO_PKG_VERSION").to_string(),
         "android".to_string(),
         hooks,
     );
-    let (addr, handle) = foxy_api::server::serve(state, 0).await?;
+    let (addr, handle) = tod_api::server::serve(state, 0).await?;
     println!("Todnet (android host) control server on http://{addr}/");
     let _ = handle.await;
     Ok(())

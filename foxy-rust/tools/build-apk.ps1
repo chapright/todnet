@@ -120,13 +120,14 @@ $Manifest = @"
     package="org.todnet.rust"
     android:versionCode="$VersionCode"
     android:versionName="$Version">
-    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <application android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:extractNativeLibs="true"
         android:networkSecurityConfig="@xml/network_security_config"
+        android:debuggable="false"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name=".MainActivity"
             android:exported="true"
@@ -153,8 +154,9 @@ $Unsigned = Join-Path $Dist "TodnetRust-$Version-android-$Abi-unsigned.apk"
 if (Test-Path $Unsigned) { Remove-Item $Unsigned -Force }
 
 Write-Host "Compiling resources..." -ForegroundColor Cyan
-$AndroidJar = Join-Path $env:ANDROID_HOME "platforms\android-34\android.jar"
-if (-not (Test-Path $AndroidJar)) { throw "android-34 platform jar not found at $AndroidJar (install platform 34)" }
+$AndroidApi = "35"
+$AndroidJar = Join-Path $env:ANDROID_HOME "platforms\android-$AndroidApi\android.jar"
+if (-not (Test-Path $AndroidJar)) { throw "android-$AndroidApi platform jar not found at $AndroidJar (install platform $AndroidApi)" }
 if (-not (Test-Path (Join-Path $BT "d8.bat"))) { throw "d8 not found in $BT" }
 $ResZip = Join-Path $Stage "res.zip"
 & $aapt2 compile --dir (Join-Path $Root "apps\android\res") -o $ResZip
@@ -177,7 +179,7 @@ Write-Host "Linking APK..." -ForegroundColor Cyan
 $LibDir = Join-Path $Stage "lib\$Abi"
 New-Item -ItemType Directory -Force -Path $LibDir | Out-Null
 Copy-Item $SoSrc (Join-Path $LibDir "libtodnet_android.so") -Force
-& $aapt2 link -o $Unsigned -I $AndroidJar --manifest (Join-Path $Stage "AndroidManifest.xml") --java (Join-Path $Stage "gen") --min-sdk-version 26 --target-sdk-version 34 $ResZip
+& $aapt2 link -o $Unsigned -I $AndroidJar --manifest (Join-Path $Stage "AndroidManifest.xml") --java (Join-Path $Stage "gen") --min-sdk-version 26 --target-sdk-version $AndroidApi $ResZip
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 Write-Host "Adding native lib..." -ForegroundColor Cyan

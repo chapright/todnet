@@ -19,10 +19,10 @@ mod win32;
 
 use std::sync::Arc;
 
-use foxy_api::server::{new_state, serve, HostHooks};
-use foxy_core::settings::Store;
-use foxy_net::engine::Engine;
-use foxy_net::sysproxy::SystemProxy;
+use tod_api::server::{new_state, serve, HostHooks};
+use tod_core::settings::Store;
+use tod_net::engine::Engine;
+use tod_net::sysproxy::SystemProxy;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -61,8 +61,8 @@ async fn main() -> anyhow::Result<()> {
             }
             // The mutex is held by a live process but its control server did
             // not answer. Do not claim to the user that it is running fine.
-            foxy_core::log::warn_at(
-                foxy_core::log::Layer::Platform,
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
                 "another process holds the single-instance lock but its control API did not answer",
             );
             return Ok(());
@@ -72,22 +72,22 @@ async fn main() -> anyhow::Result<()> {
     let settings = Arc::new(Store::new()?);
     configure_logging(&settings, verbose);
     if let Some(err) = settings.load_error() {
-        foxy_core::log::warn_at(
-            foxy_core::log::Layer::Platform,
+        tod_core::log::warn_at(
+            tod_core::log::Layer::Platform,
             format!("settings could not be read, the defaults are in use: {err}"),
         );
     }
-    let app_log = foxy_core::appdir::path("app.log");
-    foxy_core::log::info_at(
-        foxy_core::log::Layer::Platform,
+    let app_log = tod_core::appdir::path("app.log");
+    tod_core::log::info_at(
+        tod_core::log::Layer::Platform,
         format!("Todnet {VERSION} starting (pid {})", std::process::id()),
     );
-    foxy_core::log::info_at(
-        foxy_core::log::Layer::Platform,
+    tod_core::log::info_at(
+        tod_core::log::Layer::Platform,
         format!(
             "app.log={} enabled={}",
             app_log.display(),
-            foxy_core::log::file_enabled()
+            tod_core::log::file_enabled()
         ),
     );
 
@@ -95,12 +95,12 @@ async fn main() -> anyhow::Result<()> {
     // route, leaving the system-wide IPv6 block behind. Clear it before
     // anything else, alongside the proxy recovery.
     #[cfg(windows)]
-    foxy_net::tun::netcfg::recover_block_rules();
+    tod_net::tun::netcfg::recover_block_rules();
 
     // Proxy crash recovery before anything else.
     if SystemProxy::recover() {
-        foxy_core::log::info_at(
-            foxy_core::log::Layer::Platform,
+        tod_core::log::info_at(
+            tod_core::log::Layer::Platform,
             "restored Windows proxy settings left over from a previous run",
         );
         #[cfg(windows)]
@@ -112,8 +112,8 @@ async fn main() -> anyhow::Result<()> {
         win32::remove_legacy_autostart();
         if settings.get().launch_at_startup {
             if let Err(e) = win32::set_launch_at_startup(true) {
-                foxy_core::log::warn_at(
-                    foxy_core::log::Layer::Platform,
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Platform,
                     format!("launch at startup could not be refreshed: {e}"),
                 );
             }
@@ -135,12 +135,12 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let (addr, handle) = serve(state.clone(), 0).await?;
-    foxy_core::log::info_at(
-        foxy_core::log::Layer::Platform,
+    tod_core::log::info_at(
+        tod_core::log::Layer::Platform,
         format!("control service listening on {addr}"),
     );
     write_port_file(&addr);
-    foxy_api::server::maybe_auto_connect(&state).await;
+    tod_api::server::maybe_auto_connect(&state).await;
 
     let url = format!(
         "http://{addr}/?native=1{}",
@@ -173,8 +173,8 @@ async fn main() -> anyhow::Result<()> {
         // sees an app that simply never appears.
         #[cfg(windows)]
         win32::message_box(&format!("Todnet could not start:\n{e}"), "Todnet");
-        foxy_core::log::error_at(
-            foxy_core::log::Layer::Platform,
+        tod_core::log::error_at(
+            tod_core::log::Layer::Platform,
             format!("the native window could not start: {e}"),
         );
     }
@@ -182,19 +182,19 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn configure_logging(settings: &Store, verbose: bool) {
-    foxy_core::log::set_verbose(settings.get().verbose_logs || verbose);
-    let path = foxy_core::appdir::path("app.log");
+    tod_core::log::set_verbose(settings.get().verbose_logs || verbose);
+    let path = tod_core::appdir::path("app.log");
     let path = path.to_string_lossy().to_string();
     if settings.get().save_logs_to_file {
-        if let Err(e) = foxy_core::log::enable_file_logging(&path) {
+        if let Err(e) = tod_core::log::enable_file_logging(&path) {
             eprintln!("could not open the application log at {path}: {e}");
         }
     } else {
-        foxy_core::log::disable_file_logging();
+        tod_core::log::disable_file_logging();
     }
     // Install last so early panics are recorded in the file log too. Release
     // builds use panic = "abort", so this hook is the only diagnostic we get.
-    foxy_core::log::install_panic_hook();
+    tod_core::log::install_panic_hook();
 }
 
 async fn run_headless(verbose: bool) -> anyhow::Result<()> {
@@ -203,15 +203,15 @@ async fn run_headless(verbose: bool) -> anyhow::Result<()> {
     // A headless service is just as likely to start after a crash as the GUI
     // shell, so it must self-heal the same stale TUN/proxy state.
     #[cfg(windows)]
-    foxy_net::tun::netcfg::recover_block_rules();
+    tod_net::tun::netcfg::recover_block_rules();
     if SystemProxy::recover() {
-        foxy_core::log::info_at(
-            foxy_core::log::Layer::Platform,
+        tod_core::log::info_at(
+            tod_core::log::Layer::Platform,
             "restored Windows proxy settings left over from a previous run",
         );
     }
-    foxy_core::log::info_at(
-        foxy_core::log::Layer::Platform,
+    tod_core::log::info_at(
+        tod_core::log::Layer::Platform,
         format!(
             "headless control service starting (pid {})",
             std::process::id()
@@ -244,11 +244,11 @@ async fn run_headless(verbose: bool) -> anyhow::Result<()> {
     let (addr, handle) = serve(state.clone(), 0).await?;
     println!("Todnet control server listening on http://{addr}/");
     write_port_file(&addr);
-    let sink: Arc<dyn Fn(foxy_core::log::LogEntry) + Send + Sync> =
-        Arc::new(|e: foxy_core::log::LogEntry| {
+    let sink: Arc<dyn Fn(tod_core::log::LogEntry) + Send + Sync> =
+        Arc::new(|e: tod_core::log::LogEntry| {
             println!("{} {} {}", e.time, e.level, e.message);
         });
-    foxy_core::log::add_sink(sink);
+    tod_core::log::add_sink(sink);
     // Wait for the server task (Ctrl-C ends the process).
     let _ = handle.await;
     remove_port_file();
@@ -256,15 +256,15 @@ async fn run_headless(verbose: bool) -> anyhow::Result<()> {
 }
 
 fn write_port_file(addr: &std::net::SocketAddr) {
-    let path = foxy_core::appdir::path("port");
+    let path = tod_core::appdir::path("port");
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     // Atomic: a reader must never observe a half-written address.
-    let _ = foxy_core::atomic::write(&path, addr.to_string().as_bytes());
+    let _ = tod_core::atomic::write(&path, addr.to_string().as_bytes());
 }
 
 fn remove_port_file() {
-    let _ = std::fs::remove_file(foxy_core::appdir::path("port"));
-    foxy_api::server::remove_api_token_file();
+    let _ = std::fs::remove_file(tod_core::appdir::path("port"));
+    tod_api::server::remove_api_token_file();
 }

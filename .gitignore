@@ -7,6 +7,12 @@ foxy-rust/dist/
 # Personal/private files kept alongside the project
 personal/
 
+# Signing material must never be committed (the release keystore for the
+# Android app lives only in the gitignored dist/ folder)
+*.keystore
+*.jks
+*-password.txt
+
 # Editor/agent local configuration
 .opencode/
 

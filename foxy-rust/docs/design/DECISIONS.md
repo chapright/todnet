@@ -49,7 +49,7 @@ sequence.
 release".
 **Decision:** created at `web/dev/components.html` with theme/direction toggles. It is
 not linked from the app and adds ~7 KB. Excluding it would require changing
-`crates/foxy-api/src/static_files.rs`, which §2.3 forbids ("No backend or API
+`crates/tod-api/src/static_files.rs`, which §2.3 forbids ("No backend or API
 changes"); the gallery is harmless when embedded. Revisit if a build filter is added.
 
 ### D-07 — Dot-matrix world map deferred

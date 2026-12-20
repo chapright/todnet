@@ -1,4 +1,4 @@
-# Contributing to Todnet / Foxy
+# Contributing to Todnet / Tod
 
 Thanks for helping improve the project. This document describes the local
 workflow so changes stay reviewable and the app stays releasable.
@@ -7,8 +7,8 @@ workflow so changes stay reviewable and the app stays releasable.
 
 - Read `foxy-rust/README.md` for the architecture and `foxy-rust/ROADMAP.md`
   for the current phase and what is deliberately deferred.
-- The repo is a Cargo workspace (`foxy-core`, `foxy-auth`, `foxy-net`,
-  `foxy-api`, two shells). Run all Cargo commands from `foxy-rust/`.
+- The repo is a Cargo workspace (`tod-core`, `tod-auth`, `tod-net`,
+  `tod-api`, two shells). Run all Cargo commands from `foxy-rust/`.
 - The web UI is vanilla JS embedded into the binary with `rust_embed`, so a
   web change requires rebuilding the Rust binary to see it in the app.
 

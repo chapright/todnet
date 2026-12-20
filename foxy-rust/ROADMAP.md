@@ -1,4 +1,4 @@
-# Todnet / Foxy — Improvement Roadmap
+# Todnet / Tod — Improvement Roadmap
 
 Phased plan derived from the codebase evaluation. Each phase has a goal, concrete work
 items (with source references to the original findings), exit criteria, and an effort
@@ -28,7 +28,7 @@ Phase 0  Guardrails & verification
   - Web: `web/tests/regressions.test.mjs` — i18n `$` interpolation, `applyLocale()` return value, banner idempotency, `html()` sink (skipped with phase reasons; run with `node --test web/tests/*.test.mjs`).
   - **Un-ignore/un-skip each test in the phase that fixes it.**
 - [x] **0.3** CI added: `../.github/workflows/ci.yml` (repo root) — fmt, clippy `-D warnings`, workspace tests, Node UI regressions, and a headless control-plane smoke test (`tools/smoke-test.ps1`).
-- [x] **0.4** `foxy_core::log::install_panic_hook()` added and wired into both shells; unit test verifies the panic reaches the log ring.
+- [x] **0.4** `tod_core::log::install_panic_hook()` added and wired into both shells; unit test verifies the panic reaches the log ring.
 - [x] **0.5** Personal song-list files moved to `personal/song-lists/` outside `foxy-rust/`.
 
 **Exit criteria:** ✅ CI green; regression tests reproduced each bug and were later enabled and fixed in Phases 2/4; kill-switch harness ran on Windows and now passes.

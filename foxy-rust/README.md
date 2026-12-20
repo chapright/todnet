@@ -15,11 +15,11 @@ are tracked in [ROADMAP.md](ROADMAP.md).
 ```
 foxy-rust/
 ├── crates/
-│   ├── foxy-core/   settings, accounts, appdir, logs, status types
-│   ├── foxy-auth/   FxA auth (PBKDF2/HKDF/Hawk), Guardian, server list
-│   ├── foxy-net/    MASQUE CONNECT/h2, SOCKS5, HTTP proxy, engine, TUN,
+│   ├── tod-core/   settings, accounts, appdir, logs, status types
+│   ├── tod-auth/   FxA auth (PBKDF2/HKDF/Hawk), Guardian, server list
+│   ├── tod-net/    MASQUE CONNECT/h2, SOCKS5, HTTP proxy, engine, TUN,
 │   │                WinINET system proxy
-│   └── foxy-api/    local control plane (flat `/api/*` routes)
+│   └── tod-api/    local control plane (flat `/api/*` routes)
 ├── apps/
 │   ├── windows/     tao + wry (WebView2) + tray + Win32 shell
 │   └── android/     android-activity NativeActivity, JNI, proxy mode

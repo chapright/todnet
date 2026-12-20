@@ -13,10 +13,10 @@ name = "todnet-android"
 path = "src/main.rs"
 
 [dependencies]
-foxy-core.workspace = true
-foxy-auth.workspace = true
-foxy-net.workspace = true
-foxy-api.workspace = true
+tod-core.workspace = true
+tod-auth.workspace = true
+tod-net.workspace = true
+tod-api.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 

@@ -1,4 +1,4 @@
-# Todnet / Foxy — Application Design Document
+# Todnet / Tod — Application Design Document
 
 > A deep-dive into how the application is designed and built: its architecture, every
 > backend crate, every frontend screen, both platform shells, the security model, the
@@ -30,10 +30,10 @@
 1. [Product overview](#1-product-overview)
 2. [Repository layout](#2-repository-layout)
 3. [Architecture at a glance](#3-architecture-at-a-glance)
-4. [`foxy-core` — shared foundation](#4-foxy-core--shared-foundation)
-5. [`foxy-auth` — Mozilla control plane](#5-foxy-auth--mozilla-control-plane)
-6. [`foxy-net` — data plane](#6-foxy-net--data-plane)
-7. [`foxy-api` — local control plane](#7-foxy-api--local-control-plane)
+4. [`tod-core` — shared foundation](#4-tod-core--shared-foundation)
+5. [`tod-auth` — Mozilla control plane](#5-tod-auth--mozilla-control-plane)
+6. [`tod-net` — data plane](#6-tod-net--data-plane)
+7. [`tod-api` — local control plane](#7-tod-api--local-control-plane)
 8. [HTTP API reference](#8-http-api-reference)
 9. [Frontend design](#9-frontend-design)
    - [Design principles](#91-design-principles) · [Module inventory](#92-module-inventory) ·
@@ -65,7 +65,7 @@
 
 ## 1. Product overview
 
-**Todnet** (internally "Foxy") is an unofficial Windows and Android VPN client for the
+**Todnet** (internally "Tod") is an unofficial Windows and Android VPN client for the
 free 50 GB/month allowance included with a Mozilla Firefox account. It is not
 affiliated with, endorsed by, or supported by Mozilla.
 
@@ -75,7 +75,7 @@ The defining design choice is **one shared Rust core with two thin shells**:
   title bar and tray icon.
 - The Android shell is a `NativeActivity` with no Java/Kotlin host code; it starts the
   same control server and opens the same web UI in the device browser.
-- Both shells delegate all platform-specific behaviour to the same `foxy-api` control
+- Both shells delegate all platform-specific behaviour to the same `tod-api` control
   server through **host hooks**, so the UI and engine never contain platform code.
 
 The network path is **MASQUE CONNECT over HTTP/2**: a TLS connection to a Mozilla edge
@@ -91,10 +91,10 @@ and served by the local control server. It talks only to `/api/*` JSON routes.
 
 ## 2. Repository layout
 
-Repository root: `C:\Users\Expertbook\Desktop\projects\foxy` (a Git repository).
+Repository root: `C:\Users\Expertbook\Desktop\projects\tod` (a Git repository).
 
 ```
-foxy/                              repository root
+tod/                              repository root
 ├── .github/
 │   ├── workflows/ci.yml           fmt, clippy, tests, web tests, smoke, audit, signed release
 │   └── ISSUE_TEMPLATE/            bug_report.md, feature_request.md
@@ -108,10 +108,10 @@ foxy/                              repository root
     ├── ROADMAP.md                 phased improvement plan and current status
     ├── DESIGN.md                  this document
     ├── crates/
-    │   ├── foxy-core/             settings, accounts, secrets, atomic writes, log, types
-    │   ├── foxy-auth/             FxA, Fastly, Guardian, server list, TLS, endpoints
-    │   ├── foxy-net/              engine, MASQUE, proxies, TUN, sysproxy, stats, latency
-    │   └── foxy-api/              Axum control server, middleware, embedded static UI
+    │   ├── tod-core/             settings, accounts, secrets, atomic writes, log, types
+    │   ├── tod-auth/             FxA, Fastly, Guardian, server list, TLS, endpoints
+    │   ├── tod-net/              engine, MASQUE, proxies, TUN, sysproxy, stats, latency
+    │   └── tod-api/              Axum control server, middleware, embedded static UI
     ├── apps/
     │   ├── windows/               tao + wry shell, Win32, tray, resources
     │   └── android/               NativeActivity + JNI shell
@@ -132,25 +132,25 @@ foxy/                              repository root
 ### 3.1 Crate dependency DAG
 
 ```
-foxy-core   (leaf: no internal dependencies)
+tod-core   (leaf: no internal dependencies)
     ↑
-foxy-auth   (depends on foxy-core)
+tod-auth   (depends on tod-core)
     ↑
-foxy-net    (depends on foxy-core + foxy-auth)
+tod-net    (depends on tod-core + tod-auth)
     ↑
-foxy-api    (depends on foxy-core + foxy-auth + foxy-net)
+tod-api    (depends on tod-core + tod-auth + tod-net)
     ↑
-apps/windows, apps/android   (depend on foxy-api, foxy-net, foxy-core)
+apps/windows, apps/android   (depend on tod-api, tod-net, tod-core)
 ```
 
 The graph is strictly acyclic. Each layer re-exports a small public surface:
 
-- `foxy-core` → `Settings`, `Defaults`, all status/wire types
-- `foxy-auth` → `LoginResponse`, `TokenResponse`, `Entitlement`, `ProxyPassInfo`, `Country`
-- `foxy-net` → `Engine`, `ConnectConfig`, `Stats`
-- `foxy-api` → `new_state`, `router`, `AppState`, `VersionInfo`
+- `tod-core` → `Settings`, `Defaults`, all status/wire types
+- `tod-auth` → `LoginResponse`, `TokenResponse`, `Entitlement`, `ProxyPassInfo`, `Country`
+- `tod-net` → `Engine`, `ConnectConfig`, `Stats`
+- `tod-api` → `new_state`, `router`, `AppState`, `VersionInfo`
 
-`foxy-core` deliberately mirrors the JSON field names, endpoint fingerprints and wire
+`tod-core` deliberately mirrors the JSON field names, endpoint fingerprints and wire
 behaviour of the earlier Go implementation, so an existing `%APPDATA%\Todnet` profile
 and the old web bundle work unchanged.
 
@@ -184,7 +184,7 @@ proxy traffic.
 ### 3.3 Request / connect flow
 
 ```
-UI  --POST /api/connect-->  foxy-api  --connect_impl-->  Engine::connect
+UI  --POST /api/connect-->  tod-api  --connect_impl-->  Engine::connect
                                                        │
                        ensure_valid_auth (single-flight refresh)
                        resolve location / fetch server list
@@ -204,7 +204,7 @@ connection.
 
 ---
 
-## 4. `foxy-core` — shared foundation
+## 4. `tod-core` — shared foundation
 
 Files: `lib.rs`, `appdir.rs`, `settings.rs`, `accounts.rs`, `secrets.rs`, `atomic.rs`,
 `log.rs`, `types.rs`.
@@ -313,7 +313,7 @@ failure.
 
 ---
 
-## 5. `foxy-auth` — Mozilla control plane
+## 5. `tod-auth` — Mozilla control plane
 
 ### 5.1 Shared HTTP client
 
@@ -376,7 +376,7 @@ image and submits the answer through `/api/login/captcha`.
 
 ---
 
-## 6. `foxy-net` — data plane
+## 6. `tod-net` — data plane
 
 ### 6.1 Engine state machine
 
@@ -538,7 +538,7 @@ the limitation is surfaced as `Status.ipv6Unprotected` and a UI banner.
 
 ---
 
-## 7. `foxy-api` — local control plane
+## 7. `tod-api` — local control plane
 
 `AppState` holds the engine, settings store, `ServerInner` (accounts, auth, user,
 pending session token, pending captcha), `HostHooks`, latency cache, location snapshot,
@@ -756,7 +756,7 @@ a drag begins only after a 5 px threshold.
 responses; merges by host or `country|city` identity so a late response cannot erase
 fresh latency values; gates state-driven sync on `x-locations-revision`.
 
-**Favorites/recents**: `localStorage` with one-time `foxy.*` → `todnet.*` migration;
+**Favorites/recents**: `localStorage` with one-time `tod.*` → `todnet.*` migration;
 max 40 favourites / 8 recents; stripped before settings POSTs so device-local data is
 never sent to the control server.
 
@@ -835,7 +835,7 @@ shimmer and spin.
   `replaceAll('{k}', () => String(v))` with a **replacer function** so `$&` and `$1` in
   values remain literal (guarded by a regression test).
 - `index.html` sets theme, language and direction before any stylesheet loads, using
-  cached `todnet.lang` / `todnet.dir`, with legacy `foxy.*` migration.
+  cached `todnet.lang` / `todnet.dir`, with legacy `tod.*` migration.
 - `applyLocale(code)`: sets locale, declares the *actual* rendered language/dir, caches
   them, translates static shell attributes, pushes a fresh tray notice, closes any
   location popover, destroys and recreates every view, re-navigates with focus, re-shows
@@ -1336,7 +1336,7 @@ once in `[workspace.dependencies]`. Release profile: `opt-level=3`, `lto=true`,
 `codegen-units=1`, `strip=true`, `panic="abort"`. Windows `build.rs` embeds the icon and
 VERSIONINFO (company/product/version/original filename) — a resource-less binary is
 exactly the shape AV heuristics distrust; a missing `rc.exe` emits a loud cargo warning.
-`foxy-api/build.rs` declares `rerun-if-changed=../../ui` so `rust-embed` cannot ship a
+`tod-api/build.rs` declares `rerun-if-changed=../../ui` so `rust-embed` cannot ship a
 stale UI.
 
 ### 15.2 Windows release (`tools/build-release.ps1`)
@@ -1380,16 +1380,16 @@ checksums.
 ## 16. Testing
 
 - **67 Rust tests, 0 ignored**, across 18 `#[cfg(test)]` modules:
-  - `foxy-core` — token encryption/reload, legacy migration, secret failure injection
+  - `tod-core` — token encryption/reload, legacy migration, secret failure injection
     (old secret survives), atomic replacement, legacy/partial settings merge, kill-switch
     exclusivity, log rotation/flush/disable, panic hook, status type semantics.
-  - `foxy-auth` — loopback-only endpoint overrides, Fastly init parsing and PoW solving,
+  - `tod-auth` — loopback-only endpoint overrides, Fastly init parsing and PoW solving,
     JWT temporal claims and subject validation.
-  - `foxy-net` — IPv4-first addressing, bypass matching and authority parsing, extensive
+  - `tod-net` — IPv4-first addressing, bypass matching and authority parsing, extensive
     HTTP-proxy framing/header tests, latency parsing and fastest pick, MAsQUE capacity and
     pass renewal, counted copies, DNS coalescing/cancellation, ICMP packet validity,
     adapter/gateway discovery.
-  - `foxy-api` — token injection (attributes + escaping + not in static files), token
+  - `tod-api` — token injection (attributes + escaping + not in static files), token
     required, foreign Origin/rebound Host rejected, settings patch validation, window
     action validation, raw-array locations, stale-city fallback, edge allow-listing,
     TUN error code, live allowance overlay, concurrent refresh sharing one rotation.
@@ -1484,14 +1484,14 @@ powershell -ExecutionPolicy Bypass -File tools/build-release.ps1 -CertificatePat
 | Concern | File |
 |---|---|
 | Workspace / profile | `Cargo.toml` |
-| Settings / accounts / secrets | `crates/foxy-core/src/{settings,accounts,secrets}.rs` |
-| Logging + panic hook | `crates/foxy-core/src/log.rs` |
-| Auth flows | `crates/foxy-auth/src/{fxa,fastly,guardian,serverlist}.rs` |
-| Engine / transport | `crates/foxy-net/src/{engine,masque}.rs` |
-| Local proxies | `crates/foxy-net/src/{socks5,httpproxy}.rs` |
-| TUN / DNS / routing | `crates/foxy-net/src/tun/{mod,dns,netcfg,icmp}.rs` |
-| Control server | `crates/foxy-api/src/server.rs` |
-| Embedded assets | `crates/foxy-api/src/static_files.rs` |
+| Settings / accounts / secrets | `crates/tod-core/src/{settings,accounts,secrets}.rs` |
+| Logging + panic hook | `crates/tod-core/src/log.rs` |
+| Auth flows | `crates/tod-auth/src/{fxa,fastly,guardian,serverlist}.rs` |
+| Engine / transport | `crates/tod-net/src/{engine,masque}.rs` |
+| Local proxies | `crates/tod-net/src/{socks5,httpproxy}.rs` |
+| TUN / DNS / routing | `crates/tod-net/src/tun/{mod,dns,netcfg,icmp}.rs` |
+| Control server | `crates/tod-api/src/server.rs` |
+| Embedded assets | `crates/tod-api/src/static_files.rs` |
 | UI shell / routing | `web/js/app.js` |
 | UI state | `web/js/state.js` |
 | UI screens | `web/js/views/*.js` |

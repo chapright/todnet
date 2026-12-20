@@ -1,6 +1,6 @@
 # Todnet — Complete UI/UX Redesign Brief
 
-> **Audience:** the coding agent working in the `foxy` repository.
+> **Audience:** the coding agent working in the `tod` repository.
 > **Source of truth for current behaviour:** `foxy-rust/DESIGN.md` (v1.0.0). Read §9 and §10 first.
 > **Target:** the Windows app (WebView2 shell). Android is out of scope except that nothing may break there.
 > **Mandate:** a complete redesign of the UI and UX. You may change, add or remove anything about look, layout, navigation, motion, copy and screen structure, as long as the hard constraints in §2 hold.

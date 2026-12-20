@@ -1,0 +1,46 @@
+[package]
+name = "tod-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tod-core.workspace = true
+tod-auth.workspace = true
+tokio.workspace = true
+h2.workspace = true
+http.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+futures.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+ipstack = "1"
+parking_lot.workspace = true
+reqwest.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_Networking_WinInet",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+] }
+tun = { version = "0.7", features = ["async", "tokio"] }
+tokio-util = "0.7"

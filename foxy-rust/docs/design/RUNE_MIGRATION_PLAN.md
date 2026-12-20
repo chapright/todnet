@@ -2,8 +2,8 @@
 
 Status: P0 hardening spike complete — gate passed with open manual checks
 (§1.1). No production code changed yet.
-Scope: **Windows shell only.** Engine (`foxy-net`), auth (`foxy-auth`), core
-state/settings/accounts (`foxy-core`), and the local control API (`foxy-api`)
+Scope: **Windows shell only.** Engine (`tod-net`), auth (`tod-auth`), core
+state/settings/accounts (`tod-core`), and the local control API (`tod-api`)
 are unchanged. Android has no dependency on `ui/` and is out of scope.
 
 Today the Windows app is a single Rust process: Win32 window (tao) + WebView2
@@ -69,8 +69,8 @@ fallback (`CpuFirst`), password-field masking.
 ```
 Todnet.exe (elevated via existing runas restart — unchanged)
 ├── tokio runtime (existing threads)
-│   ├── foxy-net Engine            (unchanged)
-│   ├── foxy-api control service   (unchanged; still serves headless mode,
+│   ├── tod-net Engine            (unchanged)
+│   ├── tod-api control service   (unchanged; still serves headless mode,
 │   │                               diagnostics, and agent tooling)
 │   └── state ticker thread ── AppHandle::update ──► Rune UI state
 ├── Rune app (main thread — replaces tao/wry host in win32.rs)
@@ -87,7 +87,7 @@ Decisions:
   `background` example's `ticker.update` pattern), plus a <300 ms initial
   poll. Actions (connect/disconnect/cancel, settings patch, account ops)
   call into `Engine`/stores via the same code paths the HTTP handlers use —
-  extract shared service functions from `crates/foxy-api/src/server.rs`
+  extract shared service functions from `crates/tod-api/src/server.rs`
   handlers where needed rather than duplicating logic in the UI. The HTTP
   API itself stays (headless mode, diagnostics endpoint, dev tooling).
 - **Shell choice behind a flag** during migration: a Cargo feature (or
@@ -172,7 +172,7 @@ Parity: manual flow test against a throwaway account + snapshots.
 
 ### P6 — Logs view & diagnostics (1–2 days)
 
-Log tail from the in-process ring (`foxy_core::log::since(seq)` polling via
+Log tail from the in-process ring (`tod_core::log::since(seq)` polling via
 ticker), autoscroll/pause, copy-diagnostics-to-clipboard (uses the existing
 diagnostics text builder). Parity: `logs-transition-artifact.png` scenario
 (no transition artifacts when switching views).

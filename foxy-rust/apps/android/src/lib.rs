@@ -2,7 +2,7 @@
 //!
 //! Architecture: a tiny Java host activity (`org.todnet.rust.MainActivity`)
 //! owns a WebView and calls into this library over JNI. `nativeStart`
-//! brings up the tokio runtime and the shared `foxy-api` control server on
+//! brings up the tokio runtime and the shared `tod-api` control server on
 //! `127.0.0.1`, then returns the bound port; the activity loads the exact
 //! same embedded UI bundle the desktop shell serves, inside the app — no
 //! external browser hop. `nativeStop` disconnects the engine and drops the
@@ -19,7 +19,7 @@ use std::sync::Arc;
 #[cfg(target_os = "android")]
 static RUNTIME: std::sync::Mutex<Option<tokio::runtime::Runtime>> = std::sync::Mutex::new(None);
 #[cfg(target_os = "android")]
-static ENGINE: std::sync::Mutex<Option<Arc<foxy_net::engine::Engine>>> =
+static ENGINE: std::sync::Mutex<Option<Arc<tod_net::engine::Engine>>> =
     std::sync::Mutex::new(None);
 #[cfg(target_os = "android")]
 static SERVER: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>> = std::sync::Mutex::new(None);
@@ -86,8 +86,8 @@ fn register_service(env: &jni::JNIEnv, this: &jni::objects::JObject) {
     if let Ok(global) = env.new_global_ref(this) {
         *SERVICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(global);
     }
-    foxy_net::process_bypass::set_protect_hook(Some(Arc::new(call_service_protect)));
-    foxy_net::tun::set_tun_establish_hook(Some(Arc::new(call_service_establish)));
+    tod_net::process_bypass::set_protect_hook(Some(Arc::new(call_service_protect)));
+    tod_net::tun::set_tun_establish_hook(Some(Arc::new(call_service_establish)));
 }
 
 #[cfg(target_os = "android")]
@@ -109,7 +109,7 @@ pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeProvideTunFd(
     fd: jni::sys::jint,
 ) {
     register_service(&env, &this);
-    foxy_net::tun::provide_tun_fd(fd);
+    tod_net::tun::provide_tun_fd(fd);
 }
 
 /// System revoked the VPN: drop any parked fd so Rust stops treating the
@@ -120,11 +120,11 @@ pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeTunnelRevoked
     _env: jni::JNIEnv,
     _this: jni::objects::JObject,
 ) {
-    foxy_core::log::warn_at(
-        foxy_core::log::Layer::Platform,
+    tod_core::log::warn_at(
+        tod_core::log::Layer::Platform,
         "android: VpnService revoked the tunnel",
     );
-    foxy_net::tun::clear_tun_fd();
+    tod_net::tun::clear_tun_fd();
 }
 
 /// Starts the control server and returns its loopback port (or -1).
@@ -134,7 +134,7 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
     mut env: jni::JNIEnv,
     this: jni::objects::JObject,
 ) -> jni::sys::jint {
-    use foxy_core::log::Layer;
+    use tod_core::log::Layer;
 
     // Idempotent: an activity recreation must not spawn a second runtime
     // and orphan the first (its server would keep the old port bound).
@@ -149,8 +149,8 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
             std::sync::atomic::Ordering::SeqCst,
         );
     }
-    // ndk-context globals for foxy-api's open-url helper (external links).
-    foxy_api::server::init_android_context(
+    // ndk-context globals for tod-api's open-url helper (external links).
+    tod_api::server::init_android_context(
         VM_PTR.load(std::sync::atomic::Ordering::SeqCst) as *mut std::ffi::c_void,
         this.as_raw() as *mut std::ffi::c_void,
     );
@@ -158,12 +158,12 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
     // First, before anything that can fail: with panic="abort" a panic in
     // settings/store setup would otherwise kill the activity with no
     // diagnostic anywhere.
-    foxy_core::log::install_panic_hook();
+    tod_core::log::install_panic_hook();
 
     // Store settings/accounts under the app's private files dir, not the
     // cache (which the system may evict).
     if let Some(dir) = app_files_dir(&mut env, &this) {
-        foxy_core::appdir::set_dir(dir);
+        tod_core::appdir::set_dir(dir);
     }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -172,7 +172,7 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
     {
         Ok(rt) => rt,
         Err(e) => {
-            foxy_core::log::error_at(
+            tod_core::log::error_at(
                 Layer::Platform,
                 format!("could not create the tokio runtime: {e}"),
             );
@@ -182,41 +182,41 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
     };
 
     let started = rt.block_on(async {
-        let settings = match foxy_core::settings::Store::new() {
+        let settings = match tod_core::settings::Store::new() {
             Ok(s) => Arc::new(s),
             Err(e) => {
-                foxy_core::log::error_at(Layer::Platform, format!("could not open settings: {e}"));
+                tod_core::log::error_at(Layer::Platform, format!("could not open settings: {e}"));
                 eprintln!("could not open settings: {e}");
                 return None;
             }
         };
-        foxy_core::log::set_verbose(settings.get().verbose_logs);
-        let app_log = foxy_core::appdir::path("app.log");
+        tod_core::log::set_verbose(settings.get().verbose_logs);
+        let app_log = tod_core::appdir::path("app.log");
         if settings.get().save_logs_to_file {
-            if let Err(e) = foxy_core::log::enable_file_logging(&app_log.to_string_lossy()) {
-                foxy_core::log::error_at(
+            if let Err(e) = tod_core::log::enable_file_logging(&app_log.to_string_lossy()) {
+                tod_core::log::error_at(
                     Layer::Platform,
                     format!("could not open the application log: {e}"),
                 );
             }
         }
-        foxy_core::log::info_at(
+        tod_core::log::info_at(
             Layer::Platform,
             format!("Android control host starting (pid {})", std::process::id()),
         );
-        let engine = foxy_net::engine::Engine::new();
-        let hooks = foxy_api::server::HostHooks::default();
-        let state = foxy_api::server::new_state(
+        let engine = tod_net::engine::Engine::new();
+        let hooks = tod_api::server::HostHooks::default();
+        let state = tod_api::server::new_state(
             engine.clone(),
             settings,
             env!("CARGO_PKG_VERSION").to_string(),
             "android".to_string(),
             hooks,
         );
-        let (addr, handle) = match foxy_api::server::serve(state.clone(), 0).await {
+        let (addr, handle) = match tod_api::server::serve(state.clone(), 0).await {
             Ok(v) => v,
             Err(e) => {
-                foxy_core::log::error_at(
+                tod_core::log::error_at(
                     Layer::Platform,
                     format!("could not start the control server: {e}"),
                 );
@@ -225,8 +225,8 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
             }
         };
         // Honour "connect on launch" on Android too, like the desktop shell.
-        foxy_api::server::maybe_auto_connect(&state).await;
-        foxy_core::log::info_at(
+        tod_api::server::maybe_auto_connect(&state).await;
+        tod_core::log::info_at(
             Layer::Platform,
             format!("android control server on http://{addr}/?native=1"),
         );
@@ -265,9 +265,9 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStop(
     // Release the service global ref and callbacks: a destroyed service
     // must not be callable through stale hooks.
     let _ = SERVICE.lock().unwrap_or_else(|e| e.into_inner()).take();
-    foxy_net::process_bypass::set_protect_hook(None);
-    foxy_net::tun::set_tun_establish_hook(None);
-    foxy_net::tun::clear_tun_fd();
+    tod_net::process_bypass::set_protect_hook(None);
+    tod_net::tun::set_tun_establish_hook(None);
+    tod_net::tun::clear_tun_fd();
     let engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let server = SERVER.lock().unwrap_or_else(|e| e.into_inner()).take();
     let rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).take();

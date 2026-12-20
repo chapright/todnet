@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use foxy_api::server::AppState;
-use foxy_net::engine::Engine;
+use tod_api::server::AppState;
+use tod_net::engine::Engine;
 use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -23,7 +23,7 @@ pub fn create_tray(engine: &Arc<Engine>, _url: &str) -> anyhow::Result<Tray> {
     let menu = Menu::new();
     let show = MenuItem::new("Open Todnet", true, None);
     let sep = PredefinedMenuItem::separator();
-    let toggle_label = if engine.status().state == foxy_core::ConnState::Connected {
+    let toggle_label = if engine.status().state == tod_core::ConnState::Connected {
         "Disconnect"
     } else {
         "Connect"
@@ -42,7 +42,7 @@ pub fn create_tray(engine: &Arc<Engine>, _url: &str) -> anyhow::Result<Tray> {
     let show_id = show.id().clone();
     let toggle_id = toggle.id().clone();
     let quit_id = quit.id().clone();
-    let connected = engine.status().state == foxy_core::ConnState::Connected;
+    let connected = engine.status().state == tod_core::ConnState::Connected;
     let icon = crate::icons::tray_icon(
         if connected {
             crate::icons::APP_ICON
@@ -96,11 +96,11 @@ pub fn poll_events(
             // Spawn on the app's runtime: proxies live there, so a
             // short-lived runtime would kill the tasks on drop.
             rt.spawn(async move {
-                if eng.status().state == foxy_core::ConnState::Connected {
+                if eng.status().state == tod_core::ConnState::Connected {
                     eng.disconnect().await;
-                } else if let Err(e) = foxy_api::server::connect_default(&st).await {
-                    foxy_core::log::warn_at(
-                        foxy_core::log::Layer::Application,
+                } else if let Err(e) = tod_api::server::connect_default(&st).await {
+                    tod_core::log::warn_at(
+                        tod_core::log::Layer::Application,
                         format!("tray connect failed: {e}"),
                     );
                 }
@@ -123,7 +123,7 @@ pub fn poll_events(
     // Keep the state-worth of the icon in step with the engine: the
     // connected fox is bright, the cold one is not, so the tray says what
     // the tunnel is doing without a hover.
-    let connected = engine.status().state == foxy_core::ConnState::Connected;
+    let connected = engine.status().state == tod_core::ConnState::Connected;
     if connected != tray.is_connected {
         tray.is_connected = connected;
         let _ = tray._tray.set_icon(Some(crate::icons::tray_icon(

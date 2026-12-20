@@ -8,9 +8,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use foxy_api::server::{AppState, HostHooks, ResizeEdge, WindowAction, WindowReply, WindowRequest};
-use foxy_core::settings::Store;
-use foxy_net::engine::Engine;
+use tod_api::server::{AppState, HostHooks, ResizeEdge, WindowAction, WindowReply, WindowRequest};
+use tod_core::settings::Store;
+use tod_net::engine::Engine;
 use tao::platform::windows::WindowExtWindows;
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -77,21 +77,21 @@ pub fn request_quit(engine: &Arc<Engine>, rt: &tokio::runtime::Handle, own_addr:
             .await
             .is_err()
         {
-            foxy_core::log::warn_at(
-                foxy_core::log::Layer::Platform,
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
                 "tunnel disconnect timed out while shutting down; system state may need cleanup",
             );
         }
         // Only drop the port file if it still points at *our* listener:
         // another Todnet build may share %APPDATA% and own it now.
-        let path = foxy_core::appdir::path("port");
+        let path = tod_core::appdir::path("port");
         if let Ok(cur) = std::fs::read_to_string(&path) {
             if cur.trim() == own_addr {
                 let _ = std::fs::remove_file(&path);
-                foxy_api::server::remove_api_token_file();
+                tod_api::server::remove_api_token_file();
             }
         }
-        foxy_core::log::info_at(foxy_core::log::Layer::Platform, "Todnet exiting");
+        tod_core::log::info_at(tod_core::log::Layer::Platform, "Todnet exiting");
         std::process::exit(0);
     });
 }
@@ -101,8 +101,8 @@ pub fn enable_dpi_awareness() {
         if let Err(e) = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         ) {
-            foxy_core::log::warn_at(
-                foxy_core::log::Layer::Platform,
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
                 format!("could not enable per-monitor DPI awareness: {e}"),
             );
         }
@@ -132,8 +132,8 @@ pub fn acquire_single_instance_wait(wait: std::time::Duration) -> Option<Instanc
         loop {
             let r = CreateMutexW(None, false, w!("Local\\Todnet.SingleInstance.9f2c"));
             if r.is_err() {
-                foxy_core::log::error_at(
-                    foxy_core::log::Layer::Platform,
+                tod_core::log::error_at(
+                    tod_core::log::Layer::Platform,
                     format!("could not open the single-instance mutex: {r:?}"),
                 );
                 return None;
@@ -141,8 +141,8 @@ pub fn acquire_single_instance_wait(wait: std::time::Duration) -> Option<Instanc
             let handle = r.unwrap();
             let code = windows::Win32::Foundation::GetLastError();
             if code.0 != 183 {
-                foxy_core::log::info_at(
-                    foxy_core::log::Layer::Platform,
+                tod_core::log::info_at(
+                    tod_core::log::Layer::Platform,
                     "acquired the single-instance lock",
                 );
                 return Some(InstanceGuard { handle });
@@ -150,8 +150,8 @@ pub fn acquire_single_instance_wait(wait: std::time::Duration) -> Option<Instanc
             // ERROR_ALREADY_EXISTS: another process holds the lock.
             let _ = windows::Win32::Foundation::CloseHandle(handle);
             if std::time::Instant::now() >= deadline {
-                foxy_core::log::warn_at(
-                    foxy_core::log::Layer::Platform,
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Platform,
                     "timed out waiting for the single-instance lock",
                 );
                 return None;
@@ -164,7 +164,7 @@ pub fn acquire_single_instance_wait(wait: std::time::Duration) -> Option<Instanc
 /// Ask an already-running copy to show its window, when we cannot take the
 /// single-instance lock ourselves. Best effort.
 pub async fn focus_existing_instance() -> bool {
-    let path = foxy_core::appdir::path("port");
+    let path = tod_core::appdir::path("port");
     let Ok(data) = std::fs::read_to_string(&path) else {
         return false;
     };
@@ -175,8 +175,8 @@ pub async fn focus_existing_instance() -> bool {
     match addr.parse::<std::net::SocketAddr>() {
         Ok(parsed) if parsed.ip().is_loopback() => {}
         _ => {
-            foxy_core::log::warn_at(
-                foxy_core::log::Layer::Platform,
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
                 "port file does not name a loopback address; ignoring it",
             );
             return false;
@@ -189,27 +189,27 @@ pub async fn focus_existing_instance() -> bool {
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
     // A second copy has to prove it is us, not a page that found the port.
-    let token = std::fs::read_to_string(foxy_core::appdir::path(foxy_api::server::API_TOKEN_FILE))
+    let token = std::fs::read_to_string(tod_core::appdir::path(tod_api::server::API_TOKEN_FILE))
         .unwrap_or_default();
     let token = token.trim().to_string();
     let mut request = client.post(format!("http://{addr}/api/show"));
     if !token.is_empty() {
-        request = request.header(foxy_api::server::API_TOKEN_HEADER, token.clone());
+        request = request.header(tod_api::server::API_TOKEN_HEADER, token.clone());
     }
     let result =
         tokio::time::timeout(std::time::Duration::from_secs(2), request.body("{}").send()).await;
     let shown = match result {
         Ok(Ok(response)) => response.status().is_success(),
         Ok(Err(e)) => {
-            foxy_core::log::debug_at(
-                foxy_core::log::Layer::Platform,
+            tod_core::log::debug_at(
+                tod_core::log::Layer::Platform,
                 format!("could not reach the existing instance: {e}"),
             );
             false
         }
         Err(_) => {
-            foxy_core::log::debug_at(
-                foxy_core::log::Layer::Platform,
+            tod_core::log::debug_at(
+                tod_core::log::Layer::Platform,
                 "the show request to the existing instance timed out",
             );
             false
@@ -223,7 +223,7 @@ pub async fn focus_existing_instance() -> bool {
     // claiming another Todnet instance is running.
     let mut state_request = client.get(format!("http://{addr}/api/state"));
     if !token.is_empty() {
-        state_request = state_request.header(foxy_api::server::API_TOKEN_HEADER, token);
+        state_request = state_request.header(tod_api::server::API_TOKEN_HEADER, token);
     }
     let valid = tokio::time::timeout(std::time::Duration::from_secs(2), state_request.send())
         .await
@@ -232,8 +232,8 @@ pub async fn focus_existing_instance() -> bool {
         .and_then(|r| r.status().is_success().then_some(()))
         .is_some();
     if !valid {
-        foxy_core::log::warn_at(
-            foxy_core::log::Layer::Platform,
+        tod_core::log::warn_at(
+            tod_core::log::Layer::Platform,
             "port/api-token files look stale; not reporting another running instance",
         );
     }
@@ -271,14 +271,14 @@ pub fn relaunch_elevated(args: &str) -> Result<(), String> {
     // ShellExecute returns a value greater than 32 on success.
     if (r.0 as usize) <= 32 {
         if (r.0 as usize) == 5 {
-            foxy_core::log::warn_at(
-                foxy_core::log::Layer::Platform,
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
                 "the administrator prompt was cancelled",
             );
             return Err("the administrator prompt was cancelled".to_string());
         }
-        foxy_core::log::error_at(
-            foxy_core::log::Layer::Platform,
+        tod_core::log::error_at(
+            tod_core::log::Layer::Platform,
             format!("starting the elevated copy failed (code {})", r.0 as usize),
         );
         return Err(format!(
@@ -286,8 +286,8 @@ pub fn relaunch_elevated(args: &str) -> Result<(), String> {
             r.0 as usize
         ));
     }
-    foxy_core::log::info_at(
-        foxy_core::log::Layer::Platform,
+    tod_core::log::info_at(
+        tod_core::log::Layer::Platform,
         "the elevated copy was launched",
     );
     Ok(())
@@ -362,7 +362,7 @@ pub fn remove_legacy_autostart() {
     {
         return;
     }
-    for name in ["Foxy", "FoxyRust", "TodnetRust"] {
+    for name in ["Tod", "TodRust", "TodnetRust"] {
         let n: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             let _ = RegDeleteValueW(out, PCWSTR(n.as_ptr()));
@@ -377,8 +377,8 @@ pub fn set_launch_at_startup(enabled: bool) -> std::io::Result<()> {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::*;
     let exe = std::env::current_exe().map_err(|e| {
-        foxy_core::log::error_at(
-            foxy_core::log::Layer::Platform,
+        tod_core::log::error_at(
+            tod_core::log::Layer::Platform,
             format!("could not locate the executable for autostart: {e}"),
         );
         std::io::Error::other(e)
@@ -398,8 +398,8 @@ pub fn set_launch_at_startup(enabled: bool) -> std::io::Result<()> {
         )
     };
     if r.is_err() {
-        foxy_core::log::error_at(
-            foxy_core::log::Layer::Platform,
+        tod_core::log::error_at(
+            tod_core::log::Layer::Platform,
             format!("could not open the autostart registry key: {r:?}"),
         );
         return Err(std::io::Error::other(format!("RegOpenKeyExW: {r:?}")));
@@ -416,8 +416,8 @@ pub fn set_launch_at_startup(enabled: bool) -> std::io::Result<()> {
             let n: Vec<u16> = "Todnet".encode_utf16().chain(std::iter::once(0)).collect();
             let r = unsafe { RegSetValueExW(out, PCWSTR(n.as_ptr()), None, REG_SZ, Some(&bytes)) };
             if r.is_err() {
-                foxy_core::log::error_at(
-                    foxy_core::log::Layer::Platform,
+                tod_core::log::error_at(
+                    tod_core::log::Layer::Platform,
                     format!("could not write the autostart registry value: {r:?}"),
                 );
                 return Err(std::io::Error::other(format!("RegSetValueExW: {r:?}")));
@@ -434,8 +434,8 @@ pub fn set_launch_at_startup(enabled: bool) -> std::io::Result<()> {
         let _ = RegCloseKey(out);
     }
     if result.is_ok() {
-        foxy_core::log::info_at(
-            foxy_core::log::Layer::Platform,
+        tod_core::log::info_at(
+            tod_core::log::Layer::Platform,
             format!("launch-at-startup setting changed enabled={enabled}"),
         );
     }
@@ -447,15 +447,15 @@ pub fn broadcast_settings_change() {
     unsafe {
         if let Err(e) = InternetSetOptionW(None, 37, Some(std::ptr::null::<std::ffi::c_void>()), 0)
         {
-            foxy_core::log::warn_at(
-                foxy_core::log::Layer::Platform,
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
                 format!("WinINET did not accept the settings refresh: {e}"),
             );
         }
         if let Err(e) = InternetSetOptionW(None, 39, Some(std::ptr::null::<std::ffi::c_void>()), 0)
         {
-            foxy_core::log::warn_at(
-                foxy_core::log::Layer::Platform,
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
                 format!("WinINET did not accept the settings change: {e}"),
             );
         }
@@ -639,8 +639,8 @@ fn execute_window_command(
     request: WindowRequest,
 ) -> Result<WindowReply, String> {
     let action = request.action;
-    foxy_core::log::debug_at(
-        foxy_core::log::Layer::Platform,
+    tod_core::log::debug_at(
+        tod_core::log::Layer::Platform,
         format!("native window action requested={action:?}"),
     );
 
@@ -654,16 +654,16 @@ fn execute_window_command(
         WindowAction::Close => window.set_visible(false),
         WindowAction::Drag => {
             restore_maximized_under_cursor(hwnd).map_err(|e| {
-                foxy_core::log::error_at(
-                    foxy_core::log::Layer::Platform,
+                tod_core::log::error_at(
+                    tod_core::log::Layer::Platform,
                     format!("could not restore the maximized window before dragging: {e}"),
                 );
                 format!("restoring the maximized window failed: {e}")
             })?;
             let _cancel_guard = cancel_mode_on_quit(hwnd);
             window.drag_window().map_err(|e| {
-                foxy_core::log::error_at(
-                    foxy_core::log::Layer::Platform,
+                tod_core::log::error_at(
+                    tod_core::log::Layer::Platform,
                     format!("could not start the native move loop: {e}"),
                 );
                 format!("starting the native move loop failed: {e}")
@@ -678,8 +678,8 @@ fn execute_window_command(
                 window
                     .drag_resize_window(resize_direction(edge))
                     .map_err(|e| {
-                        foxy_core::log::error_at(
-                            foxy_core::log::Layer::Platform,
+                        tod_core::log::error_at(
+                            tod_core::log::Layer::Platform,
                             format!("could not start the native resize loop: {e}"),
                         );
                         format!("starting the native resize loop failed: {e}")
@@ -692,8 +692,8 @@ fn execute_window_command(
     state
         .window_maximized
         .store(maximized, std::sync::atomic::Ordering::Relaxed);
-    foxy_core::log::debug_at(
-        foxy_core::log::Layer::Platform,
+    tod_core::log::debug_at(
+        tod_core::log::Layer::Platform,
         format!("native window action completed={action:?} maximized={maximized}"),
     );
     Ok(WindowReply {
@@ -717,8 +717,8 @@ pub fn run_window(
     use wry::WebViewBuilder;
 
     if !webview2_available() {
-        foxy_core::log::error_at(
-            foxy_core::log::Layer::Platform,
+        tod_core::log::error_at(
+            tod_core::log::Layer::Platform,
             "Microsoft WebView2 Runtime is not installed",
         );
         return Err(anyhow::anyhow!(
@@ -753,8 +753,8 @@ pub fn run_window(
         .with_visible(false)
         .build(&event_loop)
         .map_err(|e| {
-            foxy_core::log::error_at(
-                foxy_core::log::Layer::Platform,
+            tod_core::log::error_at(
+                tod_core::log::Layer::Platform,
                 format!("could not create the native application window: {e}"),
             );
             e
@@ -781,7 +781,7 @@ pub fn run_window(
 
     // Keep WebView2's profile next to settings, not beside the exe (which
     // is read-only under Program Files).
-    let profile = foxy_core::appdir::path("webview2");
+    let profile = tod_core::appdir::path("webview2");
     let _ = std::fs::create_dir_all(&profile);
     // SAFETY: set before the webview is created, on the main thread.
     unsafe {
@@ -812,8 +812,8 @@ pub fn run_window(
         })
         .build(&window)
         .map_err(|e| {
-            foxy_core::log::error_at(
-                foxy_core::log::Layer::Platform,
+            tod_core::log::error_at(
+                tod_core::log::Layer::Platform,
                 format!("could not create the WebView2 host: {e}"),
             );
             anyhow::anyhow!("webview: {e}")
@@ -822,8 +822,8 @@ pub fn run_window(
     // Tray: polled from the event loop, no user-event channel needed.
     let mut tray = crate::tray::create_tray(engine, url)?;
 
-    foxy_core::log::info_at(
-        foxy_core::log::Layer::Platform,
+    tod_core::log::info_at(
+        tod_core::log::Layer::Platform,
         "native window and WebView2 host are ready",
     );
 
@@ -963,8 +963,8 @@ pub fn run_window(
             Event::UserEvent(NativeWindowEvent::Reveal) => {
                 if !revealed && !start_hidden {
                     revealed = true;
-                    foxy_core::log::debug_at(
-                        foxy_core::log::Layer::Platform,
+                    tod_core::log::debug_at(
+                        tod_core::log::Layer::Platform,
                         "native window revealed after the page's first frame",
                     );
                     window.set_visible(true);
@@ -975,8 +975,8 @@ pub fn run_window(
                 event: WindowEvent::CloseRequested,
                 ..
             } if window_id == window.id() => {
-                foxy_core::log::debug_at(
-                    foxy_core::log::Layer::Platform,
+                tod_core::log::debug_at(
+                    tod_core::log::Layer::Platform,
                     "native close request received; hiding the window to the tray",
                 );
                 window.set_visible(false);
@@ -992,8 +992,8 @@ pub fn run_window(
                 ..
             } if window_id == window.id() => {
                 let maximized = unsafe { IsZoomed(HWND(hwnd as *mut _)).as_bool() };
-                foxy_core::log::debug_at(
-                    foxy_core::log::Layer::Platform,
+                tod_core::log::debug_at(
+                    tod_core::log::Layer::Platform,
                     format!("native window resized maximized={maximized}"),
                 );
                 state_arc

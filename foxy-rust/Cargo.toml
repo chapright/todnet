@@ -1,23 +1,23 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/foxy-core",
-    "crates/foxy-auth",
-    "crates/foxy-net",
-    "crates/foxy-api",
+    "crates/tod-core",
+    "crates/tod-auth",
+    "crates/tod-net",
+    "crates/tod-api",
     "apps/windows",
     "apps/android",
 ]
 default-members = [
-    "crates/foxy-core",
-    "crates/foxy-auth",
-    "crates/foxy-net",
-    "crates/foxy-api",
+    "crates/tod-core",
+    "crates/tod-auth",
+    "crates/tod-net",
+    "crates/tod-api",
     "apps/windows",
 ]
 
 [workspace.package]
-version = "1.2.9"
+version = "1.3.0"
 edition = "2021"
 license = "MIT"
 authors = ["Todnet Rust"]
@@ -51,10 +51,10 @@ socket2 = "0.5"
 parking_lot = "0.12"
 uuid = { version = "1", features = ["v4"] }
 
-foxy-core = { path = "crates/foxy-core" }
-foxy-auth = { path = "crates/foxy-auth" }
-foxy-net = { path = "crates/foxy-net" }
-foxy-api = { path = "crates/foxy-api" }
+tod-core = { path = "crates/tod-core" }
+tod-auth = { path = "crates/tod-auth" }
+tod-net = { path = "crates/tod-net" }
+tod-api = { path = "crates/tod-api" }
 
 [profile.release]
 opt-level = 3
