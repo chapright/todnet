@@ -15,3 +15,5 @@ personal/
 *.tmp
 .DS_Store
 Thumbs.db
+
+.playwright-cli/

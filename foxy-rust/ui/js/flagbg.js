@@ -19,24 +19,28 @@ const WAVE_SPEED = (Math.PI * 2) / 5; // one full cycle every ~5 s
 // Tunables (keep in sync with the CSS scrim, which reads --flag-scrim-opacity).
 export const FLAG_OPACITY = 1.0; // steady-state canvas alpha; fades animate layer.alpha 0..1
 export const SCRIM_OPACITY = 0.12; // full-screen scrim over the flag (set on the shade element)
-export const SHADE_AMOUNT = 0.10; // wave shading: troughs -6%, crests +12% (boost-heavy)
+export const SHADE_AMOUNT = 0.10; // wave shading: ±8% lightness around the sampled color
 export const SATURATION_BOOST = 1.15; // gentle saturation lift; pure white/black unaffected
-export const DOT_FILL_RATIO = 0.78; // dot diameter as a fraction of the grid cell
+export const DOT_FILL_RATIO = 0.62; // dot diameter as a fraction of the grid cell (~6-8px dots)
 
 export function normalizeCountryCode(code) {
   const cc = String(code || '').trim().toUpperCase();
   return /^[A-Z]{2}$/.test(cc) ? cc : '';
 }
 
-/// Dot grid pitch in CSS px: 10–14 px, scaled down for small windows.
+/// Dot grid pitch in CSS px: 10–12 px, capped so dots never grow with the
+/// window beyond ~8 px diameter.
 export function dotSpacingFor(w, h) {
   const s = Math.round(Math.min(w || 0, h || 0) / 46);
-  return Math.max(10, Math.min(14, s || 10));
+  return Math.max(10, Math.min(12, s || 10));
 }
 
-/// `cover` fit of the flag sample into the window: scale + centering offsets.
-export function coverTransform(winW, winH, flagW = FLAG_W, flagH = FLAG_H) {
-  const scale = Math.max(winW / flagW, winH / flagH);
+/// Fit of the flag sample into the window: contain-fit scaled up by 15%,
+/// so at most ~13% is cropped on any axis (the whole flag stays
+/// recognizable — e.g. Australia's Union Jack and Southern Cross) while
+/// the unused margins fade softly into the base (handled in drawLayer).
+export function fitTransform(winW, winH, flagW = FLAG_W, flagH = FLAG_H) {
+  const scale = Math.min(winW / flagW, winH / flagH) * 1.15;
   return {
     scale,
     ox: (winW - flagW * scale) / 2,
@@ -100,7 +104,7 @@ let resizeTimer = 0;
 /// not drop. Saturation is boosted in HSL space; white/black (s = 0 or
 /// l = 0/1 extremes with no chroma) stay exactly white/black.
 export function shadeRgb(r, g, b, crest) {
-  const f = 1 - SHADE_AMOUNT * 0.6 + crest * SHADE_AMOUNT * 1.8;
+  const f = 1 - SHADE_AMOUNT * 0.8 + crest * SHADE_AMOUNT * 1.6; // 0.92..1.08
   let rr = Math.min(255, Math.round(r * f));
   let gg = Math.min(255, Math.round(g * f));
   let bb = Math.min(255, Math.round(b * f));
@@ -144,20 +148,52 @@ function shadeColor(layer, r, g, b, crest) {
   return color;
 }
 
+/// Base tone behind the dots (CSS --flag-base: the theme background in
+/// dark, a rich navy in light so white flag bands stay visible). Cached;
+/// refreshed on theme changes via MutationObserver in init.
+let baseRgb = [14, 14, 17];
+
+function refreshBaseRgb() {
+  const raw = getComputedStyle(document.documentElement)
+    .getPropertyValue('--flag-base')
+    .trim();
+  const m = /^#?([0-9a-f]{6})$/i.exec(raw);
+  if (m) {
+    const n = parseInt(m[1], 16);
+    baseRgb = [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+}
+
 function drawLayer(layer, w, h, spacing, dpr, tSec) {
-  const { scale, ox, oy } = coverTransform(w, h);
+  const { scale, ox, oy } = fitTransform(w, h);
+  const right = ox + FLAG_W * scale;
+  const bottom = oy + FLAG_H * scale;
   const data = layer.data;
   ctx.globalAlpha = FLAG_OPACITY * layer.alpha;
   for (let y = spacing / 2; y < h; y += spacing) {
+    if (y < oy || y > bottom) continue; // no stray dots outside the flag
     const fy = Math.min(FLAG_H - 1, Math.max(0, Math.floor((y - oy) / scale)));
     for (let x = spacing / 2; x < w; x += spacing) {
+      if (x < ox || x > right) continue;
       const fx = Math.min(FLAG_W - 1, Math.max(0, Math.floor((x - ox) / scale)));
       const idx = (fy * FLAG_W + fx) * 4;
       if (data[idx + 3] < 128) continue;
       const wave = waveDisplacement(x, y, tSec, !reducedMotion);
       const radius =
-        (spacing * dpr * DOT_FILL_RATIO * 0.5) * (0.92 + 0.16 * wave.crest);
-      ctx.fillStyle = shadeColor(layer, data[idx], data[idx + 1], data[idx + 2], wave.crest);
+        (spacing * dpr * DOT_FILL_RATIO * 0.5) * (0.94 + 0.12 * wave.crest);
+      // Soft edge fade into the base within ~28px of the flag boundary.
+      const dist = Math.min(x - ox, right - x, y - oy, bottom - y);
+      let r = data[idx];
+      let g = data[idx + 1];
+      let b = data[idx + 2];
+      if (dist < 28) {
+        const fade = Math.max(0, Math.min(1, dist / 28));
+        const smooth = fade * fade * (3 - 2 * fade);
+        r = Math.round(baseRgb[0] + (r - baseRgb[0]) * smooth);
+        g = Math.round(baseRgb[1] + (g - baseRgb[1]) * smooth);
+        b = Math.round(baseRgb[2] + (b - baseRgb[2]) * smooth);
+      }
+      ctx.fillStyle = shadeColor(layer, r, g, b, wave.crest);
       ctx.beginPath();
       ctx.arc((x + wave.dx) * dpr, (y + wave.dy) * dpr, radius, 0, Math.PI * 2);
       ctx.fill();
@@ -255,6 +291,11 @@ export function initFlagBackground() {
       lastFrame = 0;
       startLoop();
     }
+  });
+  refreshBaseRgb();
+  new MutationObserver(refreshBaseRgb).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['data-theme', 'data-lang'],
   });
   sizeCanvas();
 }

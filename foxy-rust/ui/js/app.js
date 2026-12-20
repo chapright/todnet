@@ -1088,9 +1088,9 @@ function buildLocationsView() {
         onClick: () => selectLocation({ countryCode: '', cityCode: '' }),
       }, [
         ccBadge('REC'),
-        el('span', { class: 'row-main' }, [
-          el('span', { class: 'row-title', text: t('loc.auto') }),
-          el('span', { class: 'row-sub', text: t('loc.fastest') }),
+        el('div', { class: 'row-main' }, [
+          el('div', { class: 'row-title', text: t('loc.auto') }),
+          el('div', { class: 'row-sub', text: t('loc.fastest') }),
         ]),
       ]));
     }

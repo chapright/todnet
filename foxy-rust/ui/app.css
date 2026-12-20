@@ -28,6 +28,9 @@
   --on-accent: #ffffff;
   --flag-scrim: #05060a;
   --flag-vignette: rgba(5, 6, 10, .30);
+  --flag-base: #0e0e11;
+  --glass-banner: rgba(146, 90, 10, .88);
+  --glass-banner-error: rgba(153, 27, 27, .88);
   --glass-tint: rgba(13, 16, 26, .58);
   --glass-tint-hover: rgba(13, 16, 26, .66);
   --glass-tint-soft: rgba(13, 16, 26, .42);
@@ -67,11 +70,14 @@
     --danger-soft: rgba(220, 38, 38, .1);
     --flag-scrim: #f6f6f8;
     --flag-vignette: rgba(23, 25, 38, .12);
-    --glass-tint: rgba(255, 255, 255, .68);
-    --glass-tint-hover: rgba(255, 255, 255, .76);
-    --glass-tint-soft: rgba(255, 255, 255, .52);
-    --glass-border: rgba(15, 23, 42, .14);
-    --glass-border-hover: rgba(15, 23, 42, .24);
+    --flag-base: #131a36;
+    --glass-banner: rgba(251, 191, 36, .85);
+    --glass-banner-error: rgba(248, 113, 113, .85);
+    --glass-tint: rgba(255, 255, 255, .72);
+    --glass-tint-hover: rgba(255, 255, 255, .80);
+    --glass-tint-soft: rgba(255, 255, 255, .60);
+    --glass-border: rgba(255, 255, 255, .5);
+    --glass-border-hover: rgba(255, 255, 255, .65);
     --glass-highlight: rgba(255, 255, 255, .55);
     --glass-shadow: 0 8px 32px rgba(15, 23, 42, .14);
     --shadow: 0 10px 28px rgba(15, 23, 42, .12);
@@ -99,11 +105,14 @@
   --danger-soft: rgba(220, 38, 38, .1);
   --flag-scrim: #f6f6f8;
   --flag-vignette: rgba(23, 25, 38, .12);
-  --glass-tint: rgba(255, 255, 255, .68);
-  --glass-tint-hover: rgba(255, 255, 255, .76);
-  --glass-tint-soft: rgba(255, 255, 255, .52);
-  --glass-border: rgba(15, 23, 42, .14);
-  --glass-border-hover: rgba(15, 23, 42, .24);
+  --flag-base: #131a36;
+  --glass-banner: rgba(251, 191, 36, .85);
+  --glass-banner-error: rgba(248, 113, 113, .85);
+  --glass-tint: rgba(255, 255, 255, .72);
+  --glass-tint-hover: rgba(255, 255, 255, .80);
+  --glass-tint-soft: rgba(255, 255, 255, .60);
+  --glass-border: rgba(255, 255, 255, .5);
+  --glass-border-hover: rgba(255, 255, 255, .65);
   --glass-highlight: rgba(255, 255, 255, .55);
   --glass-shadow: 0 8px 32px rgba(15, 23, 42, .14);
   --shadow: 0 10px 28px rgba(15, 23, 42, .12);
@@ -166,6 +175,11 @@ body {
 .viewport {
   position: relative;
   z-index: 1;
+}
+/* Deeper base behind the flag (navy in light theme) so white flag bands
+   stay visible; glass panels above stay light-tinted for dark text. */
+body.flag-active {
+  background: var(--flag-base);
 }
 body.flag-active .topbar {
   background:
@@ -672,14 +686,50 @@ body.native-shell .win-controls { display: flex; }
   gap: 10px;
   margin-bottom: 14px;
   flex-wrap: wrap;
+  padding: 10px 14px;
+  border: 1px solid var(--glass-border);
+  border-radius: 16px;
+  background:
+    linear-gradient(135deg, var(--glass-highlight) 0%, transparent 30%),
+    var(--glass-tint);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  backdrop-filter: blur(22px) saturate(160%);
+  box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-highlight);
 }
 .view-title { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -.015em; }
 .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+/* Top-level toolbars are one glass region; toolbars nested inside a card
+   (settings) inherit the card's glass instead of nesting a second blur. */
+.container > .toolbar {
+  padding: 8px;
+  border: 1px solid var(--glass-border);
+  border-radius: 14px;
+  background:
+    linear-gradient(135deg, var(--glass-highlight) 0%, transparent 30%),
+    var(--glass-tint);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  backdrop-filter: blur(22px) saturate(160%);
+  box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-highlight);
+}
+.container > .toolbar .input {
+  background: color-mix(in srgb, var(--surface) 60%, transparent);
+}
 
 .loc-list {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
   gap: 8px;
+  /* The single glass surface for this region: rows inside stay flat
+     translucent fills (no per-row backdrop-filter). */
+  padding: 12px;
+  border: 1px solid var(--glass-border);
+  border-radius: 18px;
+  background:
+    linear-gradient(135deg, var(--glass-highlight) 0%, transparent 30%),
+    var(--glass-tint);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+  backdrop-filter: blur(24px) saturate(160%);
+  box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-highlight);
 }
 .loc-item {
   display: flex;
@@ -719,12 +769,15 @@ button.loc-item { width: 100%; font: inherit; color: inherit; }
   padding: 8px 16px;
   font-size: 12.5px;
   font-weight: 600;
-  border-bottom: 1px solid var(--border);
-  background: var(--warn-soft);
+  border-bottom: 1px solid var(--glass-border);
+  /* Warning-tinted glass at near-opaque alpha: no dots show through. */
+  background: var(--glass-banner);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  backdrop-filter: blur(20px) saturate(150%);
   color: var(--text);
 }
-.banner.is-error { background: var(--danger-soft); }
-.loc-ms { font-size: 11.5px; color: var(--ok); }
+.banner.is-error { background: var(--glass-banner-error); }
+.loc-ms { font-size: 11.5px; color: var(--ok); margin-inline-start: 6px; }
 .loc-ms.is-mid { color: var(--warn); }
 .loc-ms.is-slow { color: var(--danger); }
 .star-btn {
@@ -886,6 +939,12 @@ button.loc-item { width: 100%; font: inherit; color: inherit; }
 .loc-item:hover {
   background: var(--glass-tint);
   border-color: var(--glass-border-hover);
+}
+.loc-item.is-selected {
+  background:
+    linear-gradient(135deg, var(--glass-highlight) 0%, transparent 30%),
+    var(--glass-tint-hover);
+  border-color: var(--accent);
 }
 
 @keyframes pulse {
