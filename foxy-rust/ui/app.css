@@ -26,8 +26,15 @@
   --danger: #ef4444;
   --danger-soft: rgba(239, 68, 68, .14);
   --on-accent: #ffffff;
-  --flag-scrim: rgba(5, 6, 10, .34);
-  --flag-vignette: rgba(5, 6, 10, .52);
+  --flag-scrim: #05060a;
+  --flag-vignette: rgba(5, 6, 10, .30);
+  --glass-tint: rgba(13, 16, 26, .58);
+  --glass-tint-hover: rgba(13, 16, 26, .66);
+  --glass-tint-soft: rgba(13, 16, 26, .42);
+  --glass-border: rgba(255, 255, 255, .18);
+  --glass-border-hover: rgba(255, 255, 255, .30);
+  --glass-highlight: rgba(255, 255, 255, .16);
+  --glass-shadow: 0 8px 32px rgba(0, 0, 0, .28);
   --shadow: 0 10px 30px rgba(0, 0, 0, .42);
   --font: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --font-fa: "Vazirmatn", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
@@ -58,8 +65,15 @@
     --warn-soft: rgba(180, 83, 9, .1);
     --danger: #dc2626;
     --danger-soft: rgba(220, 38, 38, .1);
-    --flag-scrim: rgba(246, 246, 248, .44);
-    --flag-vignette: rgba(23, 25, 38, .18);
+    --flag-scrim: #f6f6f8;
+    --flag-vignette: rgba(23, 25, 38, .12);
+    --glass-tint: rgba(255, 255, 255, .68);
+    --glass-tint-hover: rgba(255, 255, 255, .76);
+    --glass-tint-soft: rgba(255, 255, 255, .52);
+    --glass-border: rgba(15, 23, 42, .14);
+    --glass-border-hover: rgba(15, 23, 42, .24);
+    --glass-highlight: rgba(255, 255, 255, .55);
+    --glass-shadow: 0 8px 32px rgba(15, 23, 42, .14);
     --shadow: 0 10px 28px rgba(15, 23, 42, .12);
   }
 }
@@ -83,8 +97,15 @@
   --warn-soft: rgba(180, 83, 9, .1);
   --danger: #dc2626;
   --danger-soft: rgba(220, 38, 38, .1);
-  --flag-scrim: rgba(246, 246, 248, .44);
-  --flag-vignette: rgba(23, 25, 38, .18);
+  --flag-scrim: #f6f6f8;
+  --flag-vignette: rgba(23, 25, 38, .12);
+  --glass-tint: rgba(255, 255, 255, .68);
+  --glass-tint-hover: rgba(255, 255, 255, .76);
+  --glass-tint-soft: rgba(255, 255, 255, .52);
+  --glass-border: rgba(15, 23, 42, .14);
+  --glass-border-hover: rgba(15, 23, 42, .24);
+  --glass-highlight: rgba(255, 255, 255, .55);
+  --glass-shadow: 0 8px 32px rgba(15, 23, 42, .14);
   --shadow: 0 10px 28px rgba(15, 23, 42, .12);
 }
 
@@ -131,9 +152,14 @@ body {
   pointer-events: none;
 }
 .flagbg-shade {
+  /* One light scrim only (opacity driven by SCRIM_OPACITY in flagbg.js),
+     plus a subtle edge-only vignette; the center stays untouched. */
   background:
-    linear-gradient(var(--flag-scrim), var(--flag-scrim)),
-    radial-gradient(115% 90% at 50% 38%, transparent 42%, var(--flag-vignette) 100%);
+    linear-gradient(
+      color-mix(in srgb, var(--flag-scrim) calc(var(--flag-scrim-opacity, .12) * 100%), transparent),
+      color-mix(in srgb, var(--flag-scrim) calc(var(--flag-scrim-opacity, .12) * 100%), transparent)
+    ),
+    radial-gradient(115% 90% at 50% 38%, transparent 58%, var(--flag-vignette) 100%);
 }
 .topbar,
 .banner,
@@ -142,7 +168,12 @@ body {
   z-index: 1;
 }
 body.flag-active .topbar {
-  background: color-mix(in srgb, var(--surface) 80%, transparent);
+  background:
+    linear-gradient(135deg, var(--glass-highlight) 0%, transparent 30%),
+    var(--glass-tint);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  backdrop-filter: blur(22px) saturate(160%);
+  border-bottom-color: var(--glass-border);
 }
 
 button, input {
@@ -819,6 +850,43 @@ button.loc-item { width: 100%; font: inherit; color: inherit; }
 }
 .toast.is-ok { border-color: rgba(34, 197, 94, .45); }
 .toast.is-error { border-color: rgba(239, 68, 68, .5); color: var(--danger); }
+
+/* ---------------- frosted glass panels ----------------
+   Shared recipe over the flag (and over the plain background when
+   disconnected). backdrop-filter is only on the few major panels —
+   never nested, never on repeated rows — to keep idle cost negligible;
+   rows get the tint without the blur. The dark tint in the dark theme
+   (milky in light) guarantees AA text over even a white flag. */
+.card,
+.status-card,
+.modal {
+  background:
+    linear-gradient(135deg, var(--glass-highlight) 0%, transparent 30%),
+    var(--glass-tint);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  backdrop-filter: blur(22px) saturate(160%);
+  border: 1px solid var(--glass-border);
+  border-radius: 18px;
+  box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-highlight);
+  transition: background-color 180ms var(--ease), border-color 180ms var(--ease);
+}
+.card:hover,
+.status-card:hover {
+  background:
+    linear-gradient(135deg, var(--glass-highlight) 0%, transparent 30%),
+    var(--glass-tint-hover);
+  border-color: var(--glass-border-hover);
+}
+.loc-item {
+  background: var(--glass-tint-soft);
+  border: 1px solid var(--glass-border);
+  border-radius: 14px;
+  transition: background-color 160ms var(--ease), border-color 160ms var(--ease);
+}
+.loc-item:hover {
+  background: var(--glass-tint);
+  border-color: var(--glass-border-hover);
+}
 
 @keyframes pulse {
   0%, 100% { opacity: 1; }

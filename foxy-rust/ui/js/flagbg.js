@@ -12,10 +12,16 @@
 
 const FLAG_W = 256;
 const FLAG_H = 192;
-const FLAG_ALPHA = 0.34;
 const FADE_MS = 700;
 const FRAME_MS = 33;
 const WAVE_SPEED = (Math.PI * 2) / 5; // one full cycle every ~5 s
+
+// Tunables (keep in sync with the CSS scrim, which reads --flag-scrim-opacity).
+export const FLAG_OPACITY = 1.0; // steady-state canvas alpha; fades animate layer.alpha 0..1
+export const SCRIM_OPACITY = 0.12; // full-screen scrim over the flag (set on the shade element)
+export const SHADE_AMOUNT = 0.10; // wave shading: troughs -6%, crests +12% (boost-heavy)
+export const SATURATION_BOOST = 1.15; // gentle saturation lift; pure white/black unaffected
+export const DOT_FILL_RATIO = 0.78; // dot diameter as a fraction of the grid cell
 
 export function normalizeCountryCode(code) {
   const cc = String(code || '').trim().toUpperCase();
@@ -68,6 +74,9 @@ function loadSample(code) {
     off.width = FLAG_W;
     off.height = FLAG_H;
     const octx = off.getContext('2d', { willReadFrequently: true });
+    // Point sampling only: no smoothing, so neighboring flag colors never
+    // blend into each other (red+white must not become pink).
+    octx.imageSmoothingEnabled = false;
     octx.drawImage(img, 0, 0, FLAG_W, FLAG_H);
     return octx.getImageData(0, 0, FLAG_W, FLAG_H).data;
   })();
@@ -86,13 +95,50 @@ let lastFrame = 0;
 let reducedMotion = false;
 let resizeTimer = 0;
 
+/// Pure shade+saturation transform for one sampled color. Crests are
+/// boosted more than troughs are darkened, so the average brightness does
+/// not drop. Saturation is boosted in HSL space; white/black (s = 0 or
+/// l = 0/1 extremes with no chroma) stay exactly white/black.
+export function shadeRgb(r, g, b, crest) {
+  const f = 1 - SHADE_AMOUNT * 0.6 + crest * SHADE_AMOUNT * 1.8;
+  let rr = Math.min(255, Math.round(r * f));
+  let gg = Math.min(255, Math.round(g * f));
+  let bb = Math.min(255, Math.round(b * f));
+  const max = Math.max(rr, gg, bb);
+  const min = Math.min(rr, gg, bb);
+  if (max !== min) {
+    const l = (max + min) / 2;
+    const s = l < 128 ? (max - min) / (max + min) : (max - min) / (510 - max - min);
+    const ns = Math.min(1, s * SATURATION_BOOST);
+    let h;
+    if (max === rr) h = ((gg - bb) / (max - min) + (gg < bb ? 6 : 0)) * 60;
+    else if (max === gg) h = ((bb - rr) / (max - min) + 2) * 60;
+    else h = ((rr - gg) / (max - min) + 4) * 60;
+    // Standard HSL->RGB via chroma.
+    const chroma = (1 - Math.abs(2 * (l / 255) - 1)) * ns;
+    const x = chroma * (1 - Math.abs(((h / 60) % 2) - 1));
+    const m = l / 255 - chroma / 2;
+    let rp = 0, gp = 0, bp = 0;
+    if (h < 60) [rp, gp, bp] = [chroma, x, 0];
+    else if (h < 120) [rp, gp, bp] = [x, chroma, 0];
+    else if (h < 180) [rp, gp, bp] = [0, chroma, x];
+    else if (h < 240) [rp, gp, bp] = [0, x, chroma];
+    else if (h < 300) [rp, gp, bp] = [x, 0, chroma];
+    else [rp, gp, bp] = [chroma, 0, x];
+    rr = Math.round((rp + m) * 255);
+    gg = Math.round((gp + m) * 255);
+    bb = Math.round((bp + m) * 255);
+  }
+  return [rr, gg, bb];
+}
+
 function shadeColor(layer, r, g, b, crest) {
   const level = Math.round(crest * 7);
   const key = `${r},${g},${b},${level}`;
   let color = layer.colors.get(key);
   if (!color) {
-    const f = 0.72 + (0.5 * level) / 7;
-    color = `rgb(${Math.min(255, Math.round(r * f))},${Math.min(255, Math.round(g * f))},${Math.min(255, Math.round(b * f))})`;
+    const [rr, gg, bb] = shadeRgb(r, g, b, level / 7);
+    color = `rgb(${rr},${gg},${bb})`;
     layer.colors.set(key, color);
   }
   return color;
@@ -101,7 +147,7 @@ function shadeColor(layer, r, g, b, crest) {
 function drawLayer(layer, w, h, spacing, dpr, tSec) {
   const { scale, ox, oy } = coverTransform(w, h);
   const data = layer.data;
-  ctx.globalAlpha = FLAG_ALPHA * layer.alpha;
+  ctx.globalAlpha = FLAG_OPACITY * layer.alpha;
   for (let y = spacing / 2; y < h; y += spacing) {
     const fy = Math.min(FLAG_H - 1, Math.max(0, Math.floor((y - oy) / scale)));
     for (let x = spacing / 2; x < w; x += spacing) {
@@ -109,7 +155,8 @@ function drawLayer(layer, w, h, spacing, dpr, tSec) {
       const idx = (fy * FLAG_W + fx) * 4;
       if (data[idx + 3] < 128) continue;
       const wave = waveDisplacement(x, y, tSec, !reducedMotion);
-      const radius = spacing * dpr * 0.34 * (0.8 + 0.45 * wave.crest);
+      const radius =
+        (spacing * dpr * DOT_FILL_RATIO * 0.5) * (0.92 + 0.16 * wave.crest);
       ctx.fillStyle = shadeColor(layer, data[idx], data[idx + 1], data[idx + 2], wave.crest);
       ctx.beginPath();
       ctx.arc((x + wave.dx) * dpr, (y + wave.dy) * dpr, radius, 0, Math.PI * 2);
@@ -123,6 +170,7 @@ function drawFrame(tSec) {
   const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
   const w = window.innerWidth;
   const h = window.innerHeight;
+  ctx.globalCompositeOperation = 'source-over';
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   if (!layers.length) return;
   const spacing = dotSpacingFor(w, h);
@@ -177,6 +225,7 @@ export function initFlagBackground() {
   const shade = document.createElement('div');
   shade.className = 'flagbg-shade';
   shade.setAttribute('aria-hidden', 'true');
+  shade.style.setProperty('--flag-scrim-opacity', String(SCRIM_OPACITY));
   document.body.prepend(canvas, shade);
   ctx = canvas.getContext('2d');
   reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;

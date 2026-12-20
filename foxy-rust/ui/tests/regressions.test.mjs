@@ -165,8 +165,10 @@ test('collapseCountries deduplicates by country and picks fastest latency', () =
   assert.equal(de.cityCode, 'ber');
 });
 
-const { normalizeCountryCode, dotSpacingFor, coverTransform, waveDisplacement } =
-  await import('../js/flagbg.js');
+const {
+  normalizeCountryCode, dotSpacingFor, coverTransform, waveDisplacement, shadeRgb,
+  FLAG_OPACITY, SCRIM_OPACITY, SHADE_AMOUNT, SATURATION_BOOST, DOT_FILL_RATIO,
+} = await import('../js/flagbg.js');
 
 test('flag background helpers validate codes and grid sizing', () => {
   assert.equal(normalizeCountryCode('de'), 'DE');
@@ -194,6 +196,26 @@ test('flag background helpers validate codes and grid sizing', () => {
   const b = waveDisplacement(100, 50, 2.5);
   assert.notDeepEqual(a, b);
   assert.deepEqual(waveDisplacement(100, 50, 1.25, false), { dx: 0, dy: 0, crest: 0.5 });
+});
+
+test('flag colors stay vivid: full opacity, subtle shade, saturation lift', () => {
+  assert.equal(FLAG_OPACITY, 1);
+  assert.ok(SCRIM_OPACITY >= 0.1 && SCRIM_OPACITY <= 0.15);
+  assert.ok(SHADE_AMOUNT >= 0.08 && SHADE_AMOUNT <= 0.12);
+  assert.ok(SATURATION_BOOST >= 1.1 && SATURATION_BOOST <= 1.2);
+  assert.ok(DOT_FILL_RATIO >= 0.7 && DOT_FILL_RATIO <= 0.8);
+
+  // Pure white bands stay clean white; black stays black.
+  assert.deepEqual(shadeRgb(255, 255, 255, 0.5), [255, 255, 255]);
+  assert.deepEqual(shadeRgb(0, 0, 0, 0.5), [0, 0, 0]);
+  // Saturation increases on a mid color (spread grows, hue preserved-ish).
+  const [r, g, b] = shadeRgb(120, 90, 70, 0.5);
+  assert.ok(Math.max(r, g, b) - Math.min(r, g, b) > 120 - 70);
+  // Crests are brighter than troughs, but troughs stay close to base.
+  const trough = shadeRgb(120, 90, 70, 0)[1];
+  const crest = shadeRgb(120, 90, 70, 1)[1];
+  assert.ok(crest > trough);
+  assert.ok(trough >= 90 * 0.85, `trough ${trough} too dark vs base 90`);
 });
 
 test('bundled flag SVGs cover the server-list countries offline', () => {
