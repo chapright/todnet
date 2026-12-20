@@ -165,6 +165,51 @@ test('collapseCountries deduplicates by country and picks fastest latency', () =
   assert.equal(de.cityCode, 'ber');
 });
 
+const { normalizeCountryCode, dotSpacingFor, coverTransform, waveDisplacement } =
+  await import('../js/flagbg.js');
+
+test('flag background helpers validate codes and grid sizing', () => {
+  assert.equal(normalizeCountryCode('de'), 'DE');
+  assert.equal(normalizeCountryCode(' US '), 'US');
+  assert.equal(normalizeCountryCode('REC'), '');
+  assert.equal(normalizeCountryCode(''), '');
+  assert.equal(normalizeCountryCode(null), '');
+
+  assert.ok(dotSpacingFor(1920, 1080) >= 10 && dotSpacingFor(1920, 1080) <= 14);
+  assert.equal(dotSpacingFor(320, 240), 10);
+  assert.equal(dotSpacingFor(0, 0), 10);
+
+  // Wide window: width-bound cover (flag is 4:3, window is wider), the
+  // vertical overflow is cropped centered.
+  const wide = coverTransform(1600, 900);
+  assert.ok(Math.abs(wide.scale - 1600 / 256) < 1e-9);
+  assert.ok(wide.oy < 0 && Math.abs(wide.ox) < 1e-9);
+  // Portrait window: height-bound cover, horizontal overflow cropped.
+  const tall = coverTransform(500, 1000);
+  assert.ok(Math.abs(tall.scale - 1000 / 192) < 1e-9);
+  assert.ok(tall.ox < 0 && Math.abs(tall.oy) < 1e-9);
+
+  // Animated wave moves and shades; reduced-motion is a neutral static dot.
+  const a = waveDisplacement(100, 50, 1.25);
+  const b = waveDisplacement(100, 50, 2.5);
+  assert.notDeepEqual(a, b);
+  assert.deepEqual(waveDisplacement(100, 50, 1.25, false), { dx: 0, dy: 0, crest: 0.5 });
+});
+
+test('bundled flag SVGs cover the server-list countries offline', () => {
+  const files = readdirSync(resolve(uiRoot, 'flags'));
+  const svgs = files.filter((f) => f.endsWith('.svg'));
+  assert.ok(svgs.length >= 33, `expected >=33 bundled flags, got ${svgs.length}`);
+  for (const code of ['de', 'us', 'gb', 'jp', 'se', 'ie']) {
+    assert.ok(svgs.includes(`${code}.svg`), `missing ${code}.svg`);
+    assert.match(source(`flags/${code}.svg`), /^<svg /);
+  }
+  // The flag module must not fetch flags from the network.
+  const flagbg = source('js/flagbg.js');
+  assert.doesNotMatch(flagbg, /https?:\/\//);
+  assert.match(flagbg, /\/flags\/\$\{code\.toLowerCase\(\)\}\.svg/);
+});
+
 test('bundled Persian font is referenced for fa', () => {
   const css = source('app.css');
   assert.match(css, /@font-face\s*\{[^}]*Vazirmatn/s);

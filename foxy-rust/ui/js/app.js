@@ -1,6 +1,7 @@
 // Todnet minimal UI — lightweight, fast, zero-bloat vanilla ES module.
 
 import { endpoints } from './api.js';
+import { setFlagBackground } from './flagbg.js';
 import {
   setLocale, getLocale, t, countryName,
   formatBytes, formatDuration, collapseCountries, preferredLocation, describeError,
@@ -274,6 +275,29 @@ let pollInFlight = false;
 let firstStateLoaded = false;
 let lastAnnounced = '';
 
+/// Country code for the flag backdrop: the live location first, then the
+/// saved selection, then the exit-probe country name matched against the
+/// loaded location list. Empty unless actually connected.
+function connectedCountryCode(status) {
+  if (!status || status.state !== 'connected') return '';
+  const two = (v) => {
+    const cc = String(v || '').toUpperCase();
+    return /^[A-Z]{2}$/.test(cc) ? cc : '';
+  };
+  const fromLocation = two(status.location && status.location.countryCode);
+  if (fromLocation) return fromLocation;
+  const fromSettings = two(state.settings && state.settings.countryCode);
+  if (fromSettings) return fromSettings;
+  const exitName = String(status.exitCountry || '').trim().toLowerCase();
+  if (exitName && Array.isArray(state.locations)) {
+    const hit = state.locations.find(
+      (l) => String(l.countryName || '').trim().toLowerCase() === exitName,
+    );
+    if (hit) return two(hit.countryCode);
+  }
+  return '';
+}
+
 async function refreshState() {
   // One poll at a time: the endpoint timeout (5s) exceeds the 1s cadence,
   // so without this guard a slow service stacks concurrent polls that can
@@ -294,6 +318,8 @@ async function refreshState() {
     updateRate(state.status);
     updateTopbar();
     syncViews();
+    // Flag backdrop follows the connected country; no-op when unchanged.
+    void setFlagBackground(connectedCountryCode(state.status));
 
     // Announce connection-state transitions to assistive tech.
     const s = (state.status && state.status.state) || 'disconnected';

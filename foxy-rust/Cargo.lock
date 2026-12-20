@@ -919,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "foxy-api"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "foxy-auth"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "foxy-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -981,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "foxy-net"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3552,7 +3552,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "todnet-android"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "android-activity",
  "anyhow",
@@ -3567,7 +3567,7 @@ dependencies = [
 
 [[package]]
 name = "todnet-windows"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "foxy-api",
