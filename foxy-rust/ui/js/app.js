@@ -57,6 +57,7 @@ function sw(checked, label, onChange) {
   });
   b.addEventListener('click', () => {
     if (b.disabled) return;
+    haptic();
     const next = b.getAttribute('aria-checked') !== 'true';
     b.setAttribute('aria-checked', String(next));
     onChange(next, b);
@@ -96,11 +97,18 @@ function ccBadge(code) {
   return el('span', { class: 'cc-badge', text: !cc || cc === 'REC' ? 'AUTO' : cc });
 }
 
+function haptic() {
+  try { window.TodnetAndroid?.haptic?.(); } catch { /* ignore */ }
+}
+
 function toast(msg, kind = '') {
   const host = document.getElementById('toastHost');
   const item = el('div', { class: `toast ${kind ? `is-${kind}` : ''}`.trim(), text: msg });
   host.append(item);
-  setTimeout(() => item.remove(), 2600);
+  setTimeout(() => {
+    item.classList.add('is-leaving');
+    setTimeout(() => item.remove(), 220);
+  }, 2400);
 }
 
 /* ---------------- modal system ---------------- */
@@ -1704,6 +1712,13 @@ function renderBanner() {
 }
 
 function updateTopbar() {
+  const tabOrder = ['vpn', 'locations', 'settings', 'logs'];
+  const activeIdx = Math.max(0, tabOrder.indexOf(activeView));
+  const indicator = document.getElementById('tabsIndicator');
+  if (indicator) {
+    const dir = document.documentElement.dir === 'rtl' ? -1 : 1;
+    indicator.style.transform = `translateX(calc(${dir * activeIdx * 100}% + ${dir * activeIdx * 2}px))`;
+  }
   const tabs = document.querySelectorAll('#navTabs .tab');
   for (const b of tabs) {
     const label = b.querySelector('.tab-label');
@@ -1764,16 +1779,41 @@ function gateView(name) {
   return name === 'locations' ? 'locations' : 'vpn';
 }
 
+let navFromKeyboard = false;
+let hasMountedView = false;
+
 function showView(name) {
-  const prev = views[activeView];
+  const order = ['vpn', 'locations', 'settings', 'logs'];
+  const prevName = activeView;
+  const prev = views[prevName];
   const next = gateView(views[name] ? name : 'vpn');
-  if (prev && prev.onLeave && activeView !== next) prev.onLeave();
+  if (prev && prev.onLeave && prevName !== next) prev.onLeave();
   activeView = next;
   const vp = document.getElementById('viewport');
-  vp.replaceChildren(views[activeView].root);
+  const nextRoot = views[activeView].root;
+  vp.replaceChildren(nextRoot);
   if (views[activeView].onEnter) views[activeView].onEnter();
   views[activeView].update();
   updateTopbar();
+
+  // Directional slide+fade transition between tabs (GPU-only WAAPI,
+  // interruptible, skipped on boot, keyboard shortcuts, and reduced motion).
+  const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (hasMountedView && prevName !== next && !navFromKeyboard && !reduced && typeof nextRoot.animate === 'function') {
+    const fromIdx = order.indexOf(prevName);
+    const toIdx = order.indexOf(next);
+    const rtl = document.documentElement.dir === 'rtl' ? -1 : 1;
+    const dir = toIdx > fromIdx ? 1 : -1;
+    nextRoot.animate(
+      [
+        { opacity: 0.01, transform: `translate3d(${dir * rtl * 18}px, 0, 0)` },
+        { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+      ],
+      { duration: 220, easing: 'cubic-bezier(0.23, 1, 0.32, 1)', fill: 'none' },
+    );
+  }
+  navFromKeyboard = false;
+  hasMountedView = true;
 }
 
 function navigate(name) {
@@ -1855,7 +1895,10 @@ function boot() {
 
   document.getElementById('navTabs').addEventListener('click', (e) => {
     const b = e.target.closest('.tab');
-    if (b) navigate(b.dataset.view);
+    if (b) {
+      haptic();
+      navigate(b.dataset.view);
+    }
   });
   document.getElementById('brandBtn').addEventListener('click', () => navigate('vpn'));
   document.getElementById('cmdBtn').addEventListener('click', openCommandModal);
@@ -1872,6 +1915,7 @@ function boot() {
       const target = e.target;
       if (target instanceof Element && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
       e.preventDefault();
+      navFromKeyboard = true;
       navigate(['vpn', 'locations', 'settings', 'logs'][Number(e.key) - 1]);
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
       e.preventDefault();

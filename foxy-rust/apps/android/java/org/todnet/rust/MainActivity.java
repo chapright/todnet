@@ -74,6 +74,16 @@ public class MainActivity extends Activity {
             startService(new Intent(MainActivity.this, TodnetVpnService.class));
             return true;
         }
+
+        @JavascriptInterface
+        public void haptic() {
+            runOnUiThread(() -> {
+                if (webView != null) {
+                    webView.performHapticFeedback(
+                            android.view.HapticFeedbackConstants.CLOCK_TICK);
+                }
+            });
+        }
     }
 
     @Override
