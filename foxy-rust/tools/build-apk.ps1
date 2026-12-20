@@ -120,18 +120,18 @@ $Manifest = @"
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
-    <application android:label="Todnet"
-        android:hasCode="false"
+    <application android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
         android:extractNativeLibs="true"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@android:style/Theme.Material.NoActionBar">
-        <activity android:name="android.app.NativeActivity"
+        <activity android:name=".MainActivity"
             android:exported="true"
             android:configChanges="orientation|keyboardHidden|screenSize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <meta-data android:name="android.app.lib_name" android:value="todnet_android" />
         </activity>
     </application>
 </manifest>
@@ -142,11 +142,30 @@ $Apk = Join-Path $Dist "TodnetRust-$Version-android-$Abi.apk"
 $Unsigned = Join-Path $Dist "TodnetRust-$Version-android-$Abi-unsigned.apk"
 if (Test-Path $Unsigned) { Remove-Item $Unsigned -Force }
 
+Write-Host "Compiling resources..." -ForegroundColor Cyan
+$AndroidJar = Join-Path $env:ANDROID_HOME "platforms\android-34\android.jar"
+$ResZip = Join-Path $Stage "res.zip"
+& $aapt2 compile --dir (Join-Path $Root "apps\android\res") -o $ResZip
+if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed" }
+
+Write-Host "Compiling the Java host activity..." -ForegroundColor Cyan
+if (-not (Get-Command javac -ErrorAction SilentlyContinue)) { throw "javac not found on PATH. Install JDK 17+." }
+$ClassesDir = Join-Path $Stage "classes"
+New-Item -ItemType Directory -Force -Path $ClassesDir | Out-Null
+& javac -cp $AndroidJar -d $ClassesDir (Join-Path $Root "apps\android\java\org\todnet\rust\MainActivity.java")
+if ($LASTEXITCODE -ne 0) { throw "javac failed" }
+$DexDir = Join-Path $Stage "dex"
+New-Item -ItemType Directory -Force -Path $DexDir | Out-Null
+$ClassFiles = Get-ChildItem $ClassesDir -Recurse -Filter *.class | ForEach-Object { $_.FullName }
+& (Join-Path $BT "d8.bat") --lib $AndroidJar --output $DexDir $ClassFiles
+if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
+if (-not (Test-Path (Join-Path $DexDir "classes.dex"))) { throw "d8 produced no classes.dex" }
+
 Write-Host "Linking APK..." -ForegroundColor Cyan
 $LibDir = Join-Path $Stage "lib\$Abi"
 New-Item -ItemType Directory -Force -Path $LibDir | Out-Null
 Copy-Item $SoSrc (Join-Path $LibDir "libtodnet_android.so") -Force
-& $aapt2 link -o $Unsigned -I (Join-Path $env:ANDROID_HOME "platforms\android-34\android.jar") --manifest (Join-Path $Stage "AndroidManifest.xml") --java (Join-Path $Stage "gen") --min-sdk-version 26 --target-sdk-version 34
+& $aapt2 link -o $Unsigned -I $AndroidJar --manifest (Join-Path $Stage "AndroidManifest.xml") --java (Join-Path $Stage "gen") --min-sdk-version 26 --target-sdk-version 34 $ResZip
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 Write-Host "Adding native lib..." -ForegroundColor Cyan
@@ -159,6 +178,16 @@ $in = [System.IO.File]::OpenRead($SoSrc)
 $in.CopyTo($out)
 $in.Dispose()
 $out.Dispose()
+$zip.Dispose()
+
+Write-Host "Adding Java host dex..." -ForegroundColor Cyan
+$zip = [System.IO.Compression.ZipFile]::Open($Unsigned, [System.IO.Compression.ZipArchiveMode]::Update)
+$dexEntry = $zip.CreateEntry("classes.dex", [System.IO.Compression.CompressionLevel]::Optimal)
+$dexOut = $dexEntry.Open()
+$dexIn = [System.IO.File]::OpenRead((Join-Path $DexDir "classes.dex"))
+$dexIn.CopyTo($dexOut)
+$dexIn.Dispose()
+$dexOut.Dispose()
 $zip.Dispose()
 
 Write-Host "Aligning..." -ForegroundColor Cyan

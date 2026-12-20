@@ -73,9 +73,9 @@ Windows (app-private files on Android); a legacy plaintext token in
   the adapter comes up.
 - English + Persian, full RTL, custom title bar, tray, autostart.
 - Desktop (Windows): `Todnet.exe` (zip + optional Inno Setup installer).
-- Android: `TodnetRust-<ver>-android-arm64-v8a.apk` — a NativeActivity with
-  no Kotlin/Java host code. It starts the same control server and opens
-  the UI in the device browser (see limitations).
+- Android: `TodnetRust-<ver>-android-arm64-v8a.apk` — a standalone app: a
+  small Java host activity embeds the UI in a WebView while the Rust
+  library runs the same control server in-process via JNI (see limitations).
 
 ## Honest limitations
 
@@ -182,9 +182,10 @@ result with `apksigner verify` and `zipalign -c`.
 Output: `dist/TodnetRust-1.0.0-android-arm64-v8a.apk`. `versionCode` is derived
 from the manifest version (1.0.0 → 1000), so it increments with each release.
 
-On the device the app starts the proxies + control server and opens the UI
-in the default browser (`http://127.0.0.1:<port>/?native=1`). The APK has
-no Kotlin/Java code (`android:hasCode="false"`); everything is Rust.
+On the device the app starts the proxies + control server in-process and
+loads the UI in its own WebView (`http://127.0.0.1:<port>/?native=1`). The
+only Java code is the thin host activity in `apps/android/java/` (WebView,
+lifecycle, icon); all networking and UI logic remains Rust/JS.
 
 `tools/build-apk.ps1` installs nothing itself; it expects `ANDROID_HOME`
 (SDK + NDK) and a JDK on PATH.
