@@ -402,6 +402,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(handle_settings_get).post(handle_settings_post),
         )
         .route("/api/locations", get(handle_locations))
+        .route("/api/processes", get(handle_processes))
         .route("/api/logs", get(handle_logs))
         .route("/api/diagnostics", get(handle_diagnostics))
         .route("/api/metrics", get(handle_metrics))
@@ -1276,6 +1277,7 @@ async fn connect_impl(s: Arc<AppState>, req: ConnectReq) -> Result<(), (StatusCo
         kill_switch: settings.kill_switch,
         set_system_proxy: settings.set_system_proxy,
         bypass_domains: settings.bypass_domains.clone(),
+        bypass_processes: settings.bypass_processes.clone(),
         tun_mode: req.tun_mode.unwrap_or(settings.tun_mode),
         doh_endpoint: settings.doh_endpoint.clone(),
         quota_left_hint,
@@ -1589,6 +1591,13 @@ async fn handle_settings_post(
         }
     }
 
+    // Per-app bypass applies to the next flow without a reconnect: unlike
+    // domain pins (OS routes), the decision is made per flow in userspace.
+    if s.settings.get().bypass_processes != previous.bypass_processes {
+        s.engine
+            .set_bypass_processes(&s.settings.get().bypass_processes);
+    }
+
     foxy_core::log::set_verbose(s.settings.get().verbose_logs);
     if !file_changed && s.settings.get().verbose_logs != previous.verbose_logs {
         foxy_core::log::info_at(
@@ -1655,6 +1664,12 @@ fn apply_patch(next: &mut Settings, patch: &serde_json::Map<String, serde_json::
             .filter_map(|v| v.as_str().map(|s| s.to_string()))
             .collect();
     }
+    if let Some(arr) = patch.get("bypassProcesses").and_then(|v| v.as_array()) {
+        next.bypass_processes = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect();
+    }
     if let Some(v) = get_bool("launchAtStartup") {
         next.launch_at_startup = v;
     }
@@ -1685,6 +1700,110 @@ fn apply_patch(next: &mut Settings, patch: &serde_json::Map<String, serde_json::
 struct LocationsQuery {
     #[serde(default)]
     refresh: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ProcessInfo {
+    /// Exe basename, for display.
+    name: String,
+    /// Full exe path. This is what `bypassProcesses` stores.
+    path: String,
+    pid: u32,
+    /// Instances of this exe currently running.
+    count: u32,
+}
+
+async fn handle_processes() -> Response {
+    // ToolHelp enumeration plus a path lookup per PID can take tens of
+    // milliseconds; keep it off the async workers.
+    let processes = tokio::task::spawn_blocking(list_running_exes)
+        .await
+        .unwrap_or_default();
+    api_json(processes)
+}
+
+/// Running processes grouped by exe path, sorted by exe name. Todnet
+/// itself is excluded: it can never be bypassed (see `SharedProcessBypass`).
+fn list_running_exes() -> Vec<ProcessInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        list_running_exes_windows()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn list_running_exes_windows() -> Vec<ProcessInfo> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let own = std::env::current_exe()
+        .map(|p| p.to_string_lossy().replace('/', "\\").to_lowercase())
+        .unwrap_or_default();
+    let exe_path = |pid: u32| -> Option<String> {
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = vec![0u16; 1024];
+            let mut len = buf.len() as u32;
+            let result = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_FORMAT(0),
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .ok()
+            .map(|_| String::from_utf16_lossy(&buf[..len as usize]));
+            let _ = CloseHandle(handle);
+            result
+        }
+    };
+
+    let mut grouped: HashMap<String, ProcessInfo> = HashMap::new();
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return Vec::new();
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut has = Process32FirstW(snapshot, &mut entry).is_ok();
+        while has {
+            let pid = entry.th32ProcessID;
+            if pid > 4 {
+                if let Some(path) = exe_path(pid) {
+                    let key = path.replace('/', "\\").to_lowercase();
+                    if key != own {
+                        let name = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
+                        grouped
+                            .entry(key)
+                            .and_modify(|info| info.count += 1)
+                            .or_insert(ProcessInfo {
+                                name,
+                                path,
+                                pid,
+                                count: 1,
+                            });
+                    }
+                }
+            }
+            has = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    let mut out: Vec<ProcessInfo> = grouped.into_values().collect();
+    out.sort_by_key(|info| info.name.to_lowercase());
+    out
 }
 
 async fn handle_locations(

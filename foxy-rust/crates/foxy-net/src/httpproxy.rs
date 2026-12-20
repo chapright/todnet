@@ -168,6 +168,11 @@ async fn handle_client(
     );
     let started = std::time::Instant::now();
     let _ = socket.set_nodelay(true);
+    // Attribute while the accepted socket (and its owner-PID row) exists.
+    let client_exe = match (socket.local_addr(), socket.peer_addr()) {
+        (Ok(local), Ok(peer)) => dialer.exe_for_tuple(local, peer),
+        _ => None,
+    };
     let mut reader = BufReader::new(socket);
 
     let head = match tokio::time::timeout(HEADER_TIMEOUT, read_request_head(&mut reader)).await {
@@ -258,11 +263,11 @@ async fn handle_client(
             .await?;
             return Ok(());
         }
-        return handle_connect(reader, target, flow_id, dialer, stats, started).await;
+        return handle_connect(reader, target, flow_id, dialer, stats, started, client_exe).await;
     }
 
     handle_plain_http(
-        reader, head, target, framing, flow_id, dialer, stats, started,
+        reader, head, target, framing, flow_id, dialer, stats, started, client_exe,
     )
     .await
 }
@@ -274,9 +279,13 @@ async fn handle_connect(
     dialer: Arc<Dialer>,
     stats: Arc<Stats>,
     started: std::time::Instant,
+    client_exe: Option<String>,
 ) -> std::io::Result<()> {
     let authority = target.authority;
-    let mut tunnel = match dialer.dial(authority.clone(), flow_id).await {
+    let mut tunnel = match dialer
+        .dial_for_process(authority.clone(), flow_id, client_exe)
+        .await
+    {
         Ok(tunnel) => tunnel,
         Err(error) => {
             foxy_core::log::warn_at(
@@ -327,9 +336,13 @@ async fn handle_plain_http(
     dialer: Arc<Dialer>,
     stats: Arc<Stats>,
     started: std::time::Instant,
+    client_exe: Option<String>,
 ) -> std::io::Result<()> {
     let authority = target.authority.clone();
-    let mut tunnel = match dialer.dial(authority.clone(), flow_id).await {
+    let mut tunnel = match dialer
+        .dial_for_process(authority.clone(), flow_id, client_exe)
+        .await
+    {
         Ok(tunnel) => tunnel,
         Err(error) => {
             foxy_core::log::warn_at(

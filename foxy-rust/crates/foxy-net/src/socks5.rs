@@ -152,7 +152,16 @@ async fn handle_client(
             .await;
         return Ok(());
     }
-    let mut tunnel = match dialer.dial(authority.clone(), flow_id).await {
+    // Attribute before dialing, while the client's socket (and therefore
+    // its owner-PID table row) still exists.
+    let client_exe = match (socket.local_addr(), socket.peer_addr()) {
+        (Ok(local), Ok(peer)) => dialer.exe_for_tuple(local, peer),
+        _ => None,
+    };
+    let mut tunnel = match dialer
+        .dial_for_process(authority.clone(), flow_id, client_exe)
+        .await
+    {
         Ok(t) => t,
         Err(e) => {
             foxy_core::log::warn_at(

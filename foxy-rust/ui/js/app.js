@@ -1183,6 +1183,50 @@ function buildSettingsView() {
   };
   bypassIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addBypass(); } });
 
+  // Per-app bypass: pick from the running processes. The stored value is
+  // the full exe path; the engine matches it case-insensitively per flow.
+  const procKey = (p) => String(p || '').replace(/\//g, '\\').toLowerCase();
+  const procBase = (p) => String(p || '').split(/[\\/]/).filter(Boolean).pop() || String(p || '');
+  const procChips = el('div', { class: 'chips' });
+  const procSearch = el('input', { class: 'input', type: 'search', placeholder: t('set.appSearch') });
+  const procList = el('div', { style: 'max-height:240px;overflow:auto;margin-top:6px' });
+  const procPicker = el('div', { hidden: true, style: 'margin-top:6px' }, [procSearch, procList]);
+  let procCache = [];
+  const toggleProc = (path) => {
+    const cur = [...((state.settings && state.settings.bypassProcesses) || [])];
+    const key = procKey(path);
+    const exists = cur.some((p) => procKey(p) === key);
+    save({ bypassProcesses: exists ? cur.filter((p) => procKey(p) !== key) : [...cur, path] });
+  };
+  const renderProcList = () => {
+    const q = procSearch.value.trim().toLowerCase();
+    const selected = new Set((((state.settings || {}).bypassProcesses) || []).map(procKey));
+    const rows = procCache.filter((p) => !q || p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q));
+    procList.replaceChildren(...rows.slice(0, 200).map((p) => {
+      const isSel = selected.has(procKey(p.path));
+      const toggleBtn = btn(isSel ? '✓' : '+', {
+        size: 'sm',
+        onClick: () => toggleProc(p.path),
+      });
+      toggleBtn.setAttribute('aria-label', isSel ? t('set.removeApp', { name: p.name }) : t('set.addApp', { name: p.name }));
+      return el('div', { class: 'setting-row' }, [
+        el('div', { class: 'row-main' }, [
+          el('div', { class: 'row-title', text: `${p.name}${p.count > 1 ? ` (${p.count})` : ''}` }),
+          el('div', { class: 'row-sub', text: p.path }),
+        ]),
+        toggleBtn,
+      ]);
+    }));
+  };
+  procSearch.addEventListener('input', renderProcList);
+  const toggleProcPicker = async () => {
+    procPicker.hidden = !procPicker.hidden;
+    if (procPicker.hidden) return;
+    try { procCache = await endpoints.processes(); }
+    catch (err) { toast((err && err.message) || t('set.appsFailed'), 'error'); procCache = []; }
+    renderProcList();
+  };
+
   const transportSeg = seg([['auto', t('transport.auto')], ['h2', 'HTTP/2'], ['h3', 'HTTP/3']], 'auto', t('set.transport'), (v) => save({ transport: v }));
   const socksIn = el('input', { class: 'input input-sm num', type: 'number', min: '1', max: '65535' });
   const httpIn = el('input', { class: 'input input-sm num', type: 'number', min: '1', max: '65535' });
@@ -1243,6 +1287,13 @@ function buildSettingsView() {
           btn(t('set.add'), { onClick: addBypass }),
         ]),
         bypassChips,
+        el('div', { class: 'row-sub', style: 'margin-top:12px', text: t('set.bypassApps') }),
+        el('div', { class: 'row-sub', text: t('set.bypassAppsHint') }),
+        el('div', { class: 'toolbar', style: 'margin:6px 0 0' }, [
+          btn(t('set.chooseApps'), { onClick: toggleProcPicker }),
+        ]),
+        procPicker,
+        procChips,
       ]),
       el('div', { class: 'row-sep' }),
       row(t('set.transport'), transportSeg),
@@ -1310,6 +1361,21 @@ function buildSettingsView() {
       removeBtn.setAttribute('aria-label', t('acct.remove', { email: d }));
       return el('span', { class: 'chip' }, [el('span', { text: d }), removeBtn]);
     }));
+
+    const apps = Array.isArray(cfg.bypassProcesses) ? cfg.bypassProcesses : [];
+    procChips.replaceChildren(...apps.map((p) => {
+      const removeBtn = el('button', {
+        type: 'button',
+        text: '×',
+        onClick: () => save({ bypassProcesses: apps.filter((x) => procKey(x) !== procKey(p)) }),
+      });
+      removeBtn.setAttribute('aria-label', t('set.removeApp', { name: procBase(p) }));
+      const label = el('span', { text: procBase(p) });
+      label.title = p;
+      return el('span', { class: 'chip' }, [label, removeBtn]);
+    }));
+    if (!procPicker.hidden) renderProcList();
+
     setText(verEl, `${state.version || ''} · ${state.platform || ''}`);
   };
 

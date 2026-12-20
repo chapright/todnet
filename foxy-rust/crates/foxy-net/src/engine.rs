@@ -20,6 +20,7 @@ use foxy_core::{Auth, ConnState, Location, RouteEvent, Status};
 use crate::bypass::SharedBypass;
 use crate::httpproxy::HttpProxyServer;
 use crate::masque::{dial_h2, MasqueError, MasqueSession};
+use crate::process_bypass::{ProcessResolver, SharedProcessBypass};
 use crate::socks5::SocksServer;
 use crate::stats::Stats;
 
@@ -32,6 +33,8 @@ pub type AnyStream = Box<dyn TunnelStream>;
 pub struct Dialer {
     session: Arc<Mutex<Option<Arc<MasqueSession>>>>,
     bypass: Arc<SharedBypass>,
+    process_bypass: Arc<SharedProcessBypass>,
+    resolver: Arc<ProcessResolver>,
     direct_fallback: AtomicBool,
     /// Set while a kill-switch block is active: no non-bypass flow may go
     /// direct, even if stale listeners or a late task still carry the old
@@ -47,9 +50,25 @@ impl Dialer {
         bypass: Arc<SharedBypass>,
         direct_fallback: bool,
     ) -> Self {
+        Self::with_process_bypass(
+            session,
+            bypass,
+            Arc::new(SharedProcessBypass::new(&[])),
+            direct_fallback,
+        )
+    }
+
+    pub fn with_process_bypass(
+        session: Arc<Mutex<Option<Arc<MasqueSession>>>>,
+        bypass: Arc<SharedBypass>,
+        process_bypass: Arc<SharedProcessBypass>,
+        direct_fallback: bool,
+    ) -> Self {
         Self {
             session,
             bypass,
+            process_bypass,
+            resolver: Arc::new(ProcessResolver::new()),
             direct_fallback: AtomicBool::new(direct_fallback),
             blocked: AtomicBool::new(false),
             events: Mutex::new(std::collections::VecDeque::new()),
@@ -78,6 +97,53 @@ impl Dialer {
         !self.blocked.load(Ordering::Relaxed) && self.direct_fallback_enabled()
     }
 
+    /// Replace the per-app bypass list live (settings edits take effect on
+    /// the next flow, without a reconnect).
+    pub fn set_bypass_processes(&self, paths: &[String]) {
+        self.process_bypass.rebuild(paths);
+    }
+
+    pub fn has_process_bypass(&self) -> bool {
+        !self.process_bypass.is_empty()
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        self.blocked.load(Ordering::Relaxed)
+    }
+
+    /// Owning exe path for a flow tuple, but only when the lookup can
+    /// matter (a bypass entry exists). `None` means "route normally".
+    pub fn exe_for_tuple(&self, local: SocketAddr, remote: SocketAddr) -> Option<String> {
+        if self.process_bypass.is_empty() {
+            return None;
+        }
+        self.resolver.exe_for_tuple(local, remote)
+    }
+
+    pub fn is_process_bypassed(&self, exe_path: &str) -> bool {
+        self.process_bypass.matches_exe(exe_path)
+    }
+
+    /// Direct dial for a TUN flow whose owning process is bypassed. The
+    /// caller must have pinned the destination off the tunnel first (see
+    /// tun::DestPins); direct_dial itself only resolves and connects.
+    pub async fn dial_direct_bypass(
+        &self,
+        authority: String,
+        flow_id: u64,
+        exe_path: &str,
+    ) -> Result<AnyStream, String> {
+        foxy_core::log::info_at(
+            foxy_core::log::Layer::Network,
+            format!("flow={flow_id} route=direct-process-bypass target={authority} exe={exe_path}"),
+        );
+        self.record("direct-process-bypass", flow_id, &authority, exe_path);
+        direct_dial(&authority)
+            .await
+            .map(|s| Box::new(s) as AnyStream)
+            .map_err(|e| e.to_string())
+    }
+
     fn record(&self, route: &str, flow_id: u64, target: &str, reason: &str) {
         let event = RouteEvent {
             flow_id,
@@ -103,6 +169,19 @@ impl Dialer {
     }
 
     pub async fn dial(&self, authority: String, flow_id: u64) -> Result<AnyStream, String> {
+        self.dial_for_process(authority, flow_id, None).await
+    }
+
+    /// Like `dial`, with the owning process's exe path (proxy mode, where
+    /// the accepted socket can be attributed). A bypassed process goes
+    /// direct — unless the kill switch is blocked, which wins: process
+    /// attribution is heuristic, so it must never punch through a block.
+    pub async fn dial_for_process(
+        &self,
+        authority: String,
+        flow_id: u64,
+        exe: Option<String>,
+    ) -> Result<AnyStream, String> {
         let started = std::time::Instant::now();
         if self.bypass.matches(&authority) {
             foxy_core::log::info_at(
@@ -119,6 +198,25 @@ impl Dialer {
                 .await
                 .map(|s| Box::new(s) as AnyStream)
                 .map_err(|e| e.to_string());
+        }
+        if let Some(exe_path) = exe.as_deref() {
+            if self.is_process_bypassed(exe_path) {
+                if self.blocked.load(Ordering::Relaxed) {
+                    self.record("blocked", flow_id, &authority, "kill switch active");
+                    return Err("blocked by kill switch".to_string());
+                }
+                foxy_core::log::info_at(
+                    foxy_core::log::Layer::Network,
+                    format!(
+                        "flow={flow_id} route=direct-process-bypass target={authority} exe={exe_path}"
+                    ),
+                );
+                self.record("direct-process-bypass", flow_id, &authority, exe_path);
+                return direct_dial(&authority)
+                    .await
+                    .map(|s| Box::new(s) as AnyStream)
+                    .map_err(|e| e.to_string());
+            }
         }
         let session = self.session.lock().clone();
         match session {
@@ -340,6 +438,10 @@ pub struct ConnectConfig {
     pub kill_switch: bool,
     pub set_system_proxy: bool,
     pub bypass_domains: Vec<String>,
+    /// Exe paths dialed direct instead of through the tunnel (see
+    /// `process_bypass`). Snapshotted at connect like bypass domains, but
+    /// also updatable live via `Engine::set_bypass_processes`.
+    pub bypass_processes: Vec<String>,
     pub tun_mode: bool,
     /// Optional DoH hostname override for TUN mode (empty = Mozilla default).
     pub doh_endpoint: String,
@@ -376,6 +478,7 @@ pub struct Engine {
     /// while the status still claims traffic is blocked.
     blocked_routes: Mutex<Vec<crate::tun::SuppressedRoute>>,
     bypass: Arc<SharedBypass>,
+    process_bypass: Arc<SharedProcessBypass>,
     dialer: Arc<Dialer>,
     proxy_owned: Mutex<bool>,
     sysproxy: Mutex<crate::sysproxy::SystemProxy>,
@@ -433,7 +536,13 @@ impl Engine {
         let stats = Arc::new(Stats::new());
         let session: Arc<Mutex<Option<Arc<MasqueSession>>>> = Arc::new(Mutex::new(None));
         let bypass = Arc::new(SharedBypass::new(&[]));
-        let dialer = Arc::new(Dialer::new(session.clone(), bypass.clone(), false));
+        let process_bypass = Arc::new(SharedProcessBypass::new(&[]));
+        let dialer = Arc::new(Dialer::with_process_bypass(
+            session.clone(),
+            bypass.clone(),
+            process_bypass.clone(),
+            false,
+        ));
         Self {
             status: Mutex::new(Status {
                 state: ConnState::Disconnected,
@@ -449,6 +558,7 @@ impl Engine {
             blocked_tun: Mutex::new(None),
             blocked_routes: Mutex::new(Vec::new()),
             bypass,
+            process_bypass,
             dialer,
             proxy_owned: Mutex::new(false),
             sysproxy: Mutex::new(crate::sysproxy::SystemProxy::new()),
@@ -458,6 +568,12 @@ impl Engine {
             pass_renewal: Mutex::new(None),
             quota_anchor: Mutex::new(None),
         }
+    }
+
+    /// Update the per-app bypass list live; the next flow from a listed
+    /// exe is dialed direct. Existing flows are not rerouted.
+    pub fn set_bypass_processes(&self, paths: &[String]) {
+        self.process_bypass.rebuild(paths);
     }
 
     pub fn status(&self) -> Status {
@@ -635,6 +751,7 @@ impl Engine {
             ),
         );
         self.bypass.rebuild(&cfg.bypass_domains);
+        self.process_bypass.rebuild(&cfg.bypass_processes);
         self.dialer.set_direct_fallback(cfg.direct_fallback);
         *self.last_config.lock() = None;
         *self.last_pass.lock() = None;
@@ -2191,6 +2308,7 @@ mod tests {
             socks_port: 0,
             http_port: 0,
             bypass_domains: Vec::new(),
+            bypass_processes: Vec::new(),
             doh_endpoint: String::new(),
             latencies: std::collections::HashMap::new(),
             quota_left_hint: None,

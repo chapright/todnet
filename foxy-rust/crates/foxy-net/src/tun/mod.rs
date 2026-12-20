@@ -809,6 +809,88 @@ fn noop_waker() -> std::task::Waker {
     unsafe { Waker::from_raw(raw()) }
 }
 
+/// Reference-counted `/32` pins that keep one bypassed flow's destination
+/// on the physical gateway for the flow's lifetime. Windows has no
+/// per-process routing, so a direct dial from the forwarder needs the
+/// destination itself pinned off the tunnel (the same mechanism domain
+/// bypass uses at connect time); the pin is removed when the last flow to
+/// that address ends. Side effect, documented: other apps' traffic to the
+/// same IP also leaves physically while the pin is up.
+#[cfg(target_os = "windows")]
+struct DestPins {
+    routes:
+        parking_lot::Mutex<std::collections::HashMap<std::net::Ipv4Addr, (usize, netcfg::Route)>>,
+    gateway: parking_lot::Mutex<Option<(std::net::Ipv4Addr, u32)>>,
+}
+
+#[cfg(target_os = "windows")]
+impl DestPins {
+    fn new() -> Self {
+        Self {
+            routes: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            gateway: parking_lot::Mutex::new(None),
+        }
+    }
+
+    fn gateway(&self) -> Option<(std::net::Ipv4Addr, u32)> {
+        let mut cached = self.gateway.lock();
+        if cached.is_none() {
+            if let Ok(gw) = netcfg::physical_gateway(netcfg::ADAPTER_NAME) {
+                *cached = Some(gw);
+            }
+        }
+        *cached
+    }
+
+    fn acquire(self: &Arc<Self>, ip: std::net::Ipv4Addr) -> Option<PinGuard> {
+        let mut routes = self.routes.lock();
+        if let Some((count, _)) = routes.get_mut(&ip) {
+            *count += 1;
+            return Some(PinGuard {
+                pins: self.clone(),
+                ip,
+            });
+        }
+        let (gw, gw_idx) = self.gateway()?;
+        let route = netcfg::add_host_route(ip, gw, gw_idx).ok()?;
+        routes.insert(ip, (1, route));
+        Some(PinGuard {
+            pins: self.clone(),
+            ip,
+        })
+    }
+
+    fn release(&self, ip: std::net::Ipv4Addr) {
+        let route = {
+            let mut routes = self.routes.lock();
+            match routes.get_mut(&ip) {
+                Some((count, _)) if *count > 1 => {
+                    *count -= 1;
+                    return;
+                }
+                Some(_) => routes.remove(&ip).map(|(_, route)| route),
+                None => None,
+            }
+        };
+        if let Some(route) = route {
+            route.remove();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct PinGuard {
+    pins: Arc<DestPins>,
+    ip: std::net::Ipv4Addr,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for PinGuard {
+    fn drop(&mut self) {
+        self.pins.release(self.ip);
+    }
+}
+
 /// Accepts the flows the stack terminates and hands each one to its own task.
 #[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)] // explicit shutdown / drain / closing flags
@@ -826,6 +908,7 @@ async fn forward_loop(
     // A JoinSet makes disconnect cancellation explicit: dropping the set
     // aborts the children instead of leaving resolver tunnels behind.
     let mut children = tokio::task::JoinSet::new();
+    let pins = Arc::new(DestPins::new());
     let warm_dns = dns.clone();
     children.spawn(async move { warm_dns.warm().await });
 
@@ -901,7 +984,10 @@ async fn forward_loop(
                         let dialer = dialer.clone();
                         let stats = stats.clone();
                         let dns = dns.clone();
-                        children.spawn(async move { handle_tcp(tcp, dialer, stats, dns).await; });
+                        let pins = pins.clone();
+                        children.spawn(async move {
+                            handle_tcp(tcp, dialer, stats, dns, pins).await;
+                        });
                     }
                     Ok(ipstack::IpStackStream::Udp(udp)) => {
                         let dns = dns.clone();
@@ -934,6 +1020,7 @@ async fn handle_tcp(
     dialer: Arc<Dialer>,
     stats: Arc<Stats>,
     dns: Arc<dns::DnsRelay>,
+    pins: Arc<DestPins>,
 ) {
     use std::time::Duration;
 
@@ -957,14 +1044,56 @@ async fn handle_tcp(
     );
     let authority = authority_of(dest);
     let started = std::time::Instant::now();
-    // Always through the tunnel: the destination is an IP, and a direct dial
-    // would be captured by the tunnel's own default route.
-    let upstream = match tokio::time::timeout(
-        Duration::from_secs(40),
-        dialer.dial_tunnel_flow(authority.clone(), flow_id),
-    )
-    .await
-    {
+    // Per-app bypass: attribute this flow to its owning process and, when
+    // the exe is listed, splice to a direct connection instead. The
+    // destination is pinned off the tunnel for the flow's lifetime (a
+    // direct dial would otherwise be captured by the TUN default route
+    // and loop back here). DNS above stays tunnel-relayed by design, and
+    // while the kill switch drains, this code is never reached at all.
+    let bypass_exe = if dialer.has_process_bypass() && !dialer.is_blocked() {
+        dialer
+            .exe_for_tuple(client, dest)
+            .filter(|exe| dialer.is_process_bypassed(exe))
+    } else {
+        None
+    };
+    let mut pin_guard = None;
+    let dial_result = match bypass_exe.as_deref() {
+        Some(exe) => match ip_v4(dest.ip()).and_then(|ip| pins.acquire(ip).map(|g| (g, ip))) {
+            Some((guard, _)) => {
+                pin_guard = Some(guard);
+                tokio::time::timeout(
+                    Duration::from_secs(40),
+                    dialer.dial_direct_bypass(authority.clone(), flow_id, exe),
+                )
+                .await
+            }
+            None => {
+                foxy_core::log::warn_at(
+                    foxy_core::log::Layer::Network,
+                    format!(
+                        "flow={flow_id} tun: process bypass for {exe} could not pin {authority} \
+                         off the tunnel; using the tunnel"
+                    ),
+                );
+                tokio::time::timeout(
+                    Duration::from_secs(40),
+                    dialer.dial_tunnel_flow(authority.clone(), flow_id),
+                )
+                .await
+            }
+        },
+        None => {
+            tokio::time::timeout(
+                Duration::from_secs(40),
+                dialer.dial_tunnel_flow(authority.clone(), flow_id),
+            )
+            .await
+        }
+    };
+    // Held until the splice below finishes, then dropped (unpins).
+    let _pin_guard = pin_guard;
+    let upstream = match dial_result {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             foxy_core::log::throttled_at(

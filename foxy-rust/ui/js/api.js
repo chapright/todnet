@@ -68,6 +68,7 @@ export const endpoints = {
   disconnect: () => api('/api/disconnect', { method: 'POST', timeoutMs: 30000 }),
   openURL: (url) => api('/api/open-url', { method: 'POST', body: JSON.stringify({ url }), timeoutMs: 5000 }),
   settings: (patch) => api('/api/settings', { method: 'POST', body: JSON.stringify(patch), timeoutMs: 10000 }),
+  processes: () => api('/api/processes', { timeoutMs: 15000 }),
   locations: async (force) => {
     const r = await req('/api/locations' + (force ? '?refresh=1' : ''), { timeoutMs: 20000 }, false);
     const rev = Number(r.headers.get('x-locations-revision'));

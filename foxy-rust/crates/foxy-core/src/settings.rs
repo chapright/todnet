@@ -36,6 +36,11 @@ pub struct Settings {
     pub kill_switch: bool,
     #[serde(rename = "bypassDomains")]
     pub bypass_domains: Vec<String>,
+    /// Full exe paths (normalized at match time) whose traffic is dialed
+    /// direct instead of through the tunnel. In TUN mode this is a
+    /// userspace splice decision per flow; the kill switch still wins.
+    #[serde(rename = "bypassProcesses", default)]
+    pub bypass_processes: Vec<String>,
     #[serde(rename = "launchAtStartup")]
     pub launch_at_startup: bool,
     #[serde(rename = "startMinimized")]
@@ -70,6 +75,7 @@ impl Default for Settings {
             direct_fallback: false,
             kill_switch: false,
             bypass_domains: vec![],
+            bypass_processes: vec![],
             launch_at_startup: false,
             start_minimized: false,
             verbose_logs: false,
@@ -89,6 +95,32 @@ pub struct Defaults;
 
 pub const MAX_BYPASS_DOMAINS: usize = 100;
 pub const MAX_BYPASS_DOMAIN_LEN: usize = 200;
+
+pub const MAX_BYPASS_PROCESSES: usize = 100;
+pub const MAX_BYPASS_PROCESS_LEN: usize = 520;
+
+/// Cleans the per-app bypass list (full exe paths). Matching is
+/// case-insensitive Windows-path equality, so de-dupe on the lowercased
+/// slash-normalized form but keep the first spelling for display.
+pub fn clean_bypass_processes(inp: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(inp.len().min(MAX_BYPASS_PROCESSES));
+    let mut seen = std::collections::HashSet::new();
+    for raw in inp {
+        let p = raw.trim().trim_matches('"').to_string();
+        if p.is_empty() || p.len() > MAX_BYPASS_PROCESS_LEN || p.chars().any(|c| c.is_control()) {
+            continue;
+        }
+        let key = p.replace('/', "\\").to_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(p);
+        if out.len() >= MAX_BYPASS_PROCESSES {
+            break;
+        }
+    }
+    out
+}
 
 pub fn clean_bypass_domains(inp: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(inp.len().min(MAX_BYPASS_DOMAINS));
@@ -177,6 +209,7 @@ impl Store {
                     direct_fallback: parsed.direct_fallback,
                     kill_switch: parsed.kill_switch,
                     bypass_domains: clean_bypass_domains(&parsed.bypass_domains),
+                    bypass_processes: clean_bypass_processes(&parsed.bypass_processes),
                     launch_at_startup: parsed.launch_at_startup,
                     start_minimized: parsed.start_minimized,
                     verbose_logs: parsed.verbose_logs,
@@ -245,6 +278,7 @@ impl Store {
         }
         next.doh_endpoint = clean_host(next.doh_endpoint);
         next.bypass_domains = clean_bypass_domains(&next.bypass_domains);
+        next.bypass_processes = clean_bypass_processes(&next.bypass_processes);
 
         let data = serde_json::to_string_pretty(&next)?;
         let data = format!("{data}\n");
@@ -335,6 +369,34 @@ mod tests {
         assert_eq!(settings.http_port, 8080);
         assert_eq!(settings.transport, "auto");
         assert!(store.load_error().is_none());
+    }
+
+    #[test]
+    fn bypass_processes_are_cleaned_and_survive_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = Store::with_path(path.clone());
+        let settings = Settings {
+            bypass_processes: vec![
+                "C:\\Apps\\RustDesk\\rustdesk.exe".into(),
+                "c:/apps/rustdesk/RUSTDESK.EXE".into(), // duplicate after normalization
+                "  ".into(),
+                "bad\u{0007}path.exe".into(),
+            ],
+            ..Settings::default()
+        };
+        store.save(settings).unwrap();
+        assert_eq!(
+            store.get().bypass_processes,
+            vec!["C:\\Apps\\RustDesk\\rustdesk.exe".to_string()]
+        );
+        // Reload from disk: the field must be in load()'s merge list or it
+        // silently resets to the default.
+        let reloaded = Store::with_path(path);
+        assert_eq!(
+            reloaded.get().bypass_processes,
+            vec!["C:\\Apps\\RustDesk\\rustdesk.exe".to_string()]
+        );
     }
 
     #[test]
