@@ -1177,7 +1177,11 @@ async fn handle_tcp(
     // Flows addressed to the relay IP itself on non-DNS ports (e.g.
     // Private DNS trying DoT :853 on the system resolver) can never be
     // carried â€” refuse locally instead of a doomed edge round-trip.
-    if dest.port() != 53 && ip_v4(dest.ip()) == Some(netcfg::DNS_ADDRESS) {
+    let dest_v4 = ip_v4(dest.ip());
+    if dest.port() != 53
+        && (dest_v4 == Some(netcfg::DNS_ADDRESS)
+            || dest_v4.is_some_and(|v4| v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18))
+    {
         tod_core::log::throttled_at(
             tod_core::log::Layer::Transport,
             &format!("relay-addr:{dest}"),

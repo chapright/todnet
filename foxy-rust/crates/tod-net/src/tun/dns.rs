@@ -666,10 +666,15 @@ impl DnsRelay {
         let conn = tokio::time::timeout(budget, self.connect(idx))
             .await
             .map_err(|_| {
-                PostError::Failed(format!(
-                    "{} connection setup did not answer within {budget:?}",
-                    endpoint.host
-                ))
+                // A setup that merely ran out of its phase budget says
+                // little about the endpoint: right after a session
+                // replacement the first setups race a cold edge and a
+                // shrinking lookup budget. Benching on that took both
+                // endpoints out for a minute after the tunnel was back.
+                // Treat it like contention (retry next query); only
+                // completed-setup failures (TLS/HTTP/transport on the
+                // exchange path) bench an endpoint.
+                PostError::Contended(format!("{} connection setup timed out", endpoint.host))
             })?
             .map_err(|error| {
                 // No upstream session (an engine replacement is in flight)

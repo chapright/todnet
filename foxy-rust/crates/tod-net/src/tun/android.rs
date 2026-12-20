@@ -392,7 +392,12 @@ async fn handle_tcp_android(
         );
         return;
     }
-    if dest.port() != 53 && ipv4_of(dest.ip()) == Some(std::net::Ipv4Addr::new(198, 18, 0, 2)) {
+    if dest.port() != 53
+        && ipv4_of(dest.ip()).is_some_and(|v4| {
+            v4 == std::net::Ipv4Addr::new(198, 18, 0, 2)
+                || (v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
+        })
+    {
         tod_core::log::throttled_at(
             tod_core::log::Layer::Transport,
             &format!("relay-addr:{dest}"),
