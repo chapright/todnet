@@ -122,6 +122,7 @@ $Manifest = @"
     android:versionName="$Version">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:extractNativeLibs="true"
