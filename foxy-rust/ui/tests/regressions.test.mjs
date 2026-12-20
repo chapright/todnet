@@ -250,6 +250,8 @@ test('Android CSS hides Windows-only rows from first paint and uses lighter blur
   const css = source('app.css');
   assert.match(css, /body\.is-android\s+\.win-only/);
   assert.match(css, /body\.is-android[\s\S]*backdrop-filter:\s*blur\(10px\)/);
+  assert.match(css, /body\.flag-active \.topbar::before\s*\{/);
+  assert.doesNotMatch(css, /body\.flag-active \.topbar\s*\{[^}]*backdrop-filter:/);
   assert.match(css, /-webkit-tap-highlight-color:\s*transparent/);
   assert.match(css, /overscroll-behavior:\s*contain/);
 });

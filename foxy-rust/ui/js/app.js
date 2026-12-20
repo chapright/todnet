@@ -1716,9 +1716,9 @@ function updateTopbar() {
 
   const acct = document.getElementById('acctBtn');
   const signedIn = !!(state.user && state.user.signedIn);
-  // On phone widths the full address cannot fit the bar: show the
-  // account initial (full address stays in the account menu).
-  const narrow = window.innerWidth < 480;
+  // With bottom navigation on phone widths there is room for a truncated
+  // email address in the top bar (full menu stays on tap).
+  const narrow = window.innerWidth < 360;
   const acctLabel = signedIn
     ? (narrow ? String(state.user.email || '?').charAt(0).toUpperCase()
               : (state.user.email || t('acct.title')))
