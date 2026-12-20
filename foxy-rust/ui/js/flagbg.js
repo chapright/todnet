@@ -270,10 +270,18 @@ function startLoop() {
   raf = requestAnimationFrame(frameTick);
 }
 
+let pauseUntil = 0;
+
+/// Briefly pause the waving animation during view switches so the GPU and
+/// main thread stay free for crisp 60/120fps UI transitions.
+export function pauseFlagTemporarily(ms = 240) {
+  pauseUntil = Math.max(pauseUntil, performance.now() + ms);
+}
+
 function frameTick(ts) {
   raf = 0;
   if (document.hidden || reducedMotion) return;
-  if (ts - lastFrame < FRAME_MS) {
+  if (ts < pauseUntil || ts - lastFrame < FRAME_MS) {
     raf = requestAnimationFrame(frameTick);
     return;
   }

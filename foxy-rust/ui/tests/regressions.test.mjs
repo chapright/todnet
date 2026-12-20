@@ -249,7 +249,7 @@ test('bundled Persian font is referenced for fa', () => {
 test('Android CSS hides Windows-only rows from first paint and uses lighter blur', () => {
   const css = source('app.css');
   assert.match(css, /body\.is-android\s+\.win-only/);
-  assert.match(css, /body\.is-android[\s\S]*backdrop-filter:\s*blur\(10px\)/);
+  assert.match(css, /body\.is-android[\s\S]*backdrop-filter:\s*blur\(8px\)/);
   assert.match(css, /body\.flag-active \.topbar::before\s*\{/);
   assert.doesNotMatch(css, /body\.flag-active \.topbar\s*\{[^}]*backdrop-filter:/);
   assert.match(css, /\.topbar\s*\{\s*position:\s*relative;\s*z-index:\s*30;/);

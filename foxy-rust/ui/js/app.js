@@ -1,7 +1,7 @@
 // Todnet minimal UI — lightweight, fast, zero-bloat vanilla ES module.
 
 import { endpoints } from './api.js';
-import { setFlagBackground } from './flagbg.js';
+import { setFlagBackground, pauseFlagTemporarily } from './flagbg.js';
 import {
   setLocale, getLocale, t, countryName,
   formatBytes, formatDuration, collapseCountries, preferredLocation, describeError,
@@ -1717,7 +1717,7 @@ function updateTopbar() {
   const indicator = document.getElementById('tabsIndicator');
   if (indicator) {
     const dir = document.documentElement.dir === 'rtl' ? -1 : 1;
-    indicator.style.transform = `translateX(calc(${dir * activeIdx * 100}% + ${dir * activeIdx * 2}px))`;
+    indicator.style.transform = `translateX(${dir * activeIdx * 100}%)`;
   }
   const tabs = document.querySelectorAll('#navTabs .tab');
   for (const b of tabs) {
@@ -1796,21 +1796,27 @@ function showView(name) {
   views[activeView].update();
   updateTopbar();
 
-  // Directional slide+fade transition between tabs (GPU-only WAAPI,
-  // interruptible, skipped on boot, keyboard shortcuts, and reduced motion).
+  // Crisp, zero-flash tab transition: pause the flag canvas briefly so
+  // the GPU isn't re-blurring a live 30fps canvas while switching views.
   const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (hasMountedView && prevName !== next && !navFromKeyboard && !reduced && typeof nextRoot.animate === 'function') {
+    pauseFlagTemporarily(220);
+    const isAndroid = document.body.classList.contains('is-android');
     const fromIdx = order.indexOf(prevName);
     const toIdx = order.indexOf(next);
     const rtl = document.documentElement.dir === 'rtl' ? -1 : 1;
     const dir = toIdx > fromIdx ? 1 : -1;
-    nextRoot.animate(
-      [
-        { opacity: 0.01, transform: `translate3d(${dir * rtl * 18}px, 0, 0)` },
-        { opacity: 1, transform: 'translate3d(0, 0, 0)' },
-      ],
-      { duration: 220, easing: 'cubic-bezier(0.23, 1, 0.32, 1)', fill: 'none' },
-    );
+    const frames = isAndroid
+      ? [{ opacity: 0.45 }, { opacity: 1 }]
+      : [
+          { opacity: 0.4, transform: `translate3d(${dir * rtl * 12}px, 0, 0)` },
+          { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+        ];
+    nextRoot.animate(frames, {
+      duration: isAndroid ? 150 : 180,
+      easing: 'cubic-bezier(0.23, 1, 0.32, 1)',
+      fill: 'none',
+    });
   }
   navFromKeyboard = false;
   hasMountedView = true;
