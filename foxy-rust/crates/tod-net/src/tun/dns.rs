@@ -48,7 +48,7 @@ const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(6);
 /// fell into a permanent setup loop. `exchange_uncached` shrinks the phase
 /// budget by the lookup time actually remaining, so the phases together
 /// still fit the overall lookup timeout.
-const DNS_UPSTREAM_TIMEOUT: Duration = Duration::from_millis(2500);
+const DNS_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(4);
 /// How long a failing endpoint is benched. A benched endpoint is skipped
 /// immediately instead of consuming another tunnel connection per lookup.
 const DNS_UPSTREAM_COOLDOWN: Duration = Duration::from_secs(60);
@@ -310,6 +310,7 @@ pub struct DnsRelay {
     answered: AtomicI64,
     failed: AtomicI64,
     cache_hits: AtomicI64,
+    seen_session_gen: AtomicU64,
 }
 
 impl DnsRelay {
@@ -344,6 +345,7 @@ impl DnsRelay {
             answered: AtomicI64::new(0),
             failed: AtomicI64::new(0),
             cache_hits: AtomicI64::new(0),
+            seen_session_gen: AtomicU64::new(0),
         }
     }
 
@@ -386,6 +388,15 @@ impl DnsRelay {
 
     /// Answers one query.
     pub async fn handle(&self, query: &[u8]) -> Result<Vec<u8>, String> {
+        // A replacement session invalidates everything failure-shaped from
+        // the old one: pooled connections are re-leased lazily, and
+        // benches accrued during the dead window must not outlive it.
+        let gen = self.dialer.session_generation();
+        if self.seen_session_gen.swap(gen, Ordering::Relaxed) != gen {
+            for endpoint in &self.endpoints {
+                endpoint.clear_bench();
+            }
+        }
         let n = self.queries.fetch_add(1, Ordering::Relaxed) + 1;
         let started = Instant::now();
         let label = question_label(query);

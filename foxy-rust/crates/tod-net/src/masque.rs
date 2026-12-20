@@ -505,7 +505,10 @@ pub async fn dial_h2(
             if !keepalive_alive.load(Ordering::Relaxed) {
                 break;
             }
-            match tokio::time::timeout(Duration::from_secs(10), ping_pong.ping(h2::Ping::opaque()))
+            // 25s, not 10s: mobile radios/AP roams stall longer than a
+            // desktop NIC does, and a false death here churns the whole
+            // session (DNS benches, flow resets) for nothing.
+            match tokio::time::timeout(Duration::from_secs(25), ping_pong.ping(h2::Ping::opaque()))
                 .await
             {
                 Ok(Ok(_)) => {}

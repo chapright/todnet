@@ -8,7 +8,7 @@
 //! is upstream first so in-flight CONNECTs fail immediately.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,6 +46,11 @@ pub struct Dialer {
     blocked: AtomicBool,
     /// Bounded diagnostic trail of recent route decisions.
     events: Mutex<std::collections::VecDeque<RouteEvent>>,
+    /// Bumped every time a new upstream session is published, so the DNS
+    /// relay can tell a session replacement from endpoint failures and
+    /// clear its benches instead of punishing healthy endpoints for the
+    /// replacement window.
+    session_gen: AtomicU64,
     /// Per-authority egress-timeout counts (windowed), for edge rotation.
     egress_timeouts: Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>,
     /// Invoked (outside the counter lock) when one authority keeps timing
@@ -100,7 +105,16 @@ impl Dialer {
             events: Mutex::new(std::collections::VecDeque::new()),
             egress_timeouts: Mutex::new(std::collections::HashMap::new()),
             timeout_hook: Mutex::new(None),
+            session_gen: AtomicU64::new(0),
         }
+    }
+
+    pub fn session_generation(&self) -> u64 {
+        self.session_gen.load(Ordering::Relaxed)
+    }
+
+    pub fn note_session_published(&self) {
+        self.session_gen.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn set_timeout_hook(&self, hook: TimeoutHook) {
@@ -1322,6 +1336,7 @@ impl Engine {
                 old_tun.close().await;
             }
             *self.session.lock() = Some(session.clone());
+            self.dialer.note_session_published();
             match crate::tun::start_tun(
                 self.dialer.clone(),
                 self.stats.clone(),
@@ -1401,6 +1416,7 @@ impl Engine {
                 false
             } else {
                 *self.session.lock() = Some(session.clone());
+                self.dialer.note_session_published();
                 old_socks = self.socks.lock().take();
                 *self.socks.lock() = socks.take();
                 old_http = self.http.lock().take();
@@ -1885,6 +1901,7 @@ impl Engine {
                             false
                         } else {
                             *self.session.lock() = Some(session.clone());
+                            self.dialer.note_session_published();
                             true
                         }
                     };
