@@ -171,7 +171,10 @@ body {
     ),
     radial-gradient(115% 90% at 50% 38%, transparent 58%, var(--flag-vignette) 100%);
 }
-.topbar,
+.topbar {
+  position: relative;
+  z-index: 30;
+}
 .banner,
 .viewport {
   position: relative;

@@ -251,7 +251,9 @@ function applyLang(code, { rebuild = false } = {}) {
   const prev = getLocale();
   setLocale(code || 'en');
   try { localStorage.setItem(LANG_KEY, getLocale()); } catch { /* ignore */ }
-  endpoints.trayNotice(t('common.trayTitle'), t('common.trayText')).catch(() => {});
+  if (state.platform !== 'android') {
+    endpoints.trayNotice(t('common.trayTitle'), t('common.trayText')).catch(() => {});
+  }
   updateTopbar();
   if (rebuild && prev !== getLocale()) {
     mountAllViews();
@@ -1052,7 +1054,7 @@ function buildVpnView() {
         noticeBox.className = 'notice is-error';
         const actions = [];
         if (info.code === 'tun') {
-          actions.push(btn(t('mode.proxy'), {
+          actions.push(btn(state.platform === 'android' ? t('mode.proxyAndroid') : t('mode.proxy'), {
             size: 'sm',
             onClick: async () => {
               try { await saveSetting({ tunMode: false }); }
@@ -1067,8 +1069,9 @@ function buildVpnView() {
           actions.push(btn(t('nav.locations'), { size: 'sm', onClick: () => navigate('locations') }));
           actions.push(btn(t('set.diag'), { variant: 'ghost', size: 'sm', onClick: async () => copyText(await endpoints.diagnostics(), t('set.diagCopied')) }));
         }
+        const errText = (info.code === 'tun' && state.platform === 'android') ? t('mode.vpnPerm') : info.text;
         noticeBox.replaceChildren(
-          el('div', {}, [el('div', { class: 'notice-title', text: t('state.error') }), el('div', { class: 'notice-text', text: info.text })]),
+          el('div', {}, [el('div', { class: 'notice-title', text: t('state.error') }), el('div', { class: 'notice-text', text: errText })]),
           el('div', { class: 'notice-actions' }, actions),
         );
       }
@@ -1375,9 +1378,10 @@ function buildSettingsView() {
     procChips,
   ]);
 
+  const isAndroidBoot = document.body.classList.contains('is-android') || state.platform === 'android';
   wrap.append(
     el('div', { class: 'view-head' }, [el('h1', { class: 'view-title', text: t('nav.settings') })]),
-    el('div', { class: 'section-label', text: t('set.sec.protection') }),
+    el('div', { class: 'section-label', text: isAndroidBoot ? t('set.sec.protectionAndroid') : t('set.sec.protection') }),
     el('div', { class: 'card' }, [
       row(t('set.preset'), presetSeg),
       el('div', { class: 'row-sep' }),
@@ -1396,7 +1400,7 @@ function buildSettingsView() {
       el('div', { class: 'row-sep' }),
       row(t('set.lang'), langSeg),
     ]),
-    el('div', { class: 'section-label', text: t('set.sec.advanced') }),
+    el('div', { class: 'section-label', text: isAndroidBoot ? t('set.sec.advancedAndroid') : t('set.sec.advanced') }),
     el('details', { class: 'card details-box' }, [
       el('summary', { text: `${t('set.transport')} · ${t('set.doh')} ▾` }),
       el('div', { class: 'win-only-block', style: 'padding:0 14px 14px' }, [
@@ -1578,8 +1582,9 @@ function buildLogsView() {
       const info = describeError(msg);
       summary.hidden = false;
       summary.className = 'notice is-error';
+      const tunIssueText = state.platform === 'android' ? t('mode.vpnPerm') : t('logs.tunIssue');
       summary.replaceChildren(
-        el('div', {}, [el('div', { class: 'notice-title', text: t('logs.issueTitle') }), el('div', { class: 'notice-text', text: info.code === 'tun' ? t('logs.tunIssue') : (info.code === 'quic' ? t('logs.quicIssue') : info.text) })]),
+        el('div', {}, [el('div', { class: 'notice-title', text: t('logs.issueTitle') }), el('div', { class: 'notice-text', text: info.code === 'tun' ? tunIssueText : (info.code === 'quic' ? t('logs.quicIssue') : info.text) })]),
         btn(t('set.diag'), { size: 'sm', onClick: async () => copyText(await endpoints.diagnostics(), t('set.diagCopied')) }),
       );
     } else if (warnRec) {
@@ -1814,7 +1819,9 @@ function wireNativeWindow() {
     try {
       if (localStorage.getItem(TRAY_KEY) !== '1') {
         localStorage.setItem(TRAY_KEY, '1');
-        endpoints.trayNotice(t('common.trayTitle'), t('common.trayText')).catch(() => {});
+        if (state.platform !== 'android') {
+    endpoints.trayNotice(t('common.trayTitle'), t('common.trayText')).catch(() => {});
+  }
       }
     } catch { /* ignore */ }
     endpoints.windowAction('close').catch(() => {});
@@ -1879,7 +1886,9 @@ function boot() {
   });
   window.addEventListener('resize', () => updateTopbar());
 
-  wireNativeWindow();
+  if (!document.body.classList.contains('is-android')) {
+    wireNativeWindow();
+  }
   endpoints.ready().catch(() => {});
   refreshState();
   setInterval(() => { if (!document.hidden) refreshState(); }, 1000);
