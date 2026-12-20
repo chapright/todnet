@@ -1266,6 +1266,28 @@ async fn connect_impl(s: Arc<AppState>, req: ConnectReq) -> Result<(), (StatusCo
             _ => (None, None),
         }
     };
+    // Rotation alternates for repeated egress timeouts: same country
+    // first (the flag/location choice is preserved), then by latency.
+    let chosen_cc = location
+        .as_ref()
+        .map(|l| l.country_code.clone())
+        .unwrap_or_default();
+    let mut alternate_locations: Vec<Location> = cached_locations
+        .iter()
+        .filter(|l| !l.host.is_empty())
+        .cloned()
+        .collect();
+    alternate_locations.sort_by(|a, b| {
+        let a_same = a.country_code.eq_ignore_ascii_case(&chosen_cc);
+        let b_same = b.country_code.eq_ignore_ascii_case(&chosen_cc);
+        b_same.cmp(&a_same).then_with(|| {
+            a.latency_ms
+                .unwrap_or(i64::MAX)
+                .cmp(&b.latency_ms.unwrap_or(i64::MAX))
+        })
+    });
+    alternate_locations.truncate(32);
+
     let cfg = ConnectConfig {
         auth,
         location,
@@ -1278,6 +1300,7 @@ async fn connect_impl(s: Arc<AppState>, req: ConnectReq) -> Result<(), (StatusCo
         set_system_proxy: settings.set_system_proxy,
         bypass_domains: settings.bypass_domains.clone(),
         bypass_processes: settings.bypass_processes.clone(),
+        alternate_locations,
         tun_mode: req.tun_mode.unwrap_or(settings.tun_mode),
         doh_endpoint: settings.doh_endpoint.clone(),
         quota_left_hint,

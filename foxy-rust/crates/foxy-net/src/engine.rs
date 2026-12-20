@@ -28,6 +28,10 @@ pub trait TunnelStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + S
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> TunnelStream for T {}
 pub type AnyStream = Box<dyn TunnelStream>;
 
+/// Invoked with the authority when repeated egress timeouts trigger an
+/// edge rotation (see `Dialer::note_egress_timeout`).
+type TimeoutHook = Arc<dyn Fn(String) + Send + Sync>;
+
 /// Dials destinations through the live MASQUE session, honouring bypass
 /// and direct-fallback. Owned by the proxy listeners.
 pub struct Dialer {
@@ -42,6 +46,28 @@ pub struct Dialer {
     blocked: AtomicBool,
     /// Bounded diagnostic trail of recent route decisions.
     events: Mutex<std::collections::VecDeque<RouteEvent>>,
+    /// Per-authority egress-timeout counts (windowed), for edge rotation.
+    egress_timeouts: Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>,
+    /// Invoked (outside the counter lock) when one authority keeps timing
+    /// out at the edge; the engine rotates the session to another edge.
+    timeout_hook: Mutex<Option<TimeoutHook>>,
+}
+
+/// How many Fastly `connection_timeout` failures to one authority within
+/// the window trigger an edge rotation, and how long that window is.
+const EGRESS_TIMEOUT_THRESHOLD: u32 = 4;
+const EGRESS_TIMEOUT_WINDOW: Duration = Duration::from_secs(600);
+
+/// True when the edge itself reported that it timed out reaching the
+/// destination (as opposed to refusing it by policy). Only these failures
+/// are rotation-worthy: a policy refusal follows us to every edge.
+fn is_egress_timeout(error: &MasqueError) -> bool {
+    match error {
+        MasqueError::ConnectRejected { body, .. } => {
+            body.to_ascii_lowercase().contains("connection_timeout")
+        }
+        _ => false,
+    }
 }
 
 impl Dialer {
@@ -72,6 +98,46 @@ impl Dialer {
             direct_fallback: AtomicBool::new(direct_fallback),
             blocked: AtomicBool::new(false),
             events: Mutex::new(std::collections::VecDeque::new()),
+            egress_timeouts: Mutex::new(std::collections::HashMap::new()),
+            timeout_hook: Mutex::new(None),
+        }
+    }
+
+    pub fn set_timeout_hook(&self, hook: TimeoutHook) {
+        *self.timeout_hook.lock() = Some(hook);
+    }
+
+    /// Count one egress timeout for `authority`; on reaching the threshold
+    /// invoke the rotation hook (once, then reset the counter).
+    fn note_egress_timeout(&self, authority: &str) {
+        let triggered = {
+            let mut map = self.egress_timeouts.lock();
+            // Opportunistically drop stale entries so the map stays small.
+            map.retain(|_, (at, _)| at.elapsed() <= EGRESS_TIMEOUT_WINDOW);
+            let now = std::time::Instant::now();
+            let entry = map.entry(authority.to_string()).or_insert((now, 0));
+            if entry.0.elapsed() > EGRESS_TIMEOUT_WINDOW {
+                *entry = (now, 0);
+            }
+            entry.0 = now;
+            entry.1 += 1;
+            if entry.1 >= EGRESS_TIMEOUT_THRESHOLD {
+                entry.1 = 0;
+                true
+            } else {
+                false
+            }
+        };
+        if triggered {
+            if let Some(hook) = self.timeout_hook.lock().clone() {
+                hook(authority.to_string());
+            }
+        }
+    }
+
+    fn note_connect_error(&self, authority: &str, error: &MasqueError) {
+        if is_egress_timeout(error) {
+            self.note_egress_timeout(authority);
         }
     }
 
@@ -233,6 +299,7 @@ impl Dialer {
                     Ok(Box::new(t) as AnyStream)
                 }
                 Err(e) => {
+                    self.note_connect_error(&authority, &e);
                     if self.can_fallback() && should_fallback(&e) {
                         foxy_core::log::warn_at(
                             foxy_core::log::Layer::Session,
@@ -312,6 +379,7 @@ impl Dialer {
                     Box::new(t) as AnyStream
                 })
                 .map_err(|e| {
+                    self.note_connect_error(&authority, &e);
                     self.record("failed", flow_id, &authority, &e.to_string());
                     e.to_string()
                 }),
@@ -442,6 +510,12 @@ pub struct ConnectConfig {
     /// `process_bypass`). Snapshotted at connect like bypass domains, but
     /// also updatable live via `Engine::set_bypass_processes`.
     pub bypass_processes: Vec<String>,
+    /// Alternate edges for egress-timeout rotation: same-country hosts
+    /// first (by latency), then the rest. The engine rotates the live
+    /// session onto the next alternate after repeated Fastly
+    /// `connection_timeout` failures to one destination, instead of
+    /// retrying a dead egress path forever.
+    pub alternate_locations: Vec<Location>,
     pub tun_mode: bool,
     /// Optional DoH hostname override for TUN mode (empty = Mozilla default).
     pub doh_endpoint: String,
@@ -486,6 +560,9 @@ pub struct Engine {
     /// sessions after a few minutes, so the engine has to be able to open a
     /// replacement without asking the user to connect again.
     last_config: Mutex<Option<ConnectConfig>>,
+    /// Edge to use for the next rebuild, set by egress-timeout rotation.
+    next_rebuild_location: Mutex<Option<Location>>,
+    last_rotation: Mutex<Option<std::time::Instant>>,
     /// Replacements whose new session died almost immediately. Reset by any
     /// session that lives for longer than [`RAPID_DEATH_WINDOW`] so a single
     /// unlucky reconnect cannot exhaust the budget.
@@ -529,7 +606,57 @@ const MAX_RAPID_DEATHS: u32 = 3;
 
 impl Engine {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self::new_inner())
+        let engine = Arc::new(Self::new_inner());
+        let weak = Arc::downgrade(&engine);
+        engine.dialer.set_timeout_hook(Arc::new(move |authority| {
+            if let Some(engine) = weak.upgrade() {
+                engine.request_edge_rotation(authority);
+            }
+        }));
+        engine
+    }
+
+    /// Rotate the live session onto a different edge after repeated
+    /// egress timeouts to one destination (e.g. a PoP whose upstream
+    /// cannot reach that host). Same-country alternates come first;
+    /// rotations are rate-limited so a single dead destination cannot
+    /// flap the whole tunnel.
+    fn request_edge_rotation(self: &Arc<Self>, authority: String) {
+        let alternate = {
+            let Some(cfg) = self.last_config.lock().clone() else {
+                return;
+            };
+            pick_alternate(&cfg)
+        };
+        let Some(alternate) = alternate else {
+            foxy_core::log::warn_at(
+                foxy_core::log::Layer::Session,
+                format!(
+                    "egress to {authority} keeps timing out and no alternate edge is available; staying on the current edge"
+                ),
+            );
+            return;
+        };
+        {
+            let mut last = self.last_rotation.lock();
+            if let Some(at) = *last {
+                if at.elapsed() < Duration::from_secs(600) {
+                    return;
+                }
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        foxy_core::log::warn_at(
+            foxy_core::log::Layer::Session,
+            format!(
+                "egress to {authority} keeps timing out; rotating the upstream session to {} ({})",
+                alternate.host, alternate.country_name
+            ),
+        );
+        *self.next_rebuild_location.lock() = Some(alternate);
+        if let Some(session) = self.session.lock().clone() {
+            session.close();
+        }
     }
 
     fn new_inner() -> Self {
@@ -563,6 +690,8 @@ impl Engine {
             proxy_owned: Mutex::new(false),
             sysproxy: Mutex::new(crate::sysproxy::SystemProxy::new()),
             last_config: Mutex::new(None),
+            next_rebuild_location: Mutex::new(None),
+            last_rotation: Mutex::new(None),
             rapid_deaths: AtomicU32::new(0),
             last_pass: Mutex::new(None),
             pass_renewal: Mutex::new(None),
@@ -1593,6 +1722,24 @@ impl Engine {
         if location.host.is_empty() {
             return false;
         }
+        // Egress-timeout rotation: this rebuild goes to a different edge.
+        // Persist it as the live location so later rebuilds stay there.
+        let location = match self.next_rebuild_location.lock().take() {
+            Some(alternate) => {
+                let mut stored = self.last_config.lock();
+                if let Some(stored_cfg) = stored.as_mut() {
+                    // Move the just-rotated-away host to the back of the
+                    // alternates so a further rotation tries a third edge.
+                    if let Some(previous) = stored_cfg.location.replace(alternate.clone()) {
+                        if previous.host != alternate.host {
+                            stored_cfg.alternate_locations.push(previous);
+                        }
+                    }
+                }
+                alternate
+            }
+            None => location,
+        };
 
         // Re-use the pass of the live connection while it still has time
         // left. The pass is valid for about ten minutes and the edge closes
@@ -1655,6 +1802,7 @@ impl Engine {
                         self.anchor_quota(foxy_core::parse_quota(&pass.quota_left), None);
                     let applied = self.update_status_if_gen(gen, |status| {
                         status.state = ConnState::Connected;
+                        status.location = Some(location.clone());
                         status.error = None;
                         status.expires_at = Some(pass.expires_at().to_rfc3339());
                         status.quota_max = Some(foxy_core::parse_quota(&pass.quota_max));
@@ -2158,6 +2306,20 @@ fn map_guardian_err(e: guardian::GuardianError) -> String {
     }
 }
 
+/// Next rotation target: the first alternate in a different host than the
+/// live location. Alternates arrive pre-sorted (same country first).
+fn pick_alternate(cfg: &ConnectConfig) -> Option<Location> {
+    let current_host = cfg
+        .location
+        .as_ref()
+        .map(|l| l.host.clone())
+        .unwrap_or_default();
+    cfg.alternate_locations
+        .iter()
+        .find(|l| !l.host.is_empty() && l.host != current_host)
+        .cloned()
+}
+
 fn pick_location(
     countries: &[serverlist::Country],
     latencies: &std::collections::HashMap<String, i64>,
@@ -2309,11 +2471,74 @@ mod tests {
             http_port: 0,
             bypass_domains: Vec::new(),
             bypass_processes: Vec::new(),
+            alternate_locations: Vec::new(),
             doh_endpoint: String::new(),
             latencies: std::collections::HashMap::new(),
             quota_left_hint: None,
             quota_hint_at: None,
         }
+    }
+
+    fn test_location(host: &str, country_code: &str) -> Location {
+        Location {
+            country_name: country_code.to_string(),
+            country_code: country_code.to_string(),
+            city_name: String::new(),
+            city_code: String::new(),
+            host: host.to_string(),
+            latency_ms: None,
+        }
+    }
+
+    #[test]
+    fn only_edge_timeouts_count_toward_rotation() {
+        let timeout = MasqueError::ConnectRejected {
+            status: 502,
+            body: "I/O timeout (Fastly; error=connection_timeout)".into(),
+        };
+        let prohibited = MasqueError::ConnectRejected {
+            status: 502,
+            body: "Destination IP Prohibited".into(),
+        };
+        assert!(is_egress_timeout(&timeout));
+        assert!(!is_egress_timeout(&prohibited));
+        assert!(!is_egress_timeout(&MasqueError::NoSession));
+
+        // The hook fires exactly once, on the threshold-th failure.
+        let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let session: Arc<Mutex<Option<Arc<MasqueSession>>>> = Arc::new(Mutex::new(None));
+        let dialer = Dialer::new(session, Arc::new(SharedBypass::new(&[])), false);
+        let counter = hits.clone();
+        dialer.set_timeout_hook(Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+        for _ in 0..(EGRESS_TIMEOUT_THRESHOLD - 1) {
+            dialer.note_connect_error("91.108.23.100:443", &timeout);
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        dialer.note_connect_error("91.108.23.100:443", &timeout);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        // Other destinations and policy refusals do not count.
+        dialer.note_connect_error("example.com:443", &timeout);
+        dialer.note_connect_error("91.108.23.100:443", &prohibited);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn pick_alternate_skips_the_live_host() {
+        let mut cfg = minimal_connect_config();
+        cfg.location = Some(test_location("osl65.example", "NO"));
+        cfg.alternate_locations = vec![
+            test_location("osl66.example", "NO"),
+            test_location("osl65.example", "NO"),
+            test_location("fra1.example", "DE"),
+        ];
+        assert_eq!(
+            pick_alternate(&cfg).map(|l| l.host),
+            Some("osl66.example".to_string())
+        );
+        cfg.alternate_locations = vec![test_location("osl65.example", "NO")];
+        assert!(pick_alternate(&cfg).is_none());
     }
 
     #[tokio::test]

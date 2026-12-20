@@ -1241,6 +1241,8 @@ fn explain_dial_error(err: &str) -> String {
         "the VPN server refuses to route to it (its egress blocks that address)".to_string()
     } else if err.contains("Destination Port Prohibited") {
         "the VPN server does not carry that port".to_string()
+    } else if err.to_ascii_lowercase().contains("connection_timeout") {
+        "the VPN server timed out reaching that server (Todnet rotates to another edge if it keeps failing)".to_string()
     } else if err.contains("502") || err.contains("503") {
         format!("the VPN server could not reach it: {err}")
     } else if err.contains("timeout") || err.contains("deadline") {
