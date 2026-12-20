@@ -62,29 +62,25 @@ fn parked_file() -> Option<File> {
 /// for registration instead of failing the first connect.
 async fn acquire_tun_file() -> Option<File> {
     let deadline = std::time::Instant::now() + Duration::from_secs(6);
-    let mut tried_hook = false;
     loop {
         if let Some(file) = parked_file() {
             return Some(file);
         }
-        if !tried_hook {
-            let hook = ESTABLISH_HOOK.lock().clone();
-            if let Some(hook) = hook {
-                tried_hook = true;
-                // The hook runs Java Builder.establish() over JNI: keep it
-                // off the async workers.
-                if let Ok(Some(fd)) = tokio::task::spawn_blocking(move || hook()).await {
-                    if fd >= 0 {
-                        // SAFETY: fd ownership transferred via detachFd().
-                        return Some(unsafe { File::from_raw_fd(fd) });
-                    }
+        let hook = ESTABLISH_HOOK.lock().clone();
+        if let Some(hook) = hook {
+            // The hook runs Java Builder.establish() over JNI: keep it
+            // off the async workers.
+            if let Ok(Some(fd)) = tokio::task::spawn_blocking(move || hook()).await {
+                if fd >= 0 {
+                    // SAFETY: fd ownership transferred via detachFd().
+                    return Some(unsafe { File::from_raw_fd(fd) });
                 }
             }
         }
         if std::time::Instant::now() >= deadline {
             return None;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -94,14 +90,23 @@ struct AndroidDevice {
     pos: usize,
     writer: Arc<Mutex<File>>,
     reader_alive: Arc<AtomicBool>,
+    wake_wr: RawFd,
     reader_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for AndroidDevice {
     fn drop(&mut self) {
         self.reader_alive.store(false, Ordering::SeqCst);
+        if self.wake_wr >= 0 {
+            let b = [1u8];
+            unsafe { libc::write(self.wake_wr, b.as_ptr().cast(), 1) };
+        }
         if let Some(handle) = self.reader_handle.take() {
             let _ = handle.join();
+        }
+        if self.wake_wr >= 0 {
+            unsafe { libc::close(self.wake_wr) };
+            self.wake_wr = -1;
         }
     }
 }
@@ -132,27 +137,41 @@ impl AsyncRead for AndroidDevice {
 impl AsyncWrite for AndroidDevice {
     fn poll_write(
         self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let mut guard = self.writer.lock();
-        // The fd is non-blocking (reader thread shares the file status):
-        // retry briefly on a full kernel queue instead of stalling the
-        // worker indefinitely.
-        for _ in 0..200 {
+        // Never hold the writer mutex across a wait so AndroidEmitter
+        // cannot stall behind a congested TUN queue.
+        let fd = {
+            let mut guard = self.writer.lock();
             match guard.write(buf) {
                 Ok(n) => return Poll::Ready(Ok(n)),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    guard.as_raw_fd()
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(1));
+                    guard.as_raw_fd()
                 }
                 Err(e) => return Poll::Ready(Err(e)),
             }
+        };
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 5) };
+        if rc > 0 {
+            let mut guard = self.writer.lock();
+            match guard.write(buf) {
+                Ok(n) => return Poll::Ready(Ok(n)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Poll::Ready(Err(e)),
+            }
         }
-        Poll::Ready(Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "TUN write queue full",
-        )))
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -219,27 +238,85 @@ pub async fn start(
         .map_err(|e| format!("cloning the TUN fd: {e}"))?;
     let writer = Arc::new(Mutex::new(file));
 
+    // Self-pipe so Drop wakes the blocking poll() reader immediately
+    // with zero idle wakeups (saving battery on Android).
+    let mut wake_fds = [-1i32; 2];
+    if unsafe { libc::pipe(wake_fds.as_mut_ptr()) } != 0 {
+        return Err(format!(
+            "creating TUN wakeup pipe: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let wake_rd = wake_fds[0];
+    let wake_wr = wake_fds[1];
+    unsafe {
+        for fd in [wake_rd, wake_wr] {
+            let f = libc::fcntl(fd, libc::F_GETFL);
+            if f >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, f | libc::O_NONBLOCK);
+            }
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(128);
     let reader_alive = Arc::new(AtomicBool::new(true));
     let reader_alive_thread = reader_alive.clone();
     let reader_handle = std::thread::spawn(move || {
         let mut reader = reader_file;
+        let tun_fd = reader.as_raw_fd();
         let mut buf = vec![0u8; 65535];
+        let mut pfds = [
+            libc::pollfd {
+                fd: tun_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_rd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
         while reader_alive_thread.load(Ordering::SeqCst) {
-            match reader.read(&mut buf) {
-                Ok(0) => std::thread::sleep(Duration::from_millis(2)),
-                Ok(n) => {
-                    if tx.blocking_send(buf[..n].to_vec()).is_err() {
-                        break;
+            pfds[0].revents = 0;
+            pfds[1].revents = 0;
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if (pfds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
+                break;
+            }
+            if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                break;
+            }
+            if (pfds[0].revents & libc::POLLIN) == 0 {
+                continue;
+            }
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                            unsafe { libc::close(wake_rd) };
+                            return;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        unsafe { libc::close(wake_rd) };
+                        return;
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(_) => break,
             }
         }
+        unsafe { libc::close(wake_rd) };
     });
 
     let device = AndroidDevice {
@@ -248,6 +325,7 @@ pub async fn start(
         pos: 0,
         writer: writer.clone(),
         reader_alive,
+        wake_wr,
         reader_handle: Some(reader_handle),
     };
     let emitter = Arc::new(AndroidEmitter {

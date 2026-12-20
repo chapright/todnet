@@ -1,7 +1,13 @@
 package org.todnet.rust;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.net.VpnService;
+import android.os.Build;
 import android.os.ParcelFileDescriptor;
 
 /**
@@ -20,11 +26,69 @@ public class TodnetVpnService extends VpnService {
         }
     }
 
+    public static final String CHANNEL_ID = "vpn_status";
+    public static final int NOTIFICATION_ID = 1;
+    public static final String ACTION_STOP_FOREGROUND = "org.todnet.rust.STOP_FOREGROUND";
+
     private ParcelFileDescriptor tunnel;
+    private volatile boolean isForeground = false;
 
     private native void nativeProvideTunFd(int fd);
     private native void nativeRegisterService();
     private native void nativeTunnelRevoked();
+
+    private void ensureChannel() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) {
+            NotificationChannel ch = new NotificationChannel(
+                    CHANNEL_ID, "VPN status", NotificationManager.IMPORTANCE_LOW);
+            ch.setShowBadge(false);
+            nm.createNotificationChannel(ch);
+        }
+    }
+
+    private Notification buildNotification(String text) {
+        Intent open = new Intent(this, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent pi = PendingIntent.getActivity(
+                this, 0, open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        int iconRes = getResources().getIdentifier(
+                "ic_vpn_notification", "drawable", getPackageName());
+        if (iconRes == 0) {
+            iconRes = android.R.drawable.ic_lock_lock;
+        }
+        return new Notification.Builder(this, CHANNEL_ID)
+                .setContentTitle("Todnet connected")
+                .setContentText(text != null && !text.isEmpty() ? text : "Protected")
+                .setSmallIcon(iconRes)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(pi)
+                .build();
+    }
+
+    private void promoteForeground(String text) {
+        ensureChannel();
+        Notification n = buildNotification(text);
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                startForeground(NOTIFICATION_ID, n);
+            }
+            isForeground = true;
+        } catch (Exception ignored) {
+            // Permission or OS restriction: fall back silently.
+        }
+    }
+
+    private void demoteForeground() {
+        if (isForeground) {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            isForeground = false;
+        }
+    }
 
     /** Establishes a fresh tunnel fd and returns it detached (-1 on failure). */
     public synchronized int establishTunnel() {
@@ -37,15 +101,18 @@ public class TodnetVpnService extends VpnService {
         }
         Builder builder = new Builder();
         builder.setSession("Todnet");
+        builder.setBlocking(false);
+        if (Build.VERSION.SDK_INT >= 29) {
+            builder.setMetered(false);
+        }
         // Persistent system notification while the tunnel is up (the
         // status-bar VPN key plus an entry in the shade; tapping it
         // reopens the app).
         try {
             Intent open = new Intent(this, MainActivity.class);
-            android.app.PendingIntent pi = android.app.PendingIntent.getActivity(
+            PendingIntent pi = PendingIntent.getActivity(
                     this, 0, open,
-                    android.app.PendingIntent.FLAG_UPDATE_CURRENT
-                            | android.app.PendingIntent.FLAG_IMMUTABLE);
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
             builder.setConfigureIntent(pi);
         } catch (Exception ignored) {
         }
@@ -65,6 +132,7 @@ public class TodnetVpnService extends VpnService {
         if (tunnel == null) {
             return -1;
         }
+        promoteForeground("Protected");
         return tunnel.detachFd();
     }
 
@@ -86,19 +154,23 @@ public class TodnetVpnService extends VpnService {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        // Registration happens in onCreate; starting again is a no-op.
+        if (intent != null && ACTION_STOP_FOREGROUND.equals(intent.getAction())) {
+            demoteForeground();
+        }
         return START_NOT_STICKY;
     }
 
     @Override
     public void onRevoke() {
         nativeTunnelRevoked();
+        demoteForeground();
         closeTunnel();
         stopSelf();
     }
 
     @Override
     public void onDestroy() {
+        demoteForeground();
         closeTunnel();
         super.onDestroy();
     }

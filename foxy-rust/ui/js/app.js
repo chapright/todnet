@@ -243,6 +243,8 @@ function applyTheme(mode) {
   if (mode === 'light' || mode === 'dark') root.setAttribute('data-theme', mode);
   else root.removeAttribute('data-theme');
   try { localStorage.setItem(THEME_KEY, mode || 'system'); } catch { /* ignore */ }
+  const isLight = mode === 'light' || (mode !== 'dark' && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+  try { window.TodnetAndroid?.setLightSystemBars?.(isLight); } catch { /* ignore */ }
 }
 
 function applyLang(code, { rebuild = false } = {}) {
@@ -377,14 +379,39 @@ function updateRate(st) {
 }
 
 let connectInFlight = false;
+let pendingConnectAfterPerm = false;
+
+window.__todnetOnVpnPermission = (granted) => {
+  if (granted && pendingConnectAfterPerm) {
+    pendingConnectAfterPerm = false;
+    doConnect();
+  } else {
+    pendingConnectAfterPerm = false;
+  }
+};
+
+window.__todnetHandleBack = () => {
+  if (modalStack.length) {
+    modalStack[modalStack.length - 1].close();
+    return true;
+  }
+  return false;
+};
 
 async function doConnect() {
   // Synchronous busy flag: the CTA only disables itself on the next poll,
   // so a double-click within that window would otherwise post two
   // connects (and stack two TUN dialogs on the admin path).
   if (connectInFlight) return;
-  connectInFlight = true;
   const cfg = state.settings || {};
+  // On Android, ask for VPN permission on demand when starting TUN.
+  if (cfg.tunMode && window.TodnetAndroid && typeof window.TodnetAndroid.ensureVpnPermission === 'function') {
+    if (!window.TodnetAndroid.ensureVpnPermission()) {
+      pendingConnectAfterPerm = true;
+      return;
+    }
+  }
+  connectInFlight = true;
   try {
     await endpoints.connect({
       tunMode: !!cfg.tunMode,
@@ -458,27 +485,32 @@ function toggleFav(cc) {
 }
 
 function openTunDialog() {
+  const isAndroid = state.platform === 'android';
+  const proxyLabel = isAndroid ? t('mode.proxyAndroid') : t('mode.proxy');
+  const actions = [
+    btn(proxyLabel, {
+      onClick: async () => {
+        close();
+        try { await saveSetting({ tunMode: false }); }
+        catch (e) { toast(e.message || t('set.saveFailed'), 'error'); return; }
+        doConnect();
+      },
+    }),
+  ];
+  if (!isAndroid) {
+    actions.push(btn(t('mode.elevate'), {
+      variant: 'primary',
+      onClick: async () => {
+        close();
+        try { await endpoints.elevate(); } catch (e) { toast(e.message || t('set.saveFailed'), 'error'); }
+      },
+    }));
+  }
   const body = el('div', { class: 'form-stack' }, [
-    el('p', { class: 'row-sub', text: t('err.tun') }),
-    el('div', { class: 'notice-actions', style: 'justify-content:flex-end' }, [
-      btn(t('mode.proxy'), {
-        onClick: async () => {
-          close();
-          try { await saveSetting({ tunMode: false }); }
-          catch (e) { toast(e.message || t('set.saveFailed'), 'error'); return; }
-          doConnect();
-        },
-      }),
-      btn(t('mode.elevate'), {
-        variant: 'primary',
-        onClick: async () => {
-          close();
-          try { await endpoints.elevate(); } catch (e) { toast(e.message || t('set.saveFailed'), 'error'); }
-        },
-      }),
-    ]),
+    el('p', { class: 'row-sub', text: isAndroid ? t('mode.vpnPerm') : t('err.tun') }),
+    el('div', { class: 'notice-actions', style: 'justify-content:flex-end' }, actions),
   ]);
-  const close = openModal({ title: t('mode.elevate'), body });
+  const close = openModal({ title: isAndroid ? t('mode.tun') : t('mode.elevate'), body });
 }
 
 /* ---------------- auth, account & quick modals ---------------- */
@@ -486,12 +518,27 @@ function openTunDialog() {
 function openLoginModal({ add = false } = {}) {
   const emailIn = el('input', { class: 'input', type: 'email', placeholder: 'name@example.com', autocomplete: 'username' });
   const pwIn = el('input', { class: 'input', type: 'password', placeholder: '••••••••', autocomplete: 'current-password' });
+  const pwToggle = el('button', {
+    class: 'pw-toggle',
+    type: 'button',
+    text: t('acct.showPw'),
+    'aria-pressed': 'false',
+    onClick: () => {
+      const show = pwIn.type === 'password';
+      pwIn.type = show ? 'text' : 'password';
+      pwToggle.textContent = show ? t('acct.hidePw') : t('acct.showPw');
+      pwToggle.setAttribute('aria-pressed', String(show));
+    },
+  });
   const errEl = el('div', { class: 'err-text', hidden: true });
   const submitBtn = btn(t('acct.submit'), { variant: 'primary', type: 'submit', cls: 'cta is-primary' });
 
   const form = el('form', { class: 'form-stack' }, [
     el('label', {}, [el('span', { class: 'field-label', text: t('acct.email') }), emailIn]),
-    el('label', {}, [el('span', { class: 'field-label', text: t('acct.password') }), pwIn]),
+    el('label', {}, [
+      el('span', { class: 'field-label', text: t('acct.password') }),
+      el('div', { class: 'input-wrap' }, [pwIn, pwToggle]),
+    ]),
     errEl,
     submitBtn,
     el('div', { class: 'link-row' }, [
@@ -799,7 +846,7 @@ function buildVpnView() {
     el('p', { class: 'hero-sub', text: t('hint.signedOut') }),
     signinBtn,
     el('div', { class: 'row-sep' }),
-    el('div', { class: 'row-btn', style: 'padding-inline:0' }, [
+    el('div', { class: 'signin-foot' }, [
       el('button', { class: 'link-btn', type: 'button', text: t('acct.create'), onClick: () => endpoints.openURL('https://accounts.firefox.com/signup').catch(() => {}) }),
       langSeg,
     ]),
@@ -832,7 +879,8 @@ function buildVpnView() {
     locMeta,
   ]);
 
-  const modeSeg = seg([['proxy', t('mode.proxy')], ['tun', t('mode.tun')]], 'proxy', t('mode.label'), async (v) => {
+  const isAndroidBoot = document.body.classList.contains('is-android') || state.platform === 'android';
+  const modeSeg = seg([['proxy', isAndroidBoot ? t('mode.proxyAndroid') : t('mode.proxy')], ['tun', t('mode.tun')]], 'proxy', t('mode.label'), async (v) => {
     try { await saveSetting({ tunMode: v === 'tun' }); }
     catch {
       toast(t('set.saveFailed'), 'error');
@@ -900,8 +948,11 @@ function buildVpnView() {
 
     let hint = t('hint.disconnected');
     if (s === 'connecting') hint = t('hint.connecting', { country: locTitle });
-    else if (connected) hint = st.verifying ? t('hint.verifying') : (st.mode === 'tun' ? t('hint.tun') : t('hint.proxy'));
-    else if (err) hint = describeError(st.error || '').text;
+    else if (connected) {
+      hint = st.verifying
+        ? t('hint.verifying')
+        : (st.mode === 'tun' ? t('hint.tun') : (state.platform === 'android' ? t('hint.proxyAndroid') : t('hint.proxy')));
+    } else if (err) hint = describeError(st.error || '').text;
     setText(subEl, hint);
 
     // Exit pill
@@ -953,6 +1004,8 @@ function buildVpnView() {
     setText(locBadge, cc === 'REC' ? 'AUTO' : cc);
     setText(locName, locTitle);
     setText(locMeta, loc && loc.latencyMs ? `${loc.latencyMs}ms ›` : `${t('loc.change')} ›`);
+    const proxyBtn = modeSeg.querySelector('[data-value="proxy"]');
+    if (proxyBtn) setText(proxyBtn, state.platform === 'android' ? t('mode.proxyAndroid') : t('mode.proxy'));
     segSet(modeSeg, cfg.tunMode ? 'tun' : 'proxy');
 
     const needAdmin = state.platform !== 'android' && !!cfg.tunMode && !state.elevated;
@@ -1035,7 +1088,7 @@ function buildVpnView() {
       const rows = [
         st.transport && [t('details.protocol'), st.transport.toUpperCase()],
         st.location && [t('details.server'), st.location.host],
-        [t('details.mode'), st.mode === 'tun' ? t('mode.tun') : t('mode.proxy')],
+        [t('details.mode'), st.mode === 'tun' ? t('mode.tun') : (state.platform === 'android' ? t('mode.proxyAndroid') : t('mode.proxy'))],
         [t('details.kill'), cfg.killSwitch ? t('common.on') : t('common.off')],
         ...(st.routeEvents || []).slice(0, 2).map((r) => [t('details.route'), `${r.route} · ${r.target}`]),
       ].filter(Boolean);
@@ -1292,13 +1345,16 @@ function buildSettingsView() {
     el('div', { class: 'row-main' }, [el('div', { class: 'row-title', text: title }), sub]),
     control,
   ]);
-  // Windows-only rows (hidden on Android via body.is-android CSS).
+  // Windows-only rows (hidden on Android via body.is-android CSS from first paint).
   const sysProxyRow = row(t('set.sysProxy'), sysProxy);
+  sysProxyRow.classList.add('win-only');
   const startupRow = row(t('set.startup'), startup);
+  startupRow.classList.add('win-only');
   const minimizedRow = row(t('set.minimized'), minimized);
+  minimizedRow.classList.add('win-only');
   // Bypass controls are desktop mechanisms (route pins / owner-PID table);
   // on Android they would silently do nothing, so they are hidden there.
-  const bypassDomainsBlock = el('div', {}, [
+  const bypassDomainsBlock = el('div', { class: 'win-only-block' }, [
     el('div', { class: 'row-sub', text: t('set.bypass') }),
     el('div', { class: 'toolbar', style: 'margin:6px 0 0' }, [
       el('div', { style: 'flex:1 1 auto' }, [bypassIn]),
@@ -1306,7 +1362,7 @@ function buildSettingsView() {
     ]),
     bypassChips,
   ]);
-  const bypassAppsBlock = el('div', {}, [
+  const bypassAppsBlock = el('div', { class: 'win-only-block' }, [
     el('div', { class: 'row-sub', style: 'margin-top:12px', text: t('set.bypassApps') }),
     el('div', { class: 'row-sub', text: t('set.bypassAppsHint') }),
     el('div', { class: 'toolbar', style: 'margin:6px 0 0' }, [
@@ -1339,12 +1395,12 @@ function buildSettingsView() {
     ]),
     el('div', { class: 'section-label', text: t('set.sec.advanced') }),
     el('details', { class: 'card details-box' }, [
-      el('summary', { text: `${t('set.sec.advanced')} ▾` }),
-      el('div', { style: 'padding:0 14px 14px' }, [
+      el('summary', { text: `${t('set.transport')} · ${t('set.doh')} ▾` }),
+      el('div', { class: 'win-only-block', style: 'padding:0 14px 14px' }, [
         bypassDomainsBlock,
         bypassAppsBlock,
       ]),
-      el('div', { class: 'row-sep' }),
+      el('div', { class: 'row-sep win-only-block' }),
       row(t('set.transport'), transportSeg),
       row(t('set.socks'), socksIn),
       row(t('set.http'), httpIn),
@@ -1352,7 +1408,8 @@ function buildSettingsView() {
       row(t('set.doh'), el('div', { style: 'width:min(252px,48vw)' }, [dohIn])),
       row(t('set.saveLogs'), saveLogs),
       row(t('set.verbose'), verboseLogs),
-      el('div', { class: 'row-sep' }),
+    ]),
+    el('div', { class: 'card', style: 'margin-top:12px' }, [
       el('div', { class: 'setting-row' }, [
         verEl,
         btn(t('set.diag'), { onClick: async () => copyText(await endpoints.diagnostics(), t('set.diagCopied')) }),
@@ -1481,7 +1538,7 @@ function buildLogsView() {
   wrap.append(
     el('div', { class: 'view-head' }, [el('h1', { class: 'view-title', text: t('nav.logs') })]),
     summary,
-    el('div', { class: 'toolbar' }, [
+    el('div', { class: 'toolbar logs-toolbar' }, [
       lvlSeg,
       searchIn,
       followBtn,
@@ -1557,6 +1614,7 @@ function buildLogsView() {
   }
 
   async function poll() {
+    if (document.hidden) return;
     try {
       const res = await endpoints.logs(seq);
       const list = (res && Array.isArray(res.logs)) ? res.logs : [];
@@ -1640,7 +1698,8 @@ function renderBanner() {
 function updateTopbar() {
   const tabs = document.querySelectorAll('#navTabs .tab');
   for (const b of tabs) {
-    setText(b, t(`nav.${b.dataset.view}`));
+    const label = b.querySelector('.tab-label');
+    setText(label || b, t(`nav.${b.dataset.view}`));
     b.classList.toggle('is-active', b.dataset.view === activeView);
   }
   const nav = document.getElementById('navTabs');
@@ -1815,6 +1874,7 @@ function boot() {
     const next = gateView(readViewFromHash());
     if (next !== activeView) showView(next);
   });
+  window.addEventListener('resize', () => updateTopbar());
 
   wireNativeWindow();
   endpoints.ready().catch(() => {});

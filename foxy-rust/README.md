@@ -90,15 +90,8 @@ Windows (app-private files on Android); a legacy plaintext token in
 - **Windows TUN** requires administrator rights. The Wintun adapter and
   userspace TCP/IP relay are implemented; proxy mode remains the default for
   non-elevated use.
-- **Android TUN** (`VpnService`) is not wired. The APK is proxy mode:
-  point apps at `127.0.0.1:1080` (SOCKS5) or `127.0.0.1:8080` (HTTP).
-- **Android UI is not an embedded WebView.** wry's Android backend needs
-  Kotlin glue + Gradle for `classes.dex`, which this bare-aapt2 build does
-  not produce. The app therefore opens the same UI in Chrome/Firefox via
-  `ACTION_VIEW`; if no browser handles it, the proxies still run and the
-  URL is in `app.log`. The NativeActivity now pumps `poll_events` on the
-  main thread (so pause/resume/destroy are handled), honours "connect on
-  launch", and disconnects the tunnel when the activity is destroyed.
+- **Android TUN** (`VpnService`): system-wide tunnel is wired via `TodnetVpnService` (IPv4 `0.0.0.0/0` + IPv6 sinkhole `::/0` + DoH DNS `198.18.0.2`), with a foreground service notification. Proxy mode (`127.0.0.1:1080` SOCKS5 / `127.0.0.1:8080` HTTP) remains available as an option.
+- **Android UI**: `MainActivity` embeds the same `ui/` bundle in an in-app `WebView` and talks to the in-process Rust control server over loopback (no external browser hop).
 
 ## Verified
 

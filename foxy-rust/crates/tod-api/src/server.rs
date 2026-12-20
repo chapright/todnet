@@ -1471,15 +1471,17 @@ fn open_url(url: &str) -> Result<(), String> {
 }
 
 /// Initialize the ndk-context globals (VM + Activity) used by
-/// `jni_open_url`. The Android host calls this once from JNI startup;
-/// without it `android_context()` panics and, with panic=abort, kills
-/// the app the first time an external link is tapped.
+/// Initializes `ndk_context` for `jni_open_url`. The Android host calls
+/// this once from JNI startup with a **global** reference to the Activity
+/// (never a local ref, which becomes invalid when the JNI call returns).
+/// Without it `android_context()` panics and, with panic=abort, kills the
+/// app the first time an external link is tapped.
 #[cfg(target_os = "android")]
 pub fn init_android_context(vm: *mut std::ffi::c_void, activity: *mut std::ffi::c_void) {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        // SAFETY: pointers come from a live JNIEnv/Activity at startup;
-        // ndk-context keeps its own global references.
+        // SAFETY: `vm` is the process-lifetime JavaVM pointer and `activity`
+        // must be a GlobalRef kept alive by the caller for the process.
         unsafe { ndk_context::initialize_android_context(vm, activity) };
     });
 }

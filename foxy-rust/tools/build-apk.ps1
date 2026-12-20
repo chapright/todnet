@@ -123,6 +123,8 @@ $Manifest = @"
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <application android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:extractNativeLibs="true"
@@ -131,7 +133,8 @@ $Manifest = @"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name=".MainActivity"
             android:exported="true"
-            android:configChanges="orientation|keyboardHidden|screenSize">
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|keyboardHidden|screenSize|smallestScreenSize|uiMode|density">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -139,7 +142,10 @@ $Manifest = @"
         </activity>
         <service android:name=".TodnetVpnService"
             android:permission="android.permission.BIND_VPN_SERVICE"
+            android:foregroundServiceType="specialUse"
             android:exported="false">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="vpn_tunnel" />
             <intent-filter>
                 <action android:name="android.net.VpnService" />
             </intent-filter>
@@ -166,7 +172,9 @@ Write-Host "Compiling the Java host activity..." -ForegroundColor Cyan
 if (-not (Get-Command javac -ErrorAction SilentlyContinue)) { throw "javac not found on PATH. Install JDK 17+." }
 $ClassesDir = Join-Path $Stage "classes"
 New-Item -ItemType Directory -Force -Path $ClassesDir | Out-Null
-& javac -cp $AndroidJar -sourcepath (Join-Path $Root "apps\android\java") -d $ClassesDir (Join-Path $Root "apps\android\java\org\todnet\rust\MainActivity.java")
+& javac -cp $AndroidJar -sourcepath (Join-Path $Root "apps\android\java") -d $ClassesDir `
+    (Join-Path $Root "apps\android\java\org\todnet\rust\MainActivity.java") `
+    (Join-Path $Root "apps\android\java\org\todnet\rust\TodnetVpnService.java")
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 $DexDir = Join-Path $Stage "dex"
 New-Item -ItemType Directory -Force -Path $DexDir | Out-Null
