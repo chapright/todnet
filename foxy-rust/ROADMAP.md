@@ -118,7 +118,7 @@ Phase 0  Guardrails & verification
 **Goal:** Close the documented capability gaps and add differentiating features.
 
 - [ ] **6.1** Windows firewall kill switch for **proxy mode** (outbound block except loopback + edge) — makes proxy-mode protection real (`engine.rs:1054-1065`).
-- [ ] **6.2** Android `VpnService` (TUN mode) and embedded WebView UI — closes both documented Android limitations (`README.md:89-97`).
+- [x] **6.2** Android `VpnService` (TUN mode) and embedded WebView UI — closes both documented Android limitations (`README.md:93-94`).
 - [x] **6.3** Per-flow routing diagnostics: `Dialer` records the last 12 decisions (tunnel / tun / bypass / fallback / blocked / failed + reason) and `Status.routeEvents` exposes them in `/api/state`; Home's Session details shows the last three. No credentials or payloads in the events.
 - [x] **6.4** Configurable DoH hostname for TUN mode (`settings.dohEndpoint`, validated as a bare hostname, empty = Mozilla default + Google fallback); threaded through `ConnectConfig` → `start_tun` → `DnsRelay`. **Deferred:** configurable exit-verification URL and periodic re-resolution of pinned bypass IPs.
 - [ ] **6.5** Selective UDP relay / QUIC support so non-DNS UDP isn't blanket refused (`tun/mod.rs:824-847`; `README.md:78-79`).

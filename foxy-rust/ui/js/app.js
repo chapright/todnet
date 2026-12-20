@@ -464,6 +464,9 @@ async function selectLocation(loc) {
     return;
   }
   if (wasConnected) {
+    const label = cc ? (countryName(cc) || loc.countryName || cc) : t('loc.auto');
+    navigate('vpn');
+    toast(t('loc.reconnecting', { country: label }));
     // Reconnect on the new location even if the disconnect call itself
     // failed (the old tunnel may already be down); never strand the user
     // silently disconnected on the new country.

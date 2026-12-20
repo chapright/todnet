@@ -725,6 +725,8 @@ impl Engine {
                 };
                 (alternate, cfg.tun_mode)
             };
+            #[cfg(not(target_os = "windows"))]
+            let _ = tun_mode;
             {
                 let mut last = engine.last_rotation.lock();
                 if let Some(at) = *last {

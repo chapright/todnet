@@ -84,7 +84,7 @@ public class MainActivity extends Activity {
         webView.setBackgroundColor(0xFF0E0E11);
         boolean debuggable = (getApplicationInfo().flags
                 & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
-        webView.setWebContentsDebuggingEnabled(debuggable);
+        WebView.setWebContentsDebuggingEnabled(debuggable);
         webView.getSettings().setJavaScriptEnabled(true);
         webView.getSettings().setDomStorageEnabled(true);
         webView.addJavascriptInterface(new TodnetBridge(), "TodnetAndroid");

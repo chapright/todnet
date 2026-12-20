@@ -162,6 +162,8 @@ function shadeColor(layer, r, g, b, crest) {
   if (!color) {
     const [rr, gg, bb] = shadeRgb(r, g, b, level / 7);
     color = `rgb(${rr},${gg},${bb})`;
+    // Keep cache bounded (edge-fade rounding can synthesize many intermediate tones).
+    if (layer.colors.size >= 512) layer.colors.clear();
     layer.colors.set(key, color);
   }
   return color;
