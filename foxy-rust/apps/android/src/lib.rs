@@ -53,7 +53,7 @@ pub extern "C" fn android_main(app: android_activity::AndroidApp) {
     // ignore pause/resume/destroy, risking ANRs and leaving the tunnel up
     // when the activity was torn down.
     let app_for_ui = app.clone();
-    let (engine, server) = rt.block_on(async move {
+    let Some((engine, server)) = rt.block_on(async move {
         let settings = match foxy_core::settings::Store::new() {
             Ok(s) => Arc::new(s),
             Err(e) => {
@@ -62,7 +62,7 @@ pub extern "C" fn android_main(app: android_activity::AndroidApp) {
                     format!("could not open settings: {e}"),
                 );
                 eprintln!("could not open settings: {e}");
-                return;
+                return None;
             }
         };
         foxy_core::log::set_verbose(settings.get().verbose_logs);
@@ -96,7 +96,7 @@ pub extern "C" fn android_main(app: android_activity::AndroidApp) {
                     format!("could not start the control server: {e}"),
                 );
                 eprintln!("could not start the control server: {e}");
-                return;
+                return None;
             }
         };
         // Honour "connect on launch" on Android too; previously only the
@@ -116,8 +116,10 @@ pub extern "C" fn android_main(app: android_activity::AndroidApp) {
                 format!("could not open the UI automatically ({e}); open {url} manually"),
             );
         }
-        (engine, handle)
-    });
+        Some((engine, handle))
+    }) else {
+        return;
+    };
 
     // Pump the looper on the main thread until the activity is destroyed.
     // Draining input events stops the looper from waking continuously.
@@ -136,8 +138,8 @@ pub extern "C" fn android_main(app: android_activity::AndroidApp) {
                     "android activity resumed",
                 ),
                 PollEvent::Main(MainEvent::InputAvailable) => {
-                    if let Ok(events) = app.input_events_iter() {
-                        for _ in events {}
+                    if let Ok(mut events) = app.input_events_iter() {
+                        while events.next(|_| android_activity::InputStatus::Handled) {}
                     }
                 }
                 _ => {}
