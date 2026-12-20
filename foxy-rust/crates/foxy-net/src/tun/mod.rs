@@ -122,9 +122,29 @@ pub struct TunHandle {
     /// the kill switch's drain-and-drop state.
     #[cfg(target_os = "windows")]
     closing: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the IPv6 sinkhole (ULA + metric-1 `::/0` via this adapter)
+    /// was installed at connect. Adapter-scoped state: it dies with the
+    /// interface, so a crash cannot strand it.
+    #[cfg(target_os = "windows")]
+    ipv6_sinkhole: bool,
 }
 
 impl TunHandle {
+    /// True only when IPv6 can still leave outside the tunnel: the
+    /// sinkhole failed to install *and* some physical adapter actually
+    /// holds a global IPv6 address worth leaking. With the sinkhole in
+    /// place — or no global IPv6 at all — there is nothing to warn about.
+    pub fn ipv6_unprotected(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            !self.ipv6_sinkhole && netcfg::has_global_ipv6()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
     pub fn name(&self) -> &str {
         &self.adapter_name
     }
@@ -226,6 +246,7 @@ impl TunHandle {
             for r in routes.iter().rev() {
                 r.remove();
             }
+            netcfg::remove_ipv6_sinkhole();
             netcfg::flush_dns();
             foxy_core::log::info_at(foxy_core::log::Layer::DataLink, "tun: adapter removed");
         }
@@ -247,10 +268,11 @@ impl Drop for TunHandle {
                 route.restore();
             }
             let routes = std::mem::take(&mut *self.routes.lock());
-            if !routes.is_empty() {
+            if !routes.is_empty() || self.ipv6_sinkhole {
                 for route in routes.iter().rev() {
                     route.remove();
                 }
+                netcfg::remove_ipv6_sinkhole();
                 netcfg::flush_dns();
                 foxy_core::log::warn_at(
                     foxy_core::log::Layer::DataLink,
@@ -331,17 +353,21 @@ pub async fn start_tun(
 
     let routes = Arc::new(parking_lot::Mutex::new(Vec::<netcfg::Route>::new()));
     let bypass_hosts = dialer.bypass_hosts();
-    if let Err(e) = configure_network(&routes, &edge_ips, &bypass_hosts, if_index).await {
-        foxy_core::log::error_at(
-            foxy_core::log::Layer::Network,
-            format!("could not configure the TUN adapter: {e}"),
-        );
-        netcfg::unblock_ipv6();
-        for r in routes.lock().iter().rev() {
-            r.remove();
+    let ipv6_sinkhole = match configure_network(&routes, &edge_ips, &bypass_hosts, if_index).await {
+        Ok(sinkhole) => sinkhole,
+        Err(e) => {
+            foxy_core::log::error_at(
+                foxy_core::log::Layer::Network,
+                format!("could not configure the TUN adapter: {e}"),
+            );
+            netcfg::unblock_ipv6();
+            netcfg::remove_ipv6_sinkhole();
+            for r in routes.lock().iter().rev() {
+                r.remove();
+            }
+            return Err(e);
         }
-        return Err(e);
-    }
+    };
 
     // Read the resolver back instead of trusting that netsh took. Windows can
     // keep the previous list, and a stale resolver is invisible until names
@@ -471,6 +497,7 @@ pub async fn start_tun(
         adapter_keepalive,
         drain,
         closing,
+        ipv6_sinkhole,
     })
 }
 
@@ -481,16 +508,13 @@ async fn configure_network(
     edge_ips: &[std::net::IpAddr],
     bypass_hosts: &[String],
     if_index: u32,
-) -> Result<(), String> {
-    // The adapter carries IPv4 only. Earlier builds tried to block IPv6 with
-    // a Windows Firewall rule, but the rule is rejected by the firewall
-    // engine on some machines and produced no tunnel at all. Keep cleaning
-    // up any rule an earlier build left behind, but do not create one:
-    // IPv6 bypass remains an honest, documented limitation.
-    foxy_core::log::info_at(
-        foxy_core::log::Layer::Network,
-        "tun: IPv6 is not carried by this adapter; IPv6 traffic may bypass the tunnel",
-    );
+) -> Result<bool, String> {
+    // The adapter carries IPv4 traffic; IPv6 is sinkholed (installed at the
+    // end of this function): a ULA address plus a metric-1 ::/0 route pulls
+    // every IPv6 packet into the adapter, where the forwarder refuses it
+    // so clients fall back to IPv4. No firewall rule is involved (that
+    // approach was unreliable — see netcfg::block_ipv6), and all of the
+    // state is scoped to this interface, so it cannot outlive the process.
 
     // Pin the edge to the physical gateway before the default route moves,
     // otherwise the tunnel's own packets would be routed into the tunnel.
@@ -613,7 +637,30 @@ async fn configure_network(
         }
     }
 
-    Ok(())
+    let sinkhole = match netcfg::add_ipv6_sinkhole() {
+        Ok(()) => {
+            foxy_core::log::info_at(
+                foxy_core::log::Layer::Network,
+                "tun: IPv6 sinkhole installed (::/0 via this adapter; IPv6 refused so apps fall back to IPv4)",
+            );
+            true
+        }
+        Err(e) => {
+            foxy_core::log::warn_at(
+                foxy_core::log::Layer::Network,
+                format!("tun: could not install the IPv6 sinkhole: {e}"),
+            );
+            false
+        }
+    };
+    Ok(sinkhole)
+}
+
+/// True for a genuine IPv6 destination (not an IPv4-mapped one): the
+/// tunnel does not carry it, so the sinkhole refuses it locally.
+#[cfg(target_os = "windows")]
+fn is_sinkholed_ipv6(ip: std::net::IpAddr) -> bool {
+    matches!(ip, std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none())
 }
 
 #[cfg(target_os = "windows")]
@@ -996,7 +1043,14 @@ async fn forward_loop(
                     }
                     // ICMP and the other protocols the tunnel does not carry.
                     Ok(ipstack::IpStackStream::UnknownTransport(_)) => {}
-                    Ok(ipstack::IpStackStream::UnknownNetwork(_)) => {}
+                    Ok(ipstack::IpStackStream::UnknownNetwork(data)) => {
+                        // IPv6 sinkhole: answer captured IPv6 packets with
+                        // ICMPv6 unreachable so senders fail fast to IPv4
+                        // instead of waiting out a timeout.
+                        if let Some(packet) = icmp::destination_unreachable_v6(&data) {
+                            raw.emit(&packet);
+                        }
+                    }
                     Err(e) => {
                         foxy_core::log::error_at(
                             foxy_core::log::Layer::Network,
@@ -1027,6 +1081,18 @@ async fn handle_tcp(
     let flow_id = foxy_core::log::next_flow_id();
     let client = tcp.local_addr();
     let dest = tcp.peer_addr();
+
+    // IPv6 sinkhole: the tunnel carries IPv4 only, so an IPv6 flow is
+    // refused here (dropping the stream resets it) and the client falls
+    // back to IPv4. IPv4-mapped IPv6 keeps the normal path.
+    if is_sinkholed_ipv6(dest.ip()) {
+        foxy_core::log::throttled_at(
+            foxy_core::log::Layer::Transport,
+            &format!("ipv6-sinkhole:{dest}"),
+            format!("flow={flow_id} refusing IPv6 flow {client} -> {dest} (sinkhole)"),
+        );
+        return;
+    }
 
     // DNS over TCP is the length-prefixed form of the same relay.
     if dest.port() == 53 {
@@ -1185,6 +1251,32 @@ async fn handle_udp(
 
     let flow_id = foxy_core::log::next_flow_id();
     let dest = udp.peer_addr();
+    if is_sinkholed_ipv6(dest.ip()) {
+        // Answer once with ICMPv6 unreachable (synthesizing the invoking
+        // datagram from the addresses we have) so the sender fails fast
+        // to IPv4 instead of waiting out a timer.
+        let client = udp.local_addr();
+        if let (std::net::IpAddr::V6(client_ip), std::net::IpAddr::V6(server_ip)) =
+            (client.ip(), dest.ip())
+        {
+            let mut original = Vec::with_capacity(48);
+            original.push(0x60);
+            original.extend_from_slice(&[0, 0, 0]);
+            original.extend_from_slice(&8u16.to_be_bytes());
+            original.push(17); // UDP
+            original.push(64);
+            original.extend_from_slice(&client_ip.octets());
+            original.extend_from_slice(&server_ip.octets());
+            original.extend_from_slice(&client.port().to_be_bytes());
+            original.extend_from_slice(&dest.port().to_be_bytes());
+            original.extend_from_slice(&8u16.to_be_bytes());
+            original.extend_from_slice(&0u16.to_be_bytes());
+            if let Some(packet) = icmp::destination_unreachable_v6(&original) {
+                raw.emit(&packet);
+            }
+        }
+        return;
+    }
     if dest.port() == 53 {
         foxy_core::log::debug_at(
             foxy_core::log::Layer::Network,

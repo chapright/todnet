@@ -1369,11 +1369,18 @@ impl Engine {
             self.set_proxy_owned(false);
         }
         self.release_kill_switch().await;
-        // TUN mode carries IPv4 only and installs no OS-level IPv6 block. The
-        // UI must not claim full kill-switch protection while IPv6 traffic
-        // can still leave via the physical adapter.
+        // TUN mode sinkholes IPv6 (metric-1 ::/0 into the adapter, refused
+        // locally). The UI warns only when that could not be installed
+        // while a physical adapter holds a global IPv6 address — see
+        // `TunHandle::ipv6_unprotected`.
         #[cfg(target_os = "windows")]
-        let ipv6_unprotected = cfg.tun_mode && cfg.kill_switch;
+        let ipv6_unprotected = cfg.tun_mode
+            && self
+                .tun
+                .lock()
+                .as_ref()
+                .map(|tun| tun.ipv6_unprotected())
+                .unwrap_or(false);
         #[cfg(not(target_os = "windows"))]
         let ipv6_unprotected = false;
         self.update_status(|st| st.ipv6_unprotected = ipv6_unprotected);

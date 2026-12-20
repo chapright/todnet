@@ -10,7 +10,7 @@
 //! trip: Windows fails the UDP socket immediately and the client retries over
 //! TCP without the user ever noticing.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 const ICMP_DEST_UNREACHABLE: u8 = 3;
 const ICMP_PORT_UNREACHABLE: u8 = 3;
@@ -56,6 +56,52 @@ pub fn port_unreachable(
     let csum = internet_checksum(&out[..20]);
     out[10..12].copy_from_slice(&csum.to_be_bytes());
     out
+}
+
+const ICMPV6_DEST_UNREACHABLE: u8 = 1;
+const ICMPV6_ADDR_UNREACHABLE: u8 = 3;
+const IP_PROTO_ICMPV6: u8 = 58;
+
+/// Builds an ICMPv6 Destination Unreachable (address unreachable) answering
+/// an IPv6 packet captured by the sinkhole, quoting the invoking packet
+/// (RFC 4443 §2.4) so the sender's stack fails the socket at once and the
+/// application falls back to IPv4. `None` for non-IPv6 input.
+pub fn destination_unreachable_v6(original: &[u8]) -> Option<Vec<u8>> {
+    if original.len() < 40 || original[0] >> 4 != 6 {
+        return None;
+    }
+    let client = Ipv6Addr::from(<[u8; 16]>::try_from(&original[8..24]).ok()?);
+    let server = Ipv6Addr::from(<[u8; 16]>::try_from(&original[24..40]).ok()?);
+    // Quote the invoking header plus as much payload as fits comfortably.
+    let quoted = &original[..original.len().min(512)];
+
+    let mut icmp = Vec::with_capacity(8 + quoted.len());
+    icmp.push(ICMPV6_DEST_UNREACHABLE);
+    icmp.push(ICMPV6_ADDR_UNREACHABLE);
+    icmp.extend_from_slice(&0u16.to_be_bytes()); // checksum placeholder
+    icmp.extend_from_slice(&0u32.to_be_bytes()); // unused
+    icmp.extend_from_slice(quoted);
+
+    // Checksum over the pseudo-header plus the ICMPv6 message (RFC 4443 §2.3).
+    let mut pseudo = Vec::with_capacity(48 + icmp.len());
+    pseudo.extend_from_slice(&server.octets());
+    pseudo.extend_from_slice(&client.octets());
+    pseudo.extend_from_slice(&(icmp.len() as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, IP_PROTO_ICMPV6]);
+    pseudo.extend_from_slice(&icmp);
+    let checksum = internet_checksum(&pseudo);
+    icmp[2..4].copy_from_slice(&checksum.to_be_bytes());
+
+    let mut out = Vec::with_capacity(40 + icmp.len());
+    out.push(0x60); // version 6, traffic class 0
+    out.extend_from_slice(&[0, 0, 0]); // flow label
+    out.extend_from_slice(&(icmp.len() as u16).to_be_bytes());
+    out.push(IP_PROTO_ICMPV6);
+    out.push(64); // hop limit
+    out.extend_from_slice(&server.octets());
+    out.extend_from_slice(&client.octets());
+    out.extend_from_slice(&icmp);
+    Some(out)
 }
 
 /// A 20-byte IPv4 header with the checksum left at zero.
@@ -116,5 +162,41 @@ mod tests {
         // Both checksums verify.
         assert_eq!(internet_checksum(&pkt[..20]), 0);
         assert_eq!(internet_checksum(&pkt[20..]), 0);
+    }
+
+    #[test]
+    fn builds_a_well_formed_icmpv6_unreachable() {
+        // Original: client fd00:198:18::5 -> server 2606:4700:4700::1111.
+        let client = Ipv6Addr::new(0xfd00, 0x198, 0x18, 0, 0, 0, 0, 5);
+        let server = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+        let mut original = vec![0x60, 0, 0, 0];
+        original.extend_from_slice(&8u16.to_be_bytes()); // payload: UDP hdr
+        original.push(17); // UDP
+        original.push(64);
+        original.extend_from_slice(&client.octets());
+        original.extend_from_slice(&server.octets());
+        original.extend_from_slice(&[0x14, 0xe8, 0, 53, 0, 8, 0, 0]);
+
+        let pkt = destination_unreachable_v6(&original).expect("ipv6 packet");
+        assert_eq!(pkt[0] >> 4, 6);
+        assert_eq!(pkt[6], IP_PROTO_ICMPV6);
+        assert_eq!(
+            u16::from_be_bytes([pkt[4], pkt[5]]) as usize,
+            pkt.len() - 40
+        );
+        // Source/destination are swapped relative to the original.
+        assert_eq!(&pkt[8..24], server.octets().as_slice());
+        assert_eq!(&pkt[24..40], client.octets().as_slice());
+        assert_eq!(pkt[40], ICMPV6_DEST_UNREACHABLE);
+        assert_eq!(pkt[41], ICMPV6_ADDR_UNREACHABLE);
+        // Checksum verifies over pseudo-header + message.
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&pkt[8..40]);
+        pseudo.extend_from_slice(&((pkt.len() - 40) as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, IP_PROTO_ICMPV6]);
+        pseudo.extend_from_slice(&pkt[40..]);
+        assert_eq!(internet_checksum(&pseudo), 0);
+        // Non-IPv6 input is refused.
+        assert!(destination_unreachable_v6(&[0x45, 0, 0, 0]).is_none());
     }
 }

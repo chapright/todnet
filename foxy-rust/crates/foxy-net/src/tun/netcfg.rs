@@ -8,7 +8,7 @@
 //! Everything here runs `netsh` / `route` with `CREATE_NO_WINDOW`, so no
 //! console flashes behind the GUI.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -23,6 +23,14 @@ pub const IPV4_MASK: Ipv4Addr = Ipv4Addr::new(255, 254, 0, 0);
 pub const DNS_ADDRESS: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 /// Adapter MTU.
 pub const MTU: u16 = 1500;
+/// ULA address the adapter owns for the IPv6 sinkhole: a `/64` on the
+/// adapter plus a metric-1 `::/0` route makes every IPv6 packet enter the
+/// adapter, where the forwarder refuses it (ICMPv6 unreachable / drop) so
+/// clients fall back to IPv4 instead of leaking out a physical interface.
+/// All of this state is scoped to the Wintun interface itself: when the
+/// process dies the session ends, Windows removes the adapter, and its
+/// address and routes go with it — crash- and reboot-safe by construction.
+pub const IPV6_SINKHOLE_ADDR: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0198, 0x0018, 0, 0, 0, 0, 1);
 
 /// One IPv4 interface, as Windows reports it.
 #[derive(Debug, Clone)]
@@ -602,9 +610,131 @@ pub fn unblock_ipv6() {
     );
 }
 
+/// Installs the IPv6 sinkhole on the TUN adapter: ULA address + metric-1
+/// default IPv6 route through the adapter. Removal (or process death, which
+/// deletes the adapter and everything scoped to it) undoes it; an explicit
+/// remove at teardown keeps clean disconnects tidy too.
+pub fn add_ipv6_sinkhole() -> Result<(), String> {
+    let iface = format!("interface={ADAPTER_NAME}");
+    run_hidden(
+        "netsh",
+        &[
+            "interface",
+            "ipv6",
+            "add",
+            "address",
+            &iface,
+            &format!("address={IPV6_SINKHOLE_ADDR}/64"),
+            "type=unicast",
+        ],
+    )
+    .map_err(|e| format!("adding the IPv6 sinkhole address: {e}"))?;
+    run_hidden(
+        "netsh",
+        &[
+            "interface",
+            "ipv6",
+            "add",
+            "route",
+            "prefix=::/0",
+            &iface,
+            "metric=1",
+        ],
+    )
+    .map_err(|e| format!("adding the IPv6 sinkhole route: {e}"))
+}
+
+/// Removes the sinkhole address and route. Best-effort: after a crash the
+/// adapter (and therefore both) is already gone.
+pub fn remove_ipv6_sinkhole() {
+    let iface = format!("interface={ADAPTER_NAME}");
+    let _ = run_hidden(
+        "netsh",
+        &[
+            "interface",
+            "ipv6",
+            "delete",
+            "route",
+            "prefix=::/0",
+            &iface,
+        ],
+    );
+    let _ = run_hidden(
+        "netsh",
+        &[
+            "interface",
+            "ipv6",
+            "delete",
+            "address",
+            &iface,
+            &format!("address={IPV6_SINKHOLE_ADDR}"),
+        ],
+    );
+}
+
+/// Whether any non-TUN adapter currently holds a global IPv6 address
+/// (2000::/3). Used only to decide whether a failed sinkhole install is
+/// worth warning about: with no global IPv6 there is nothing to leak.
+pub fn has_global_ipv6() -> bool {
+    use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+
+    const AF_INET6: u32 = 23;
+    let mut size: u32 = 16 * 1024;
+    for _ in 0..4 {
+        let words = (size as usize).div_ceil(8).max(16);
+        let mut buf = vec![0u64; words];
+        let ret = unsafe {
+            GetAdaptersAddresses(
+                AF_INET6,
+                windows::Win32::NetworkManagement::IpHelper::GET_ADAPTERS_ADDRESSES_FLAGS(0),
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut size,
+            )
+        };
+        if ret == 0 {
+            return adapters_have_global_ipv6(&buf);
+        }
+        if ret != ERROR_BUFFER_OVERFLOW.0 {
+            return false;
+        }
+    }
+    false
+}
+
+fn adapters_have_global_ipv6(buf: &[u64]) -> bool {
+    use windows::Win32::NetworkManagement::IpHelper::IP_ADAPTER_ADDRESSES_LH;
+
+    unsafe {
+        let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !cur.is_null() {
+            let a = &*cur;
+            if a.FriendlyName.to_string().unwrap_or_default() != ADAPTER_NAME {
+                let mut u = a.FirstUnicastAddress;
+                while !u.is_null() {
+                    if let Some(IpAddr::V6(v6)) = sockaddr_any(&(*u).Address) {
+                        // 2000::/3 global unicast (excludes loopback,
+                        // link-local fe80::/10, ULA fd00::/8).
+                        if v6.segments()[0] & 0xe000 == 0x2000 {
+                            return true;
+                        }
+                    }
+                    u = (*u).Next;
+                }
+            }
+            cur = a.Next;
+        }
+    }
+    false
+}
+
 /// Remove block rules left behind by a previous crashed process.
 pub fn recover_block_rules() {
     unblock_ipv6();
+    remove_ipv6_sinkhole();
 }
 
 /// Resolve configured bypass domains before DNS moves into the tunnel and pin
