@@ -23,7 +23,7 @@ use bytes::Bytes;
 pub enum MasqueError {
     #[error("proxy did not negotiate HTTP/2")]
     Http2Unavailable,
-    #[error("proxy CONNECT failed: {status}")]
+    #[error("proxy CONNECT failed: {status}{}", rejection_suffix(body))]
     ConnectRejected { status: u16, body: String },
     #[error("proxy CONNECT timed out after {0:?}")]
     OpenTimeout(Duration),
@@ -33,6 +33,46 @@ pub enum MasqueError {
     Unhealthy(String),
     #[error("{0}")]
     Other(#[from] anyhow::Error),
+}
+
+/// Suffix for a rejected CONNECT carrying the edge's reason (e.g. Fastly's
+/// "Destination Port Prohibited"). The body is remote-controlled, so it is
+/// flattened to one line before it can reach a log line or the UI — without
+/// it, every 502 looks identical and `explain_dial_error` can never tell an
+/// egress-policy refusal from an unreachable destination.
+fn rejection_suffix(body: &str) -> String {
+    let one_line: String = body
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let one_line = one_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.is_empty() {
+        String::new()
+    } else {
+        format!(": {one_line}")
+    }
+}
+
+/// Translates an RFC 9209 `Proxy-Status` token from a refused CONNECT into
+/// the phrasing `explain_dial_error` recognizes. MASQUE edges signal egress
+/// refusals (destination IP/port prohibited) in this header, often with an
+/// empty body — reading only the body made every refusal a bare "502".
+fn proxy_status_phrase(value: &str) -> String {
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("destination_port_prohibited") {
+        "Destination Port Prohibited".to_string()
+    } else if lower.contains("destination_ip_prohibited") {
+        "Destination IP Prohibited".to_string()
+    } else {
+        value
+            .chars()
+            .take(256)
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 impl fmt::Debug for MasqueError {
@@ -626,6 +666,14 @@ impl MasqueSession {
                 // one, so wake the engine's replacement path now.
                 let _ = self.dead_tx.send(true);
             }
+            // The refusal reason may live in the Proxy-Status header with an
+            // empty body; capture it before the response is consumed.
+            let proxy_status = response
+                .headers()
+                .get("proxy-status")
+                .and_then(|value| value.to_str().ok())
+                .map(proxy_status_phrase)
+                .filter(|phrase| !phrase.is_empty());
             let mut body = response.into_body();
             let mut text = Vec::new();
             loop {
@@ -652,7 +700,14 @@ impl MasqueSession {
                     Err(_) => break,
                 }
             }
-            let body = String::from_utf8_lossy(&text).trim().to_string();
+            let mut body = String::from_utf8_lossy(&text).trim().to_string();
+            if let Some(phrase) = proxy_status {
+                if body.is_empty() {
+                    body = phrase;
+                } else if !body.contains(&phrase) {
+                    body = format!("{body} ({phrase})");
+                }
+            }
             return Err(MasqueError::ConnectRejected {
                 status: status.as_u16(),
                 body,
@@ -993,6 +1048,35 @@ mod tests {
 
         session.close();
         server.abort();
+    }
+
+    #[test]
+    fn connect_rejected_display_keeps_the_edge_reason_on_one_line() {
+        let refused = MasqueError::ConnectRejected {
+            status: 502,
+            body: "Destination Port Prohibited\r\ninjected log line".to_string(),
+        };
+        let rendered = refused.to_string();
+        assert_eq!(
+            rendered,
+            "proxy CONNECT failed: 502: Destination Port Prohibited injected log line"
+        );
+        assert!(!rendered.contains('\n'));
+
+        let bare = MasqueError::ConnectRejected {
+            status: 502,
+            body: String::new(),
+        };
+        assert_eq!(bare.to_string(), "proxy CONNECT failed: 502");
+
+        assert_eq!(
+            proxy_status_phrase("destination_port_prohibited"),
+            "Destination Port Prohibited"
+        );
+        assert_eq!(
+            proxy_status_phrase("destination_ip_prohibited; epn=\"x\""),
+            "Destination IP Prohibited"
+        );
     }
 
     #[tokio::test]
