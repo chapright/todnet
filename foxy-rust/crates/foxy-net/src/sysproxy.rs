@@ -88,6 +88,15 @@ impl SystemProxy {
     }
 
     pub fn apply(&self, host: &str, port: u16) -> std::io::Result<()> {
+        // Non-Windows has no system-proxy concept here: succeed as a no-op
+        // WITHOUT snapshot/applied bookkeeping (callers must not conclude
+        // proxy protection exists — the engine also skips this off-Windows).
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (host, port);
+            return Ok(());
+        }
+        #[allow(unreachable_code)]
         let mut inner = self.inner.lock();
         if inner.applied {
             write_proxy(host, port)?;

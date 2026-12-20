@@ -118,16 +118,17 @@ pub struct TunHandle {
     adapter_keepalive: Arc<parking_lot::Mutex<tun::DeviceWriter>>,
     /// Set by `stop_forwarding()` so the forwarder drains and drops packets
     /// without ever exiting — exiting would close the Wintun adapter.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "android"))]
     drain: Arc<std::sync::atomic::AtomicBool>,
     /// Set by `close()` so the forwarder knows this is a real teardown and not
     /// the kill switch's drain-and-drop state.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "android"))]
+    #[allow(dead_code)] // read by the Windows forwarder; held for symmetry on Android
     closing: Arc<std::sync::atomic::AtomicBool>,
     /// Whether the IPv6 sinkhole (ULA + metric-1 `::/0` via this adapter)
     /// was installed at connect. Adapter-scoped state: it dies with the
     /// interface, so a crash cannot strand it.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "android"))]
     ipv6_sinkhole: bool,
 }
 
@@ -141,7 +142,13 @@ impl TunHandle {
         {
             !self.ipv6_sinkhole && netcfg::has_global_ipv6()
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "android")]
+        {
+            // The VpnService Builder always installs the ::/0 sinkhole
+            // route when it establishes, so this is false in practice.
+            !self.ipv6_sinkhole
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "android")))]
         {
             false
         }
@@ -158,34 +165,38 @@ impl TunHandle {
     /// force. Used by the kill switch: packets enter the adapter and are
     /// dropped rather than falling back to the physical link.
     pub fn stop_forwarding(&self) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "android"))]
         {
             // Do NOT signal the shutdown watch here. The forwarder task owns
             // the device reader/writer; ending it closes the Wintun adapter
             // and removes the routes, which is exactly what a kill switch
             // must never do. Instead flip the drain flag: the task stays
-            // alive and discards every packet it accepts.
+            // alive and discards every packet it accepts. On Android the
+            // VpnService fd likewise stays established and draining.
             self.drain.store(true, std::sync::atomic::Ordering::SeqCst);
             foxy_core::log::warn_at(
                 foxy_core::log::Layer::DataLink,
                 "tun: kill switch requested — keeping adapter up and draining packets",
             );
-            // Remove other adapters' default routes. Without this, a machine
-            // with a second VPN or a low-metric DHCP route can send traffic
-            // around the draining adapter even though our route is still up.
-            let competing = netcfg::competing_default_routes(self.if_index);
-            if !competing.is_empty() {
-                let mut saved = self.suppressed_routes.lock();
-                for route in &competing {
-                    foxy_core::log::warn_at(
-                        foxy_core::log::Layer::Network,
-                        format!(
-                            "tun: kill switch suppressing default route on interface {} via {}",
-                            route.if_index, route.gateway
-                        ),
-                    );
-                    route.suppress();
-                    saved.push(route.clone());
+            #[cfg(target_os = "windows")]
+            {
+                // Remove other adapters' default routes. Without this, a machine
+                // with a second VPN or a low-metric DHCP route can send traffic
+                // around the draining adapter even though our route is still up.
+                let competing = netcfg::competing_default_routes(self.if_index);
+                if !competing.is_empty() {
+                    let mut saved = self.suppressed_routes.lock();
+                    for route in &competing {
+                        foxy_core::log::warn_at(
+                            foxy_core::log::Layer::Network,
+                            format!(
+                                "tun: kill switch suppressing default route on interface {} via {}",
+                                route.if_index, route.gateway
+                            ),
+                        );
+                        route.suppress();
+                        saved.push(route.clone());
+                    }
                 }
             }
         }
@@ -260,6 +271,13 @@ impl Drop for TunHandle {
     /// during connect, or a forgotten disconnect). `close()` empties the
     /// route and task fields first, so the normal path does nothing here.
     fn drop(&mut self) {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = self.shutdown.send(true);
+            if let Some(task) = self.task.take() {
+                task.abort();
+            }
+        }
         #[cfg(target_os = "windows")]
         {
             if let Some(task) = self.task.take() {
@@ -738,9 +756,15 @@ pub fn provide_tun_fd(fd: i32) {
 /// connect happens after a previous tunnel fd was consumed/closed.
 #[cfg(target_os = "android")]
 pub fn set_tun_establish_hook(
-    hook: Arc<dyn Fn() -> Option<std::os::unix::io::RawFd> + Send + Sync>,
+    hook: Option<Arc<dyn Fn() -> Option<std::os::unix::io::RawFd> + Send + Sync>>,
 ) {
     android::set_establish_hook(hook);
+}
+
+/// Android: drop any parked TUN fd (revoked tunnel / runtime stop).
+#[cfg(target_os = "android")]
+pub fn clear_tun_fd() {
+    android::clear_tun_fd();
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "android")))]

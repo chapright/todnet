@@ -1470,7 +1470,21 @@ fn open_url(url: &str) -> Result<(), String> {
     }
 }
 
-/// Open `url` with the system browser from the running NativeActivity.
+/// Initialize the ndk-context globals (VM + Activity) used by
+/// `jni_open_url`. The Android host calls this once from JNI startup;
+/// without it `android_context()` panics and, with panic=abort, kills
+/// the app the first time an external link is tapped.
+#[cfg(target_os = "android")]
+pub fn init_android_context(vm: *mut std::ffi::c_void, activity: *mut std::ffi::c_void) {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // SAFETY: pointers come from a live JNIEnv/Activity at startup;
+        // ndk-context keeps its own global references.
+        unsafe { ndk_context::initialize_android_context(vm, activity) };
+    });
+}
+
+/// Open `url` with the system browser from the running activity.
 #[cfg(target_os = "android")]
 fn jni_open_url(url: &str) -> Result<(), String> {
     use jni::objects::{JObject, JValue};
@@ -2470,7 +2484,10 @@ pub async fn maybe_auto_connect(s: &Arc<AppState>) {
     // so the saved country/city and measured latency are respected.
     let state = s.clone();
     tokio::spawn(async move {
-        let tun_mode = state.settings.get().tun_mode && is_elevated();
+        // Windows needs elevation for TUN; Android gets it from the
+        // VpnService permission flow instead.
+        let tun_mode =
+            state.settings.get().tun_mode && (is_elevated() || cfg!(target_os = "android"));
         let _ = connect_impl(
             state,
             ConnectReq {

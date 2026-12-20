@@ -292,7 +292,15 @@ async fn connect_edge_tcp(
         };
         let sock =
             socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-        crate::process_bypass::protect_socket(sock.as_raw_fd());
+        // When a VpnService is registered, an unprotected edge socket
+        // would loop into our own TUN: fail instead of connecting.
+        if crate::process_bypass::protect_registered()
+            && !crate::process_bypass::protect_socket(sock.as_raw_fd())
+        {
+            return Err(std::io::Error::other(
+                "edge socket could not be protected from the VPN tunnel",
+            ));
+        }
         sock.connect_timeout(&socket2::SockAddr::from(addr), timeout)?;
         Ok(std::net::TcpStream::from(sock))
     });

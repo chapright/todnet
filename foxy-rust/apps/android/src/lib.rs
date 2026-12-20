@@ -45,7 +45,7 @@ fn with_service_env<R>(f: impl FnOnce(&mut jni::JNIEnv) -> Option<R>) -> Option<
 #[cfg(target_os = "android")]
 fn call_service_protect(fd: std::os::unix::io::RawFd) -> bool {
     with_service_env(|env| {
-        let guard = SERVICE.lock().unwrap();
+        let guard = SERVICE.lock().unwrap_or_else(|e| e.into_inner());
         let service = guard.as_ref()?;
         env.call_method(
             service.as_obj(),
@@ -62,7 +62,7 @@ fn call_service_protect(fd: std::os::unix::io::RawFd) -> bool {
 #[cfg(target_os = "android")]
 fn call_service_establish() -> Option<std::os::unix::io::RawFd> {
     with_service_env(|env| {
-        let guard = SERVICE.lock().unwrap();
+        let guard = SERVICE.lock().unwrap_or_else(|e| e.into_inner());
         let service = guard.as_ref()?;
         let fd = env
             .call_method(service.as_obj(), "establishTunnel", "()I", &[])
@@ -72,8 +72,35 @@ fn call_service_establish() -> Option<std::os::unix::io::RawFd> {
     })
 }
 
-/// `TodnetVpnService` hands its established TUN fd to Rust and registers
-/// protect/establish callbacks (both also cached for later threads).
+/// Registers the service instance for protect/establish JNI callbacks.
+/// Called from `TodnetVpnService.onCreate` — no tunnel is established by
+/// registering; that happens only on a TUN connect.
+#[cfg(target_os = "android")]
+fn register_service(env: &jni::JNIEnv, this: &jni::objects::JObject) {
+    if let Ok(vm) = env.get_java_vm() {
+        VM_PTR.store(
+            vm.get_java_vm_pointer(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+    if let Ok(global) = env.new_global_ref(this) {
+        *SERVICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(global);
+    }
+    foxy_net::process_bypass::set_protect_hook(Some(Arc::new(call_service_protect)));
+    foxy_net::tun::set_tun_establish_hook(Some(Arc::new(call_service_establish)));
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeRegisterService(
+    env: jni::JNIEnv,
+    this: jni::objects::JObject,
+) {
+    register_service(&env, &this);
+}
+
+/// `TodnetVpnService` hands its established TUN fd to Rust (also
+/// registers protect/establish callbacks, cached for later threads).
 #[cfg(target_os = "android")]
 #[no_mangle]
 pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeProvideTunFd(
@@ -81,18 +108,23 @@ pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeProvideTunFd(
     this: jni::objects::JObject,
     fd: jni::sys::jint,
 ) {
-    if let Ok(vm) = env.get_java_vm() {
-        VM_PTR.store(
-            vm.get_java_vm_pointer(),
-            std::sync::atomic::Ordering::SeqCst,
-        );
-    }
-    if let Ok(global) = env.new_global_ref(&this) {
-        *SERVICE.lock().unwrap() = Some(global);
-    }
-    foxy_net::process_bypass::set_protect_hook(Arc::new(call_service_protect));
-    foxy_net::tun::set_tun_establish_hook(Arc::new(call_service_establish));
+    register_service(&env, &this);
     foxy_net::tun::provide_tun_fd(fd);
+}
+
+/// System revoked the VPN: drop any parked fd so Rust stops treating the
+/// tunnel as live (the forwarder sees EOF on its next read).
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeTunnelRevoked(
+    _env: jni::JNIEnv,
+    _this: jni::objects::JObject,
+) {
+    foxy_core::log::warn_at(
+        foxy_core::log::Layer::Platform,
+        "android: VpnService revoked the tunnel",
+    );
+    foxy_net::tun::clear_tun_fd();
 }
 
 /// Starts the control server and returns its loopback port (or -1).
@@ -106,7 +138,7 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
 
     // Idempotent: an activity recreation must not spawn a second runtime
     // and orphan the first (its server would keep the old port bound).
-    if let Some(port) = *PORT.lock().unwrap() {
+    if let Some(port) = *PORT.lock().unwrap_or_else(|e| e.into_inner()) {
         return port;
     }
     // Cache the VM now so later Rust threads can attach for JNI callbacks
@@ -117,17 +149,22 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
             std::sync::atomic::Ordering::SeqCst,
         );
     }
+    // ndk-context globals for foxy-api's open-url helper (external links).
+    foxy_api::server::init_android_context(
+        VM_PTR.load(std::sync::atomic::Ordering::SeqCst) as *mut std::ffi::c_void,
+        this.as_raw() as *mut std::ffi::c_void,
+    );
+
+    // First, before anything that can fail: with panic="abort" a panic in
+    // settings/store setup would otherwise kill the activity with no
+    // diagnostic anywhere.
+    foxy_core::log::install_panic_hook();
 
     // Store settings/accounts under the app's private files dir, not the
     // cache (which the system may evict).
     if let Some(dir) = app_files_dir(&mut env, &this) {
         foxy_core::appdir::set_dir(dir);
     }
-
-    // First, before anything that can fail: with panic="abort" a panic in
-    // settings/store setup would otherwise kill the activity with no
-    // diagnostic anywhere.
-    foxy_core::log::install_panic_hook();
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -200,14 +237,18 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
         return -1;
     };
     let port = addr.port();
-    *PORT.lock().unwrap() = Some(port as i32);
-    *ENGINE.lock().unwrap() = Some(engine);
-    *SERVER.lock().unwrap() = Some(handle);
-    *RUNTIME.lock().unwrap() = Some(rt);
+    *PORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(port as i32);
+    *ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine);
+    *SERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    *RUNTIME.lock().unwrap_or_else(|e| e.into_inner()) = Some(rt);
     // The runtime's worker threads keep the server tasks alive while the
-    // Runtime sits in the static; park a thread so nothing drops it early.
-    std::thread::spawn(|| loop {
-        std::thread::park();
+    // Runtime sits in the static; park one keeper thread (once, ever) so
+    // nothing drops it early.
+    static KEEPER: std::sync::Once = std::sync::Once::new();
+    KEEPER.call_once(|| {
+        std::thread::spawn(|| loop {
+            std::thread::park();
+        });
     });
     port as jni::sys::jint
 }
@@ -220,10 +261,16 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStop(
     _env: jni::JNIEnv,
     _this: jni::objects::JObject,
 ) {
-    *PORT.lock().unwrap() = None;
-    let engine = ENGINE.lock().unwrap().take();
-    let server = SERVER.lock().unwrap().take();
-    let rt = RUNTIME.lock().unwrap().take();
+    *PORT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // Release the service global ref and callbacks: a destroyed service
+    // must not be callable through stale hooks.
+    let _ = SERVICE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    foxy_net::process_bypass::set_protect_hook(None);
+    foxy_net::tun::set_tun_establish_hook(None);
+    foxy_net::tun::clear_tun_fd();
+    let engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let server = SERVER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(rt) = rt {
         rt.block_on(async {
             if let Some(engine) = engine {

@@ -23,6 +23,8 @@ public class TodnetVpnService extends VpnService {
     private ParcelFileDescriptor tunnel;
 
     private native void nativeProvideTunFd(int fd);
+    private native void nativeRegisterService();
+    private native void nativeTunnelRevoked();
 
     /** Establishes a fresh tunnel fd and returns it detached (-1 on failure). */
     public synchronized int establishTunnel() {
@@ -41,6 +43,12 @@ public class TodnetVpnService extends VpnService {
         builder.addRoute("::", 0);
         builder.addDnsServer("198.18.0.2");
         builder.setMtu(1500);
+        // Our own control-plane/edge traffic must never enter the TUN
+        // (it would loop or blackhole while the session rebuilds).
+        try {
+            builder.addDisallowedApplication("org.todnet.rust");
+        } catch (Exception ignored) {
+        }
         tunnel = builder.establish();
         if (tunnel == null) {
             return -1;
@@ -56,16 +64,23 @@ public class TodnetVpnService extends VpnService {
     }
 
     @Override
+    public void onCreate() {
+        super.onCreate();
+        // Register for JNI callbacks WITHOUT establishing a tunnel: routes
+        // are only installed when Rust asks (on a TUN connect), so simply
+        // launching the app can never blackhole the device.
+        nativeRegisterService();
+    }
+
+    @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        int fd = establishTunnel();
-        if (fd >= 0) {
-            nativeProvideTunFd(fd);
-        }
-        return START_STICKY;
+        // Registration happens in onCreate; starting again is a no-op.
+        return START_NOT_STICKY;
     }
 
     @Override
     public void onRevoke() {
+        nativeTunnelRevoked();
         closeTunnel();
         stopSelf();
     }

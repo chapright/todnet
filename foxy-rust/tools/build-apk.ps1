@@ -48,8 +48,11 @@ $Parts = $Version.Split('.')
 function Get-Part([int]$Index) {
     if ($Index -lt $Parts.Count -and $Parts[$Index] -match '^\d+$') { [int]$Parts[$Index] } else { 0 }
 }
-# 1.0.0 -> 1000, 1.2.3 -> 1023. Keeps the existing versionCode baseline.
-$VersionCode = (Get-Part 0) * 1000 + (Get-Part 1) * 10 + (Get-Part 2)
+# 1.0.0 -> 10000, 1.2.7 -> 10207. Monotonic across minor/major bumps
+# (the old *1000/*10 form collided at 1.2.10 vs 1.3.0 and went backwards
+# at 1.10.0, which Android refuses as a downgrade).
+if ((Get-Part 1) -gt 99 -or (Get-Part 2) -gt 99) { throw "version parts must be <= 99 for versionCode derivation" }
+$VersionCode = (Get-Part 0) * 10000 + (Get-Part 1) * 100 + (Get-Part 2)
 
 $TargetConfig = @{
     "arm64-v8a"   = @{ Target = "aarch64-linux-android"; Clang = "aarch64-linux-android" }
@@ -68,9 +71,9 @@ if (-not $Ndk) { throw "No usable NDK found under $env:ANDROID_HOME\ndk" }
 $NdkHome = $Ndk.FullName
 
 $Toolchain = Join-Path $NdkHome "toolchains\llvm\prebuilt\windows-x86_64\bin"
-$Clang = Join-Path $Toolchain "${ClangPrefix}34-clang.cmd"
-if (-not (Test-Path $Clang)) { $Clang = Join-Path $Toolchain "${ClangPrefix}26-clang.cmd" }
-if (-not (Test-Path $Clang)) { throw "No Android clang wrapper found in $Toolchain for $Abi" }
+$Clang = Get-ChildItem $Toolchain -Filter "${ClangPrefix}*-clang.cmd" -ErrorAction SilentlyContinue |
+    Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+if (-not $Clang) { throw "No Android clang wrapper found in $Toolchain for $Abi" }
 $EnvSuffix = $Target -replace '-','_'
 $env:ANDROID_NDK_HOME = $NdkHome
 $env:ANDROID_NDK = $NdkHome
@@ -85,7 +88,7 @@ Set-Item "env:CARGO_TARGET_$($EnvSuffix.ToUpper())_AR" (Join-Path $Toolchain "ll
 Set-Item "env:CARGO_TARGET_$($EnvSuffix.ToUpper())_RANLIB" (Join-Path $Toolchain "llvm-ranlib.exe")
 
 Write-Host "Building libtodnet_android.so for $Target (NDK: $NdkHome)..." -ForegroundColor Cyan
-cargo build --release -p todnet-android --lib --target $Target
+cargo build --locked --release -p todnet-android --lib --target $Target
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
 $SoSrc = Join-Path $Root "target\$Target\release\libtodnet_android.so"
@@ -151,6 +154,8 @@ if (Test-Path $Unsigned) { Remove-Item $Unsigned -Force }
 
 Write-Host "Compiling resources..." -ForegroundColor Cyan
 $AndroidJar = Join-Path $env:ANDROID_HOME "platforms\android-34\android.jar"
+if (-not (Test-Path $AndroidJar)) { throw "android-34 platform jar not found at $AndroidJar (install platform 34)" }
+if (-not (Test-Path (Join-Path $BT "d8.bat"))) { throw "d8 not found in $BT" }
 $ResZip = Join-Path $Stage "res.zip"
 & $aapt2 compile --dir (Join-Path $Root "apps\android\res") -o $ResZip
 if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed" }
@@ -204,7 +209,14 @@ if (Test-Path $Aligned) { Remove-Item $Aligned -Force }
 if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
 
 Write-Host "Signing with the release keystore..." -ForegroundColor Cyan
-& $apksigner sign --ks $Keystore --ks-key-alias $KeyAlias --ks-pass "pass:$StorePass" --key-pass "pass:$KeyPass" $Aligned
+# Prefer env-var passwords (not visible in process listings) when set.
+if ($env:TODNET_ANDROID_STORE_PASS) {
+    $KeyPassEnv = if ($env:TODNET_ANDROID_KEY_PASS) { $env:TODNET_ANDROID_KEY_PASS } else { $env:TODNET_ANDROID_STORE_PASS }
+    $env:TODNET_ANDROID_KEY_PASS = $KeyPassEnv
+    & $apksigner sign --ks $Keystore --ks-key-alias $KeyAlias --ks-pass "env:TODNET_ANDROID_STORE_PASS" --key-pass "env:TODNET_ANDROID_KEY_PASS" $Aligned
+} else {
+    & $apksigner sign --ks $Keystore --ks-key-alias $KeyAlias --ks-pass "pass:$StorePass" --key-pass "pass:$KeyPass" $Aligned
+}
 if ($LASTEXITCODE -ne 0) { throw "apksigner failed" }
 Copy-Item $Aligned $Apk -Force
 if (Test-Path "$Aligned.idsig") { Remove-Item "$Aligned.idsig" -Force }

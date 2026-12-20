@@ -79,13 +79,21 @@ static PROTECT_HOOK: Mutex<Option<Arc<dyn Fn(std::os::unix::io::RawFd) -> bool +
     Mutex::new(None);
 
 #[cfg(target_os = "android")]
-pub fn set_protect_hook(hook: Arc<dyn Fn(std::os::unix::io::RawFd) -> bool + Send + Sync>) {
-    *PROTECT_HOOK.lock() = Some(hook);
+pub fn set_protect_hook(hook: Option<Arc<dyn Fn(std::os::unix::io::RawFd) -> bool + Send + Sync>>) {
+    *PROTECT_HOOK.lock() = hook;
+}
+
+#[cfg(target_os = "android")]
+pub fn protect_registered() -> bool {
+    PROTECT_HOOK.lock().is_some()
 }
 
 #[cfg(target_os = "android")]
 pub fn protect_socket(fd: std::os::unix::io::RawFd) -> bool {
-    match PROTECT_HOOK.lock().as_ref() {
+    // Clone the hook out first: never hold the registry lock across a JNI
+    // callback (which can re-enter Rust).
+    let hook = PROTECT_HOOK.lock().clone();
+    match hook {
         Some(hook) => hook(fd),
         None => false,
     }

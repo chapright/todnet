@@ -993,9 +993,17 @@ button.loc-item { width: 100%; font: inherit; color: inherit; }
 }
 
 /* Android app: no window chrome, no desktop-only affordances. */
-body.is-android .win-controls {
+body.is-android .win-controls,
+body.is-android #cmdBtn {
   display: none;
 }
 body.is-android .topbar {
   padding-inline: 12px;
+}
+body.is-android .tab,
+body.is-android .btn {
+  min-height: 44px;
+}
+body.is-android .input {
+  font-size: 16px;
 }

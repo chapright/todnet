@@ -25,6 +25,9 @@ ipstack = "1"
 parking_lot.workspace = true
 reqwest.workspace = true
 
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",

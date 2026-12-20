@@ -247,7 +247,14 @@ impl Dialer {
                             continue;
                         }
                     };
-                    crate::process_bypass::protect_socket(sock.as_raw_fd());
+                    if crate::process_bypass::protect_registered()
+                        && !crate::process_bypass::protect_socket(sock.as_raw_fd())
+                    {
+                        last = Some(std::io::Error::other(
+                            "socket could not be protected from the VPN tunnel",
+                        ));
+                        continue;
+                    }
                     match sock
                         .connect_timeout(&socket2::SockAddr::from(*addr), Duration::from_secs(10))
                     {
@@ -1471,7 +1478,7 @@ impl Engine {
         // the generation lock while applying it so a concurrent disconnect
         // cannot restore the old proxy and then have this stale attempt
         // enable it again afterwards.
-        if !cfg.tun_mode && cfg.set_system_proxy {
+        if !cfg.tun_mode && cfg.set_system_proxy && cfg!(target_os = "windows") {
             let generation = self.generation.lock();
             if *generation != gen {
                 return Ok(());

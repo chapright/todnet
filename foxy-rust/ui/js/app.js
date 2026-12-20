@@ -17,6 +17,11 @@ const shellParams = new URLSearchParams(location.search);
 if (shellParams.has('native') || !!(window.chrome && window.chrome.webview)) {
   document.body.classList.add('native-shell');
 }
+// Android WebView: mark from the UA at boot so phone rules (no window
+// chrome, touch targets) apply from first paint, not after the first poll.
+if (/android/i.test(navigator.userAgent || '')) {
+  document.body.classList.add('is-android');
+}
 
 /* ---------------- safe DOM helpers ---------------- */
 
@@ -947,7 +952,7 @@ function buildVpnView() {
     setText(locMeta, loc && loc.latencyMs ? `${loc.latencyMs}ms ›` : `${t('loc.change')} ›`);
     segSet(modeSeg, cfg.tunMode ? 'tun' : 'proxy');
 
-    const needAdmin = !!cfg.tunMode && !state.elevated;
+    const needAdmin = state.platform !== 'android' && !!cfg.tunMode && !state.elevated;
     const pendingSwitch = connected && (!!cfg.tunMode !== (st.mode === 'tun'));
     const mKey = needAdmin ? 'admin' : (pendingSwitch ? 'switch' : '');
     if (mKey !== modeHintKey) {
@@ -1288,6 +1293,25 @@ function buildSettingsView() {
   const sysProxyRow = row(t('set.sysProxy'), sysProxy);
   const startupRow = row(t('set.startup'), startup);
   const minimizedRow = row(t('set.minimized'), minimized);
+  // Bypass controls are desktop mechanisms (route pins / owner-PID table);
+  // on Android they would silently do nothing, so they are hidden there.
+  const bypassDomainsBlock = el('div', {}, [
+    el('div', { class: 'row-sub', text: t('set.bypass') }),
+    el('div', { class: 'toolbar', style: 'margin:6px 0 0' }, [
+      el('div', { style: 'flex:1 1 auto' }, [bypassIn]),
+      btn(t('set.add'), { onClick: addBypass }),
+    ]),
+    bypassChips,
+  ]);
+  const bypassAppsBlock = el('div', {}, [
+    el('div', { class: 'row-sub', style: 'margin-top:12px', text: t('set.bypassApps') }),
+    el('div', { class: 'row-sub', text: t('set.bypassAppsHint') }),
+    el('div', { class: 'toolbar', style: 'margin:6px 0 0' }, [
+      btn(t('set.chooseApps'), { onClick: toggleProcPicker }),
+    ]),
+    procPicker,
+    procChips,
+  ]);
 
   wrap.append(
     el('div', { class: 'view-head' }, [el('h1', { class: 'view-title', text: t('nav.settings') })]),
@@ -1314,19 +1338,8 @@ function buildSettingsView() {
     el('details', { class: 'card details-box' }, [
       el('summary', { text: `${t('set.sec.advanced')} ▾` }),
       el('div', { style: 'padding:0 14px 14px' }, [
-        el('div', { class: 'row-sub', text: t('set.bypass') }),
-        el('div', { class: 'toolbar', style: 'margin:6px 0 0' }, [
-          el('div', { style: 'flex:1 1 auto' }, [bypassIn]),
-          btn(t('set.add'), { onClick: addBypass }),
-        ]),
-        bypassChips,
-        el('div', { class: 'row-sub', style: 'margin-top:12px', text: t('set.bypassApps') }),
-        el('div', { class: 'row-sub', text: t('set.bypassAppsHint') }),
-        el('div', { class: 'toolbar', style: 'margin:6px 0 0' }, [
-          btn(t('set.chooseApps'), { onClick: toggleProcPicker }),
-        ]),
-        procPicker,
-        procChips,
+        bypassDomainsBlock,
+        bypassAppsBlock,
       ]),
       el('div', { class: 'row-sep' }),
       row(t('set.transport'), transportSeg),
@@ -1368,6 +1381,8 @@ function buildSettingsView() {
     sysProxyRow.hidden = isAndroid;
     startupRow.hidden = isAndroid;
     minimizedRow.hidden = isAndroid;
+    bypassDomainsBlock.hidden = isAndroid;
+    bypassAppsBlock.hidden = isAndroid;
     startup.setAttribute('aria-checked', String(!!cfg.launchAtStartup));
     minimized.setAttribute('aria-checked', String(!!cfg.startMinimized));
 

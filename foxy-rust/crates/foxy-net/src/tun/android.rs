@@ -8,8 +8,9 @@
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};
-use std::os::unix::io::{FromRawFd, RawFd};
+use std::os::unix::io::{AsRawFd as _, FromRawFd as _, RawFd};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -21,37 +22,70 @@ use super::{dns, icmp, TunHandle};
 use crate::engine::Dialer;
 use crate::stats::Stats;
 
-static TUN_FD: Mutex<Option<RawFd>> = Mutex::new(None);
-static ESTABLISH_HOOK: Mutex<Option<Arc<dyn Fn() -> Option<RawFd> + Send + Sync>>> =
-    Mutex::new(None);
+type EstablishHook = Arc<dyn Fn() -> Option<RawFd> + Send + Sync>;
 
-/// Called from JNI (`TodnetVpnService`): publish an established TUN fd for
-/// the next `start_tun`. Ownership transfers to Rust.
+static TUN_FILE: Mutex<Option<File>> = Mutex::new(None);
+static ESTABLISH_HOOK: Mutex<Option<EstablishHook>> = Mutex::new(None);
+
+/// Called from JNI (`TodnetVpnService`): park an established TUN fd for
+/// the next `start_tun`. Ownership transfers to Rust; replacing a parked
+/// fd closes the previous one (dropping the old `File`).
 pub fn provide_tun_fd(fd: i32) {
-    if fd >= 0 {
-        *TUN_FD.lock() = Some(fd);
+    if fd < 0 {
+        return;
     }
+    // SAFETY: fd from VpnService establish().detachFd(), ownership ours.
+    let file = unsafe { File::from_raw_fd(fd) };
+    *TUN_FILE.lock() = Some(file);
+}
+
+/// Drop any parked fd (revoked tunnel / runtime stop). Closing it ends
+/// the Java service's TUN interface as well.
+pub fn clear_tun_fd() {
+    let _ = TUN_FILE.lock().take();
 }
 
 /// Registry for the re-establish callback: when no fd is parked, Rust asks
 /// the Java service to establish a fresh one (each connect after a
 /// disconnect closed the previous fd).
-pub fn set_establish_hook(hook: Arc<dyn Fn() -> Option<RawFd> + Send + Sync>) {
-    *ESTABLISH_HOOK.lock() = Some(hook);
+pub fn set_establish_hook(hook: Option<EstablishHook>) {
+    *ESTABLISH_HOOK.lock() = hook;
 }
 
-fn take_tun_file() -> Option<File> {
-    let parked = TUN_FD.lock().take();
-    let fd = parked.or_else(|| {
-        ESTABLISH_HOOK
-            .lock()
-            .as_ref()
-            .and_then(|hook| hook())
-            .filter(|fd| *fd >= 0)
-    })?;
-    // SAFETY: the fd came from VpnService.detached establish(), ownership
-    // transferred to us; nobody else closes it.
-    Some(unsafe { File::from_raw_fd(fd) })
+fn parked_file() -> Option<File> {
+    TUN_FILE.lock().take()
+}
+
+/// Acquire the TUN fd: a parked one if the service already established
+/// it, else via the Java establish hook. The service registers its hooks
+/// shortly after launch, and a TUN connect can race that — wait briefly
+/// for registration instead of failing the first connect.
+async fn acquire_tun_file() -> Option<File> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    let mut tried_hook = false;
+    loop {
+        if let Some(file) = parked_file() {
+            return Some(file);
+        }
+        if !tried_hook {
+            let hook = ESTABLISH_HOOK.lock().clone();
+            if let Some(hook) = hook {
+                tried_hook = true;
+                // The hook runs Java Builder.establish() over JNI: keep it
+                // off the async workers.
+                if let Ok(Some(fd)) = tokio::task::spawn_blocking(move || hook()).await {
+                    if fd >= 0 {
+                        // SAFETY: fd ownership transferred via detachFd().
+                        return Some(unsafe { File::from_raw_fd(fd) });
+                    }
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 struct AndroidDevice {
@@ -59,6 +93,17 @@ struct AndroidDevice {
     cur: Vec<u8>,
     pos: usize,
     writer: Arc<Mutex<File>>,
+    reader_alive: Arc<AtomicBool>,
+    reader_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for AndroidDevice {
+    fn drop(&mut self) {
+        self.reader_alive.store(false, Ordering::SeqCst);
+        if let Some(handle) = self.reader_handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl AsyncRead for AndroidDevice {
@@ -91,10 +136,23 @@ impl AsyncWrite for AndroidDevice {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let mut guard = self.writer.lock();
-        match guard.write(buf) {
-            Ok(n) => Poll::Ready(Ok(n)),
-            Err(e) => Poll::Ready(Err(e)),
+        // The fd is non-blocking (reader thread shares the file status):
+        // retry briefly on a full kernel queue instead of stalling the
+        // worker indefinitely.
+        for _ in 0..200 {
+            match guard.write(buf) {
+                Ok(n) => return Poll::Ready(Ok(n)),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => return Poll::Ready(Err(e)),
+            }
         }
+        Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "TUN write queue full",
+        )))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -126,30 +184,60 @@ fn is_sinkholed_ipv6(ip: std::net::IpAddr) -> bool {
     matches!(ip, std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none())
 }
 
+fn ipv4_of(ip: std::net::IpAddr) -> Option<std::net::Ipv4Addr> {
+    match ip {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    }
+}
+
 pub async fn start(
     dialer: Arc<Dialer>,
     stats: Arc<Stats>,
     doh_host: &str,
 ) -> Result<TunHandle, String> {
-    let file = take_tun_file()
+    let file = acquire_tun_file()
+        .await
         .ok_or_else(|| "Android VPN service is not ready yet; reconnect in a moment".to_string())?;
+    // Non-blocking so the reader thread can poll its alive flag and exit
+    // deterministically on drop instead of blocking in read() forever.
+    {
+        use std::os::fd::AsFd;
+        let flags = unsafe { libc::fcntl(file.as_fd().as_raw_fd(), libc::F_GETFL) };
+        if flags >= 0 {
+            unsafe {
+                libc::fcntl(
+                    file.as_fd().as_raw_fd(),
+                    libc::F_SETFL,
+                    flags | libc::O_NONBLOCK,
+                );
+            };
+        }
+    }
     let reader_file = file
         .try_clone()
         .map_err(|e| format!("cloning the TUN fd: {e}"))?;
     let writer = Arc::new(Mutex::new(file));
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(128);
-    std::thread::spawn(move || {
+    let reader_alive = Arc::new(AtomicBool::new(true));
+    let reader_alive_thread = reader_alive.clone();
+    let reader_handle = std::thread::spawn(move || {
         let mut reader = reader_file;
         let mut buf = vec![0u8; 65535];
-        loop {
+        while reader_alive_thread.load(Ordering::SeqCst) {
             match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => std::thread::sleep(Duration::from_millis(2)),
                 Ok(n) => {
                     if tx.blocking_send(buf[..n].to_vec()).is_err() {
                         break;
                     }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
             }
         }
     });
@@ -159,6 +247,8 @@ pub async fn start(
         cur: Vec::new(),
         pos: 0,
         writer: writer.clone(),
+        reader_alive,
+        reader_handle: Some(reader_handle),
     };
     let emitter = Arc::new(AndroidEmitter {
         writer: writer.clone(),
@@ -175,6 +265,8 @@ pub async fn start(
     let stack = ipstack::IpStack::new(stack_config, device);
     let dns = Arc::new(dns::DnsRelay::new(dialer.clone(), doh_host));
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let drain = Arc::new(AtomicBool::new(false));
+    let closing = Arc::new(AtomicBool::new(false));
     let task = tokio::spawn(forward_loop_android(
         stack,
         dialer,
@@ -182,6 +274,8 @@ pub async fn start(
         dns,
         emitter,
         shutdown_rx,
+        drain.clone(),
+        closing.clone(),
     ));
     foxy_core::log::info_at(
         foxy_core::log::Layer::DataLink,
@@ -192,6 +286,9 @@ pub async fn start(
         adapter_ip: "198.18.0.1/32".to_string(),
         task: Some(task),
         shutdown: shutdown_tx,
+        drain,
+        closing,
+        ipv6_sinkhole: true,
     })
 }
 
@@ -202,9 +299,40 @@ async fn forward_loop_android(
     dns: Arc<dns::DnsRelay>,
     raw: Arc<AndroidEmitter>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    drain: Arc<AtomicBool>,
+    _closing: Arc<AtomicBool>,
 ) {
     let mut children = tokio::task::JoinSet::new();
+    // Warm the DoH relay now so the first user query doesn't pay setup.
+    let warm_dns = dns.clone();
+    children.spawn(async move { warm_dns.warm().await });
+    let mut draining = false;
     loop {
+        if drain.load(Ordering::SeqCst) {
+            // Kill switch: keep pumping (and sinkholing) but refuse every
+            // flow — packets are dropped, never forwarded.
+            if !draining {
+                children.abort_all();
+                draining = true;
+                foxy_core::log::warn_at(
+                    foxy_core::log::Layer::DataLink,
+                    "tun(android): kill switch active — draining packets",
+                );
+            }
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                res = stack.accept() => {
+                    if res.is_err() {
+                        foxy_core::log::error_at(
+                            foxy_core::log::Layer::Network,
+                            "tun(android): packet pump ended while draining",
+                        );
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
         tokio::select! {
             _ = shutdown.changed() => break,
             res = stack.accept() => {
@@ -231,7 +359,13 @@ async fn forward_loop_android(
                             raw.emit(&packet);
                         }
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        foxy_core::log::error_at(
+                            foxy_core::log::Layer::Network,
+                            format!("tun(android): packet pump ended: {e}"),
+                        );
+                        break;
+                    }
                 }
             }
         }
@@ -390,9 +524,7 @@ async fn handle_udp_android(
         if n == 0 {
             return;
         }
-        if let (std::net::IpAddr::V4(server), std::net::IpAddr::V4(client_ip)) =
-            (dest.ip(), client.ip())
-        {
+        if let (Some(server), Some(client_ip)) = (ipv4_of(dest.ip()), ipv4_of(client.ip())) {
             let packet = icmp::port_unreachable(server, client_ip, client.port(), dest.port());
             raw.emit(&packet);
         }
