@@ -3462,7 +3462,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tod-api"
-version = "1.3.5"
+version = "1.3.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -3486,7 +3486,7 @@ dependencies = [
 
 [[package]]
 name = "tod-auth"
-version = "1.3.5"
+version = "1.3.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3509,7 +3509,7 @@ dependencies = [
 
 [[package]]
 name = "tod-core"
-version = "1.3.5"
+version = "1.3.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3524,7 +3524,7 @@ dependencies = [
 
 [[package]]
 name = "tod-net"
-version = "1.3.5"
+version = "1.3.7"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3553,7 +3553,7 @@ dependencies = [
 
 [[package]]
 name = "todnet-android"
-version = "1.3.5"
+version = "1.3.7"
 dependencies = [
  "android-activity",
  "anyhow",
@@ -3568,7 +3568,7 @@ dependencies = [
 
 [[package]]
 name = "todnet-windows"
-version = "1.3.5"
+version = "1.3.7"
 dependencies = [
  "anyhow",
  "image",

@@ -1166,9 +1166,9 @@ async fn handle_tcp(
     // refused here (dropping the stream resets it) and the client falls
     // back to IPv4. IPv4-mapped IPv6 keeps the normal path.
     if is_sinkholed_ipv6(dest.ip()) {
-        tod_core::log::throttled_at(
+        icmp::note_sinkhole_refusal();
+        tod_core::log::debug_at(
             tod_core::log::Layer::Transport,
-            &format!("ipv6-sinkhole:{dest}"),
             format!("flow={flow_id} refusing IPv6 flow {client} -> {dest} (sinkhole)"),
         );
         return;
@@ -1182,9 +1182,8 @@ async fn handle_tcp(
         && (dest_v4 == Some(netcfg::DNS_ADDRESS)
             || dest_v4.is_some_and(|v4| v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18))
     {
-        tod_core::log::throttled_at(
+        tod_core::log::debug_at(
             tod_core::log::Layer::Transport,
-            &format!("relay-addr:{dest}"),
             format!("flow={flow_id} refusing flow to the tunnel resolver address {dest}"),
         );
         return;
@@ -1258,14 +1257,25 @@ async fn handle_tcp(
     let upstream = match dial_result {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
-            tod_core::log::throttled_at(
-                tod_core::log::Layer::Session,
-                &format!("dial:{authority}:{e}"),
-                format!(
-                    "flow={flow_id} tun: cannot reach {authority} (from {client}): {}",
-                    explain_dial_error(&e)
-                ),
-            );
+            if e.contains("Prohibited") {
+                tod_core::log::throttled_info_at(
+                    tod_core::log::Layer::Session,
+                    &format!("dial-policy:{authority}"),
+                    format!(
+                        "flow={flow_id} tun: cannot reach {authority} (from {client}): {} (edge egress policy refusal — expected)",
+                        explain_dial_error(&e)
+                    ),
+                );
+            } else {
+                tod_core::log::throttled_at(
+                    tod_core::log::Layer::Session,
+                    &format!("dial:{authority}:{e}"),
+                    format!(
+                        "flow={flow_id} tun: cannot reach {authority} (from {client}): {}",
+                        explain_dial_error(&e)
+                    ),
+                );
+            }
             return;
         }
         Err(_) => {

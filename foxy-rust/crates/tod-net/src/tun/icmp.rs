@@ -11,6 +11,7 @@
 //! TCP without the user ever noticing.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const ICMP_DEST_UNREACHABLE: u8 = 3;
 const ICMP_PORT_UNREACHABLE: u8 = 3;
@@ -56,6 +57,20 @@ pub fn port_unreachable(
     let csum = internet_checksum(&out[..20]);
     out[10..12].copy_from_slice(&csum.to_be_bytes());
     out
+}
+
+static SINKHOLE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a sinkhole refusal; every 50th emits one INFO summary line.
+/// Per-flow refusals themselves are DEBUG (expected behavior, not faults).
+pub fn note_sinkhole_refusal() {
+    let n = SINKHOLE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_multiple_of(50) {
+        tod_core::log::info_at(
+            tod_core::log::Layer::Transport,
+            format!("IPv6 sinkhole: {n} IPv6 connections refused so far (apps fall back to IPv4)"),
+        );
+    }
 }
 
 const ICMPV6_DEST_UNREACHABLE: u8 = 1;

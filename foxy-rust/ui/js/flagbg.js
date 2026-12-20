@@ -35,21 +35,35 @@ export function dotSpacingFor(w, h) {
   return Math.max(10, Math.min(12, s || 10));
 }
 
-/// Fit of the flag sample into the window: contain-fit scaled up by 15%,
-/// so at most ~13% is cropped on any axis (the whole flag stays
-/// recognizable — e.g. Australia's Union Jack and Southern Cross) while
-/// the unused margins fade softly into the base (handled in drawLayer).
-export function fitTransform(winW, winH, flagW = FLAG_W, flagH = FLAG_H) {
-  let scale = Math.min(winW / flagW, winH / flagH) * 1.15;
-  // Portrait phones: contain-fit would leave the flag a thin strip in a
-  // sea of empty base. Scale up until the flag fills ~62% of the height
-  // (cropping the sides, keeping the recognizable center/bands).
-  const minHeight = winH * 0.62;
-  if (flagH * scale < minHeight) scale = minHeight / flagH;
+/// Flags kept upright even on portrait screens: rotation would turn the
+/// coat of arms / Sun of May sideways, which reads clearly wrong. Every
+/// other flag rotates 90° on portrait so it fills the tall screen.
+export const NO_ROTATE_FLAGS = new Set(['ES', 'AR']);
+
+/// Fit of the flag sample into the window.
+/// - Landscape: cover scaling, crop capped at ~20% (1.25× contain), plus a
+///   small horizontal nudge so emblems sit right of the centered card
+///   column instead of exactly behind it.
+/// - Portrait (aspect < 0.8): rotate the flag 90° (swap sample axes) and
+///   cover up to ~37% crop — a rotated 2:1 flag fills a phone screen
+///   almost exactly. Upright exceptions keep the contain*1.25 fit.
+export function fitTransform(winW, winH, flagW = FLAG_W, flagH = FLAG_H, code = '') {
+  const rotated =
+    winW / winH < 0.8 && !NO_ROTATE_FLAGS.has(String(code || '').toUpperCase());
+  const fw = rotated ? flagH : flagW;
+  const fh = rotated ? flagW : flagH;
+  const contain = Math.min(winW / fw, winH / fh);
+  const cover = Math.max(winW / fw, winH / fh);
+  let scale = Math.min(cover, contain * (rotated ? 1.6 : 1.25));
+  let ox = (winW - fw * scale) / 2;
+  if (!rotated && winW > winH) ox += winW * 0.05;
   return {
     scale,
-    ox: (winW - flagW * scale) / 2,
-    oy: (winH - flagH * scale) / 2,
+    ox,
+    oy: (winH - fh * scale) / 2,
+    rotated,
+    fw,
+    fh,
   };
 }
 
@@ -170,17 +184,21 @@ function refreshBaseRgb() {
 }
 
 function drawLayer(layer, w, h, spacing, dpr, tSec) {
-  const { scale, ox, oy } = fitTransform(w, h);
-  const right = ox + FLAG_W * scale;
-  const bottom = oy + FLAG_H * scale;
+  const { scale, ox, oy, rotated, fw, fh } = fitTransform(w, h, FLAG_W, FLAG_H, layer.code);
+  const right = ox + fw * scale;
+  const bottom = oy + fh * scale;
   const data = layer.data;
   ctx.globalAlpha = FLAG_OPACITY * layer.alpha;
   for (let y = spacing / 2; y < h; y += spacing) {
     if (y < oy || y > bottom) continue; // no stray dots outside the flag
-    const fy = Math.min(FLAG_H - 1, Math.max(0, Math.floor((y - oy) / scale)));
     for (let x = spacing / 2; x < w; x += spacing) {
       if (x < ox || x > right) continue;
-      const fx = Math.min(FLAG_W - 1, Math.max(0, Math.floor((x - ox) / scale)));
+      // Sample coordinates in the unrotated flag; rotation maps the
+      // display x axis to flag y (inverted) and display y to flag x.
+      const du = (x - ox) / (fw * scale);
+      const dv = (y - oy) / (fh * scale);
+      const fx = Math.min(FLAG_W - 1, Math.max(0, Math.floor(rotated ? dv * FLAG_W : du * FLAG_W)));
+      const fy = Math.min(FLAG_H - 1, Math.max(0, Math.floor(rotated ? (1 - du) * FLAG_H : dv * FLAG_H)));
       const idx = (fy * FLAG_W + fx) * 4;
       if (data[idx + 3] < 128) continue;
       const wave = waveDisplacement(x, y, tSec, !reducedMotion);
@@ -206,11 +224,21 @@ function drawLayer(layer, w, h, spacing, dpr, tSec) {
   }
 }
 
+/// Visible viewport in CSS px. Prefer visualViewport: on Android the
+/// layout viewport can lag the system-bar insets being applied, which
+/// left the flag sized/anchored wrong at startup.
+function viewportSize() {
+  const vv = window.visualViewport;
+  return {
+    w: vv ? vv.width : window.innerWidth,
+    h: vv ? vv.height : window.innerHeight,
+  };
+}
+
 function drawFrame(tSec) {
   if (!ctx || !canvas) return;
   const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
-  const w = window.innerWidth;
-  const h = window.innerHeight;
+  const { w, h } = viewportSize();
   ctx.globalCompositeOperation = 'source-over';
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   if (!layers.length) return;
@@ -222,8 +250,9 @@ function drawFrame(tSec) {
 function sizeCanvas() {
   if (!canvas) return;
   const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
-  canvas.width = Math.round(window.innerWidth * dpr);
-  canvas.height = Math.round(window.innerHeight * dpr);
+  const { w, h } = viewportSize();
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
   // light theme on a light base: dots still read via the scrim gradient.
   if (reducedMotion) drawFrame(0);
 }
@@ -282,13 +311,16 @@ export function initFlagBackground() {
         startLoop();
       }
     });
-  window.addEventListener('resize', () => {
+  const onResize = () => {
     sizeCanvas();
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       if (!reducedMotion && layers.length) drawFrame(performance.now() / 1000);
     }, 120);
-  });
+  };
+  window.addEventListener('resize', onResize);
+  window.addEventListener('orientationchange', onResize);
+  window.visualViewport?.addEventListener('resize', onResize);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       stopLoop();

@@ -227,7 +227,8 @@ html[lang="fa"] input {
 /* ---------------- top bar ---------------- */
 
 .topbar {
-  height: 44px;
+  height: auto;
+  min-height: 44px;
   flex: 0 0 auto;
   display: flex;
   align-items: center;
@@ -268,6 +269,7 @@ body:not(.native-shell) .topbar { padding-inline: 12px; }
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  max-height: 100%;
   padding: 3px;
   border-radius: var(--r-sm);
   background: var(--surface-2);
@@ -439,6 +441,8 @@ body.native-shell .win-controls { display: flex; }
 
 .exit-pill {
   align-self: flex-start;
+  max-width: 100%;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -527,18 +531,27 @@ body.native-shell .win-controls { display: flex; }
 
 /* ---------------- metrics & alerts ---------------- */
 
+/* One glass surface for the whole metrics card; dividers are thin rgba
+   lines inside it (cells themselves stay transparent). */
 .metrics-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 1px;
-  background: var(--border);
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
+  border: 1px solid var(--glass-border);
+  border-radius: 18px;
   overflow: hidden;
+  background:
+    linear-gradient(135deg, var(--glass-highlight) 0%, transparent 30%),
+    var(--glass-tint);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  backdrop-filter: blur(22px) saturate(160%);
+  box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-highlight);
 }
 .metric-cell {
-  background: var(--surface);
+  background: transparent;
   padding: 11px 12px;
+}
+.metric-cell + .metric-cell {
+  border-inline-start: 1px solid var(--glass-border);
 }
 .metric-label { font-size: 11px; color: var(--text-3); }
 .metric-val { margin-top: 2px; font-size: 14px; font-weight: 600; }
@@ -837,6 +850,7 @@ button.loc-item { width: 100%; font: inherit; color: inherit; }
   grid-template-columns: 64px 52px minmax(0, 1fr);
   gap: 8px;
   padding: 2px 12px;
+  padding-inline-end: 18px;
 }
 .log-row:hover { background: var(--surface-2); }
 .log-t { color: var(--text-3); }
@@ -845,7 +859,7 @@ button.loc-item { width: 100%; font: inherit; color: inherit; }
 .log-lvl.DEBUG { color: var(--text-3); }
 .log-lvl.WARN { color: var(--warn); }
 .log-lvl.ERROR { color: var(--danger); }
-.log-msg { white-space: pre-wrap; word-break: break-word; }
+.log-msg { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* ---------------- modals & toasts ---------------- */
 
@@ -976,6 +990,10 @@ button.loc-item { width: 100%; font: inherit; color: inherit; }
   .acct-pill { max-width: 64px; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   #viewport .toolbar .input { flex: 1 1 120px !important; }
   .metrics-grid { grid-template-columns: minmax(0, 1fr); }
+  .metric-cell + .metric-cell {
+    border-inline-start: 0;
+    border-top: 1px solid var(--glass-border);
+  }
   .viewport { padding: 14px; }
   /* Phone layout: roomier touch targets, no zoom-on-focus for inputs
      (16px), single-column lists, rows wrap instead of overflowing. */

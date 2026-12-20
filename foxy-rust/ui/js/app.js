@@ -916,7 +916,10 @@ function buildVpnView() {
       exitPill.className = 'exit-pill ltr';
       const ms = st.exitLatencyMs ? ` · ${st.exitLatencyMs}ms` : '';
       const cc = st.exitCountry ? ` · ${st.exitCountry}` : '';
-      setText(exitPill, `${st.exitIp}${cc}${ms} · ${t('common.copy')}`);
+      // Middle-truncate long IPv6 exits so country/latency/Copy stay visible.
+      const ip = String(st.exitIp);
+      const shownIp = ip.length > 22 ? `${ip.slice(0, 10)}…${ip.slice(-9)}` : ip;
+      setText(exitPill, `${shownIp}${cc}${ms} · ${t('common.copy')}`);
       exitPill.onclick = () => copyText(st.exitIp, t('common.copied'));
     } else {
       exitPill.hidden = true;
@@ -1505,7 +1508,11 @@ function buildLogsView() {
   function renderSummary() {
     const st = state.status || {};
     const errRec = [...records].reverse().find((r) => String(r.entry.level).toUpperCase() === 'ERROR');
-    const warnRec = [...records].reverse().find((r) => String(r.entry.level).toUpperCase() === 'WARN');
+    // Expected sinkhole refusals are not warnings worth alarming about.
+    const warnRec = [...records].reverse().find(
+      (r) => String(r.entry.level).toUpperCase() === 'WARN'
+        && !String(r.entry.message).includes('(sinkhole)'),
+    );
     if (st.state === 'error' || errRec) {
       const msg = (st.error || (errRec && errRec.entry.message) || '');
       const info = describeError(msg);
@@ -1647,7 +1654,14 @@ function updateTopbar() {
 
   const acct = document.getElementById('acctBtn');
   const signedIn = !!(state.user && state.user.signedIn);
-  setText(acct, signedIn ? (state.user.email || t('acct.title')) : t('cta.signin'));
+  // On phone widths the full address cannot fit the bar: show the
+  // account initial (full address stays in the account menu).
+  const narrow = window.innerWidth < 480;
+  const acctLabel = signedIn
+    ? (narrow ? String(state.user.email || '?').charAt(0).toUpperCase()
+              : (state.user.email || t('acct.title')))
+    : t('cta.signin');
+  setText(acct, acctLabel);
   acct.onclick = () => (signedIn ? openAccountModal() : openLoginModal());
 
   const maxBtn = document.getElementById('tbMax');

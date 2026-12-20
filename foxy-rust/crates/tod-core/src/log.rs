@@ -412,6 +412,16 @@ const MAX_THROTTLE_KEYS: usize = 4096;
 
 /// Layer-aware throttled warning: one line per key per 60 seconds.
 pub fn throttled_at(layer: Layer, key: &str, msg: String) {
+    throttled_at_level(layer, Level::WARN, key, msg);
+}
+
+/// Throttled info: for expected-but-noteworthy events (e.g. edge egress
+/// policy refusals) that must not read as faults in the log views.
+pub fn throttled_info_at(layer: Layer, key: &str, msg: String) {
+    throttled_at_level(layer, Level::INFO, key, msg);
+}
+
+fn throttled_at_level(layer: Layer, level: Level, key: &str, msg: String) {
     static LAST: OnceLock<Mutex<ThrottleState>> = OnceLock::new();
     let map = LAST.get_or_init(|| {
         Mutex::new(ThrottleState {
@@ -436,7 +446,7 @@ pub fn throttled_at(layer: Layer, key: &str, msg: String) {
     }
     m.last.insert(key.to_string(), now);
     drop(m);
-    record(layer, Level::WARN, msg);
+    record(layer, level, msg);
 }
 
 #[cfg(test)]

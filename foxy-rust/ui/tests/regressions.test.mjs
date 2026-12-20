@@ -181,15 +181,23 @@ test('flag background helpers validate codes and grid sizing', () => {
   assert.equal(dotSpacingFor(320, 240), 10);
   assert.equal(dotSpacingFor(0, 0), 10);
 
-  // Contain-fit scaled by 1.15: at most ~13% cropped on any axis.
+  // Landscape: cover capped at 1.25x contain (~20% crop), nudged right.
   const wide = fitTransform(1600, 900);
-  assert.ok(Math.abs(wide.scale - Math.min(1600 / 256, 900 / 192) * 1.15) < 1e-9);
-  assert.ok(wide.ox > 0 && wide.oy < 0);
-  assert.ok(Math.abs(wide.oy) <= (192 * wide.scale) * 0.075);
-  // Portrait phone: boosted so the flag fills ~62% of the height.
+  assert.ok(Math.abs(wide.scale - Math.min(1600 / 256, 900 / 192) * 1.25) < 1e-9);
+  assert.equal(wide.rotated, false);
+  assert.ok(wide.oy < 0);
+  // Portrait phone: flag rotates 90 degrees and covers (capped 1.6x).
   const tall = fitTransform(500, 1000);
-  assert.ok(Math.abs(tall.scale - (1000 * 0.62) / 192) < 1e-9);
-  assert.ok(tall.ox < 0 && tall.oy > 0);
+  assert.equal(tall.rotated, true);
+  assert.equal(tall.fw, 192);
+  assert.equal(tall.fh, 256);
+  assert.ok(Math.abs(tall.scale - Math.max(500 / 192, 1000 / 256)) < 1e-9);
+  assert.ok(tall.ox <= 0 && tall.oy <= 0);
+  // Emblem flags stay upright in portrait.
+  const tallEs = fitTransform(500, 1000, 256, 192, 'ES');
+  assert.equal(tallEs.rotated, false);
+  const tallAr = fitTransform(500, 1000, 256, 192, 'AR');
+  assert.equal(tallAr.rotated, false);
 
   // Animated wave moves and shades; reduced-motion is a neutral static dot.
   const a = waveDisplacement(100, 50, 1.25);

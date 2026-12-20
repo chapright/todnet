@@ -385,9 +385,9 @@ async fn handle_tcp_android(
     let dest = tcp.peer_addr();
 
     if is_sinkholed_ipv6(dest.ip()) {
-        tod_core::log::throttled_at(
+        icmp::note_sinkhole_refusal();
+        tod_core::log::debug_at(
             tod_core::log::Layer::Transport,
-            &format!("ipv6-sinkhole:{dest}"),
             format!("flow={flow_id} refusing IPv6 flow {client} -> {dest} (sinkhole)"),
         );
         return;
@@ -398,9 +398,8 @@ async fn handle_tcp_android(
                 || (v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
         })
     {
-        tod_core::log::throttled_at(
+        tod_core::log::debug_at(
             tod_core::log::Layer::Transport,
-            &format!("relay-addr:{dest}"),
             format!("flow={flow_id} refusing flow to the tunnel resolver address {dest}"),
         );
         return;
@@ -444,11 +443,21 @@ async fn handle_tcp_android(
     let upstream = match dial_result {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
-            tod_core::log::throttled_at(
-                tod_core::log::Layer::Session,
-                &format!("dial:{authority}:{e}"),
-                format!("flow={flow_id} tun: cannot reach {authority} (from {client}): {e}"),
-            );
+            if e.contains("Prohibited") {
+                tod_core::log::throttled_info_at(
+                    tod_core::log::Layer::Session,
+                    &format!("dial-policy:{authority}"),
+                    format!(
+                        "flow={flow_id} tun: cannot reach {authority} (from {client}): {e} (edge egress policy refusal — expected)"
+                    ),
+                );
+            } else {
+                tod_core::log::throttled_at(
+                    tod_core::log::Layer::Session,
+                    &format!("dial:{authority}:{e}"),
+                    format!("flow={flow_id} tun: cannot reach {authority} (from {client}): {e}"),
+                );
+            }
             return;
         }
         Err(_) => return,
