@@ -2125,6 +2125,15 @@ impl Engine {
                 // access token, not the expired proxy pass. Fetching a fresh
                 // pass on wake keeps the session alive without waiting for a
                 // 401 from the edge.
+                let late_secs = (chrono::Utc::now() - expires).num_seconds();
+                if late_secs > 0 {
+                    tod_core::log::info_at(
+                        tod_core::log::Layer::Session,
+                        format!(
+                            "session={gen} proxy pass renewal waking late ({late_secs}s past expiry); refreshing now"
+                        ),
+                    );
+                }
                 match tokio::time::timeout(
                     Duration::from_secs(15),
                     fetch_pass_with_retry(&access_token),

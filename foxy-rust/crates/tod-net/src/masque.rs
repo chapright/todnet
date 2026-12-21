@@ -409,10 +409,11 @@ pub async fn dial_h2(
         };
         match attempt.await {
             Ok(t) => {
-                tod_core::log::debug_at(
+                tod_core::log::info_at(
                     tod_core::log::Layer::Transport,
                     format!(
-                        "edge TCP connected peer={addr} connect_ms={}",
+                        "edge TCP connected host={} peer={addr} connect_ms={}",
+                        edge.host,
                         tcp_started.elapsed().as_millis()
                     ),
                 );
@@ -499,6 +500,10 @@ pub async fn dial_h2(
     let keepalive_conn_abort = conn_abort.clone();
     let probe_notify = Arc::new(tokio::sync::Notify::new());
     let keepalive_probe = probe_notify.clone();
+    let token = Arc::new(parking_lot::Mutex::new(bearer_token.to_string()));
+    let in_flight = Arc::new(AtomicI64::new(0));
+    let keepalive_in_flight = in_flight.clone();
+    let keepalive_host = edge.host.clone();
     let keepalive = tokio::spawn(async move {
         let Some(mut ping_pong) = ping_pong else {
             return;
@@ -511,34 +516,89 @@ pub async fn dial_h2(
         interval.tick().await;
         let mut last_ping_ok: Option<std::time::Instant> = None;
         while keepalive_alive.load(Ordering::Relaxed) {
-            let is_probe = tokio::select! {
+            let mut is_probe = tokio::select! {
                 _ = interval.tick() => false,
                 _ = keepalive_probe.notified() => true,
             };
             if !keepalive_alive.load(Ordering::Relaxed) {
                 break;
             }
-            if is_probe
-                && last_ping_ok.is_some_and(|at| at.elapsed() < PROBE_DEBOUNCE)
-            {
+            if is_probe && last_ping_ok.is_some_and(|at| at.elapsed() < PROBE_DEBOUNCE) {
                 continue;
             }
-            // 25s for periodic ticks (mobile radios/AP roams stall longer
-            // than a desktop NIC); 8s for probes triggered by a 20s CONNECT
-            // timeout so a dead session is replaced promptly.
+            let ping_started = std::time::Instant::now();
+            let in_flight_now = keepalive_in_flight.load(Ordering::Relaxed);
+            if is_probe {
+                tod_core::log::info_at(
+                    tod_core::log::Layer::Presentation,
+                    format!(
+                        "HTTP/2 liveness probe ping starting host={keepalive_host} in_flight={in_flight_now}"
+                    ),
+                );
+            }
             let ping_timeout = if is_probe {
                 PROBE_PING_TIMEOUT
             } else {
                 PERIODIC_PING_TIMEOUT
             };
-            match tokio::time::timeout(ping_timeout, ping_pong.ping(h2::Ping::opaque())).await {
+            let ping_fut = ping_pong.ping(h2::Ping::opaque());
+            tokio::pin!(ping_fut);
+            let deadline = tokio::time::sleep(ping_timeout);
+            tokio::pin!(deadline);
+            let outcome = loop {
+                if is_probe {
+                    tokio::select! {
+                        res = &mut ping_fut => break Ok(res),
+                        _ = &mut deadline => break Err(()),
+                    }
+                } else {
+                    tokio::select! {
+                        res = &mut ping_fut => break Ok(res),
+                        _ = &mut deadline => break Err(()),
+                        _ = keepalive_probe.notified() => {
+                            // Escalate an already-in-flight 25s periodic ping
+                            // down to PROBE_PING_TIMEOUT so DNS/CONNECT
+                            // failures don't wait the full 25s.
+                            is_probe = true;
+                            let elapsed_ms = ping_started.elapsed().as_millis();
+                            let new_deadline = tokio::time::Instant::now() + PROBE_PING_TIMEOUT;
+                            if new_deadline < deadline.deadline() {
+                                deadline.as_mut().reset(new_deadline);
+                            }
+                            tod_core::log::info_at(
+                                tod_core::log::Layer::Presentation,
+                                format!(
+                                    "HTTP/2 liveness probe escalated in-flight ping host={keepalive_host} elapsed_ms={elapsed_ms} in_flight={}",
+                                    keepalive_in_flight.load(Ordering::Relaxed)
+                                ),
+                            );
+                        }
+                    }
+                }
+            };
+            let rtt_ms = ping_started.elapsed().as_millis();
+            match outcome {
                 Ok(Ok(_)) => {
                     last_ping_ok = Some(std::time::Instant::now());
+                    if is_probe || rtt_ms >= 1000 {
+                        tod_core::log::info_at(
+                            tod_core::log::Layer::Presentation,
+                            format!(
+                                "HTTP/2 {} ping ok host={keepalive_host} rtt_ms={rtt_ms} in_flight={}",
+                                if is_probe { "liveness probe" } else { "keepalive" },
+                                keepalive_in_flight.load(Ordering::Relaxed)
+                            ),
+                        );
+                    }
                 }
                 Ok(Err(error)) => {
                     tod_core::log::warn_at(
                         tod_core::log::Layer::Presentation,
-                        format!("HTTP/2 keepalive ping failed: reason={:?}", error.reason()),
+                        format!(
+                            "HTTP/2 keepalive ping failed host={keepalive_host} reason={:?} elapsed_ms={rtt_ms} in_flight={}",
+                            error.reason(),
+                            keepalive_in_flight.load(Ordering::Relaxed)
+                        ),
                     );
                     keepalive_alive.store(false, Ordering::Relaxed);
                     // A failed keepalive means the edge session is dead. Abort
@@ -548,15 +608,14 @@ pub async fn dial_h2(
                     let _ = keepalive_dead.send(true);
                     break;
                 }
-                Err(_) => {
+                Err(()) => {
                     tod_core::log::warn_at(
                         tod_core::log::Layer::Presentation,
-                        if is_probe {
-                            "HTTP/2 liveness probe ping timed out after CONNECT timeout"
-                                .to_string()
-                        } else {
-                            "HTTP/2 keepalive ping timed out".to_string()
-                        },
+                        format!(
+                            "HTTP/2 {} ping timed out host={keepalive_host} elapsed_ms={rtt_ms} in_flight={}",
+                            if is_probe { "liveness probe" } else { "keepalive" },
+                            keepalive_in_flight.load(Ordering::Relaxed)
+                        ),
                     );
                     keepalive_alive.store(false, Ordering::Relaxed);
                     keepalive_conn_abort.abort();
@@ -567,9 +626,6 @@ pub async fn dial_h2(
         }
     });
     let keepalive_abort = keepalive.abort_handle();
-
-    let token = Arc::new(parking_lot::Mutex::new(bearer_token.to_string()));
-    let in_flight = Arc::new(AtomicI64::new(0));
     Ok(MasqueSession {
         handle: Arc::new(H2Handle {
             sender,
@@ -615,12 +671,20 @@ impl MasqueSession {
     pub fn protect_edge_socket(&self) {
         #[cfg(target_os = "android")]
         if let Some(fd) = self.handle.edge_fd {
-            if crate::process_bypass::protect_registered()
-                && !crate::process_bypass::protect_socket(fd)
-            {
+            if !crate::process_bypass::protect_registered() {
                 tod_core::log::warn_at(
                     tod_core::log::Layer::Session,
-                    "the edge socket could not be protected from the VPN tunnel",
+                    format!("edge socket fd={fd} could not be protected: VpnService not registered"),
+                );
+            } else if !crate::process_bypass::protect_socket(fd) {
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Session,
+                    format!("edge socket fd={fd} could not be protected from the VPN tunnel"),
+                );
+            } else {
+                tod_core::log::info_at(
+                    tod_core::log::Layer::Session,
+                    format!("edge socket protected fd={fd} host={}", self.handle.proxy_host),
                 );
             }
         }
@@ -680,6 +744,13 @@ impl MasqueSession {
             tokio::time::timeout_at(deadline, self.handle.capacity.clone().acquire_owned())
                 .await
                 .map_err(|_| {
+                    tod_core::log::warn_at(
+                        tod_core::log::Layer::Session,
+                        format!(
+                            "flow={flow_id} CONNECT timeout phase=capacity target={authority} in_flight={}",
+                            self.handle.in_flight.load(Ordering::Relaxed)
+                        ),
+                    );
                     self.request_liveness_probe();
                     MasqueError::OpenTimeout(timeout)
                 })?
@@ -726,6 +797,14 @@ impl MasqueSession {
         sender = tokio::time::timeout_at(deadline, sender.ready())
             .await
             .map_err(|_| {
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Session,
+                    format!(
+                        "flow={flow_id} stream={stream_id} CONNECT timeout phase=h2_ready target={authority} elapsed_ms={} in_flight={}",
+                        started.elapsed().as_millis(),
+                        self.handle.in_flight.load(Ordering::Relaxed)
+                    ),
+                );
                 self.request_liveness_probe();
                 MasqueError::OpenTimeout(timeout)
             })?
@@ -749,12 +828,28 @@ impl MasqueSession {
         let (response_fut, send_stream) = tokio::time::timeout_at(deadline, send)
             .await
             .map_err(|_| {
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Session,
+                    format!(
+                        "flow={flow_id} stream={stream_id} CONNECT timeout phase=send_request target={authority} elapsed_ms={} in_flight={}",
+                        started.elapsed().as_millis(),
+                        self.handle.in_flight.load(Ordering::Relaxed)
+                    ),
+                );
                 self.request_liveness_probe();
                 MasqueError::OpenTimeout(timeout)
             })??;
         let response = tokio::time::timeout_at(deadline, response_fut)
             .await
             .map_err(|_| {
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Session,
+                    format!(
+                        "flow={flow_id} stream={stream_id} CONNECT timeout phase=response_headers target={authority} elapsed_ms={} in_flight={}",
+                        started.elapsed().as_millis(),
+                        self.handle.in_flight.load(Ordering::Relaxed)
+                    ),
+                );
                 self.request_liveness_probe();
                 MasqueError::OpenTimeout(timeout)
             })?
