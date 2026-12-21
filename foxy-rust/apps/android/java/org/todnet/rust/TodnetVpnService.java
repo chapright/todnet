@@ -32,10 +32,13 @@ public class TodnetVpnService extends VpnService {
 
     private ParcelFileDescriptor tunnel;
     private volatile boolean isForeground = false;
+    private android.net.ConnectivityManager.NetworkCallback networkCallback;
 
     private native void nativeProvideTunFd(int fd);
     private native void nativeRegisterService();
+    private native void nativeUnregisterService();
     private native void nativeTunnelRevoked();
+    private native void nativeNetworkChanged();
 
     private void ensureChannel() {
         NotificationManager nm = getSystemService(NotificationManager.class);
@@ -78,8 +81,8 @@ public class TodnetVpnService extends VpnService {
                 startForeground(NOTIFICATION_ID, n);
             }
             isForeground = true;
-        } catch (Exception ignored) {
-            // Permission or OS restriction: fall back silently.
+        } catch (Exception e) {
+            android.util.Log.e("TodnetVpn", "startForeground failed", e);
         }
     }
 
@@ -102,9 +105,8 @@ public class TodnetVpnService extends VpnService {
         Builder builder = new Builder();
         builder.setSession("Todnet");
         builder.setBlocking(false);
-        if (Build.VERSION.SDK_INT >= 29) {
-            builder.setMetered(false);
-        }
+        // Do not force setMetered(false): cellular VPN connections should
+        // remain metered so Data Saver and background quotas stay honest.
         // Persistent system notification while the tunnel is up (the
         // status-bar VPN key plus an entry in the shade; tapping it
         // reopens the app).
@@ -150,6 +152,26 @@ public class TodnetVpnService extends VpnService {
         // are only installed when Rust asks (on a TUN connect), so simply
         // launching the app can never blackhole the device.
         nativeRegisterService();
+        try {
+            android.net.ConnectivityManager cm =
+                    getSystemService(android.net.ConnectivityManager.class);
+            if (cm != null) {
+                networkCallback = new android.net.ConnectivityManager.NetworkCallback() {
+                    @Override
+                    public void onAvailable(android.net.Network network) {
+                        nativeNetworkChanged();
+                    }
+
+                    @Override
+                    public void onLost(android.net.Network network) {
+                        nativeNetworkChanged();
+                    }
+                };
+                cm.registerDefaultNetworkCallback(networkCallback);
+            }
+        } catch (Exception e) {
+            android.util.Log.w("TodnetVpn", "could not register network callback", e);
+        }
     }
 
     @Override
@@ -170,6 +192,18 @@ public class TodnetVpnService extends VpnService {
 
     @Override
     public void onDestroy() {
+        if (networkCallback != null) {
+            try {
+                android.net.ConnectivityManager cm =
+                        getSystemService(android.net.ConnectivityManager.class);
+                if (cm != null) {
+                    cm.unregisterNetworkCallback(networkCallback);
+                }
+            } catch (Exception ignored) {
+            }
+            networkCallback = null;
+        }
+        nativeUnregisterService();
         demoteForeground();
         closeTunnel();
         super.onDestroy();

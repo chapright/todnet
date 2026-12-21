@@ -342,6 +342,10 @@ impl Dialer {
         exe: Option<String>,
     ) -> Result<AnyStream, String> {
         let started = std::time::Instant::now();
+        if self.blocked.load(Ordering::Relaxed) {
+            self.record("blocked", flow_id, &authority, "kill switch active");
+            return Err("blocked by kill switch".to_string());
+        }
         if self.bypass.matches(&authority) {
             tod_core::log::info_at(
                 tod_core::log::Layer::Network,
@@ -553,6 +557,7 @@ async fn direct_dial(authority: &str) -> std::io::Result<tokio::net::TcpStream> 
             .await
         {
             Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
                 tod_core::log::debug_at(
                     tod_core::log::Layer::Transport,
                     format!(
@@ -658,6 +663,10 @@ pub struct Engine {
     /// IPs resolved for the pending rotation target while the old session
     /// was still alive (see `request_edge_rotation`).
     next_rebuild_ips: Mutex<Option<(String, Vec<std::net::IpAddr>)>>,
+    /// Pinned IPs for the active edge host, recorded on initial connect (or
+    /// fresh resolution) so a TUN rebuild does not re-resolve through the
+    /// dead tunnel's DNS relay.
+    last_edge_ips: Mutex<Option<(String, Vec<std::net::IpAddr>)>>,
     last_rotation: Mutex<Option<std::time::Instant>>,
     /// Replacements whose new session died almost immediately. Reset by any
     /// session that lives for longer than [`RAPID_DEATH_WINDOW`] so a single
@@ -813,6 +822,7 @@ impl Engine {
             last_config: Mutex::new(None),
             next_rebuild_location: Mutex::new(None),
             next_rebuild_ips: Mutex::new(None),
+            last_edge_ips: Mutex::new(None),
             last_rotation: Mutex::new(None),
             rapid_deaths: AtomicU32::new(0),
             last_pass: Mutex::new(None),
@@ -1218,6 +1228,9 @@ impl Engine {
         let edge = crate::masque::normalize_proxy_url(&location.host)
             .await
             .map_err(|e| format!("invalid proxy address {:?}: {e}", location.host))?;
+        if !edge.ips.is_empty() {
+            *self.last_edge_ips.lock() = Some((location.host.clone(), edge.ips.clone()));
+        }
         tod_core::log::info_at(
             tod_core::log::Layer::Network,
             format!(
@@ -1305,15 +1318,32 @@ impl Engine {
         );
 
         // Local listeners (retry one alternate port like Go when busy).
-        let mut socks = bind_socks(cfg.socks_port, self.dialer.clone(), self.stats.clone()).await?;
+        // On Android TUN mode, skip binding unauthenticated fixed-port
+        // loopback proxies so other apps cannot tunnel through the VPN.
+        let skip_local_proxies = cfg!(target_os = "android") && cfg.tun_mode;
+        let mut socks = if skip_local_proxies {
+            None
+        } else {
+            Some(bind_socks(cfg.socks_port, self.dialer.clone(), self.stats.clone()).await?)
+        };
         if self.cancelled(gen, &mut cancel_rx).await {
-            socks.close().await;
+            if let Some(s) = socks.take() {
+                s.close().await;
+            }
             return Err("cancelled".to_string());
         }
-        let mut http = bind_http(cfg.http_port, self.dialer.clone(), self.stats.clone()).await?;
+        let mut http = if skip_local_proxies {
+            None
+        } else {
+            Some(bind_http(cfg.http_port, self.dialer.clone(), self.stats.clone()).await?)
+        };
         if self.cancelled(gen, &mut cancel_rx).await {
-            socks.close().await;
-            http.close().await;
+            if let Some(s) = socks.take() {
+                s.close().await;
+            }
+            if let Some(h) = http.take() {
+                h.close().await;
+            }
             return Err("cancelled".to_string());
         }
 
@@ -1326,8 +1356,12 @@ impl Engine {
                 *generation != gen || *cancel_rx.borrow()
             };
             if cancelled {
-                socks.close().await;
-                http.close().await;
+                if let Some(s) = socks.take() {
+                    s.close().await;
+                }
+                if let Some(h) = http.take() {
+                    h.close().await;
+                }
                 return Err("cancelled".to_string());
             }
             // Swap out any blocked adapter holding the "Todnet" Wintun
@@ -1366,8 +1400,12 @@ impl Engine {
                 }
                 Err(e) => {
                     // Tear down listeners before failing the connect.
-                    socks.close().await;
-                    http.close().await;
+                    if let Some(s) = socks.take() {
+                        s.close().await;
+                    }
+                    if let Some(h) = http.take() {
+                        h.close().await;
+                    }
                     let mut current = self.session.lock();
                     if current
                         .as_ref()
@@ -1382,14 +1420,30 @@ impl Engine {
             None
         };
 
-        let socks_addr = socks.addr().map(|a| a.to_string()).unwrap_or_default();
-        let http_addr = http.addr().map(|a| a.to_string()).unwrap_or_default();
-        socks.start();
-        http.start();
+        let socks_addr = socks
+            .as_ref()
+            .and_then(|s| s.addr().ok())
+            .map(|a| a.to_string())
+            .unwrap_or_default();
+        let http_addr = http
+            .as_ref()
+            .and_then(|h| h.addr().ok())
+            .map(|a| a.to_string())
+            .unwrap_or_default();
+        if let Some(s) = socks.as_mut() {
+            s.start();
+        }
+        if let Some(h) = http.as_mut() {
+            h.start();
+        }
 
         if !session.is_alive() {
-            socks.close().await;
-            http.close().await;
+            if let Some(s) = socks.take() {
+                s.close().await;
+            }
+            if let Some(h) = http.take() {
+                h.close().await;
+            }
             if let Some(tun) = tun_handle.take() {
                 tun.close().await;
             }
@@ -1410,8 +1464,6 @@ impl Engine {
             .quota_left_hint
             .filter(|_| quota_hint_current(cfg.quota_hint_at.as_deref(), &pass.quota_reset));
         let effective_left = self.anchor_quota(tod_core::parse_quota(&pass.quota_left), hint);
-        let mut socks = Some(socks);
-        let mut http = Some(http);
         // Previous generations' slots, taken out at publication so they can
         // be closed below instead of being overwritten (and leaked) while
         // their accept tasks keep the old ports bound.
@@ -1901,7 +1953,7 @@ impl Engine {
                 return false;
             }
             attempt += 1;
-            match self.dial_edge(&cfg, &location, &mut pass).await {
+            match self.dial_edge(gen, &cfg, &location, &mut pass).await {
                 Ok(session) => {
                     let session = Arc::new(session);
                     // Publish the replacement under the generation lock: a
@@ -1935,6 +1987,9 @@ impl Engine {
                         return false;
                     };
 
+                    if *self.generation.lock() != gen {
+                        return false;
+                    }
                     *self.last_pass.lock() = Some(pass.clone());
                     let effective_left =
                         self.anchor_quota(tod_core::parse_quota(&pass.quota_left), None);
@@ -2012,6 +2067,7 @@ impl Engine {
     /// instead of dropping the whole connection.
     async fn dial_edge(
         &self,
+        gen: u64,
         cfg: &ConnectConfig,
         location: &Location,
         pass: &mut Option<tod_auth::ProxyPassInfo>,
@@ -2032,7 +2088,9 @@ impl Engine {
             .await
             {
                 Ok(Ok(fresh)) => {
-                    *self.last_pass.lock() = Some(fresh.clone());
+                    if *self.generation.lock() == gen {
+                        *self.last_pass.lock() = Some(fresh.clone());
+                    }
                     *pass = Some(fresh);
                 }
                 Ok(Err(error)) => tod_core::log::warn_at(
@@ -2052,16 +2110,23 @@ impl Engine {
         if active.expires_at() <= chrono::Utc::now() {
             return Err("the proxy pass expired before the edge could be reached".to_string());
         }
-        // Re-resolve for every attempt: a previous address may have been a
-        // transient or synthetic answer. Exception: a rotation target
-        // whose IPs were resolved (and pinned) while the old session was
-        // still alive — re-resolving now would go through the dead
-        // tunnel's DNS relay and stall.
+        // Reuse pinned IPs for this edge host (rotation target first, then
+        // the active edge's last resolved IPs) so a TUN rebuild does not
+        // re-resolve through the dead tunnel's DNS relay and deadlock.
         let cached_ips = {
-            let guard = self.next_rebuild_ips.lock();
-            match guard.as_ref() {
+            let rot = self.next_rebuild_ips.lock();
+            match rot.as_ref() {
                 Some((host, ips)) if *host == location.host && !ips.is_empty() => Some(ips.clone()),
-                _ => None,
+                _ => {
+                    drop(rot);
+                    let last = self.last_edge_ips.lock();
+                    match last.as_ref() {
+                        Some((host, ips)) if *host == location.host && !ips.is_empty() => {
+                            Some(ips.clone())
+                        }
+                        _ => None,
+                    }
+                }
             }
         };
         let edge = match cached_ips {
@@ -2069,9 +2134,16 @@ impl Engine {
                 let (host, port) = split_host_port(&location.host);
                 crate::masque::EdgeAddr { host, port, ips }
             }
-            None => crate::masque::normalize_proxy_url(&location.host)
-                .await
-                .map_err(|e| format!("invalid edge address: {e}"))?,
+            None => {
+                let resolved = crate::masque::normalize_proxy_url(&location.host)
+                    .await
+                    .map_err(|e| format!("invalid edge address: {e}"))?;
+                if !resolved.ips.is_empty() && *self.generation.lock() == gen {
+                    *self.last_edge_ips.lock() =
+                        Some((location.host.clone(), resolved.ips.clone()));
+                }
+                resolved
+            }
         };
         match tokio::time::timeout(
             Duration::from_secs(20),
@@ -2261,10 +2333,17 @@ impl Engine {
             t.close().await;
         }
         self.teardown_listeners().await;
+        // Abort teardown cleanup if a newer connect started meanwhile.
+        if *self.generation.lock() != gen {
+            return;
+        }
         self.sysproxy.lock().restore();
         self.set_proxy_owned(false);
         self.last_config.lock().take();
         self.last_pass.lock().take();
+        self.next_rebuild_location.lock().take();
+        self.next_rebuild_ips.lock().take();
+        self.last_edge_ips.lock().take();
         self.stop_pass_renewal();
         self.rapid_deaths.store(0, Ordering::Relaxed);
         self.stats.reset();
@@ -2280,6 +2359,63 @@ impl Engine {
         tod_core::log::info_at(
             tod_core::log::Layer::Application,
             "tunnel disconnected and local listeners stopped".to_string(),
+        );
+    }
+
+    /// Trigger an immediate liveness probe on the live edge session (e.g.
+    /// after an OS network handover or wake from sleep).
+    pub fn request_probe(&self) {
+        if let Some(session) = self.session.lock().as_ref() {
+            session.request_liveness_probe();
+        }
+    }
+
+    /// Called when the OS revokes or closes the TUN interface (e.g. Android
+    /// `VpnService.onRevoke` or TUN reader EOF). Transitions the engine out
+    /// of `Connected` so the UI and notification never lie about protection.
+    pub async fn tunnel_lost(&self, reason: &str) {
+        let gen = {
+            let mut generation = self.generation.lock();
+            *generation += 1;
+            *generation
+        };
+        let kill_switch = self
+            .last_config
+            .lock()
+            .as_ref()
+            .is_some_and(|c| c.kill_switch);
+        let session = self.session.lock().take();
+        if let Some(session) = &session {
+            session.close();
+        }
+        drop(session);
+        let tun = self.tun.lock().take();
+        if let Some(t) = tun {
+            if kill_switch {
+                t.stop_forwarding();
+                *self.blocked_tun.lock() = Some(t);
+            } else {
+                t.close().await;
+            }
+        }
+        self.teardown_listeners().await;
+        if !kill_switch {
+            self.sysproxy.lock().restore();
+            self.set_proxy_owned(false);
+        }
+        self.stop_pass_renewal();
+        self.rapid_deaths.store(0, Ordering::Relaxed);
+        self.stats.reset();
+        *self.quota_anchor.lock() = None;
+        self.update_status_if_gen(gen, |st| {
+            st.state = ConnState::Error;
+            st.error = Some(reason.to_string());
+            st.blocked = kill_switch;
+            st.verifying = false;
+        });
+        tod_core::log::warn_at(
+            tod_core::log::Layer::Platform,
+            format!("tunnel lost (kill_switch={kill_switch}): {reason}"),
         );
     }
 

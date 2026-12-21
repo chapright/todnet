@@ -3,7 +3,7 @@
 ; (tools\build-release.ps1 does this for you)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #error "MyAppVersion must be passed via /DMyAppVersion=..."
 #endif
 #define MyAppName "Todnet"
 #define MyAppPublisher "Todnet (unofficial)"
@@ -24,6 +24,7 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64compatible
 ArchitecturesAllowed=x64compatible
+CloseApplications=yes
 UninstallDisplayIcon={app}\{#MyAppExeName}
 
 [Languages]
@@ -44,6 +45,8 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; \
     ValueName: "Todnet"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; \
     Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; \
+    ValueName: "Todnet"; Flags: uninsdeletevalue
 
 [Code]
 // WebView2 is a runtime dependency. The app detects it at startup, but a

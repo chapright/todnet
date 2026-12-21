@@ -84,11 +84,21 @@ async fn acquire_tun_file() -> Option<File> {
     }
 }
 
+/// Wrapper to register a non-owning TUN fd with Tokio's epoll via `AsyncFd`.
+struct WriteFd(RawFd);
+
+impl std::os::unix::io::AsRawFd for WriteFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0
+    }
+}
+
 struct AndroidDevice {
-    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
     cur: Vec<u8>,
     pos: usize,
     writer: Arc<Mutex<File>>,
+    write_ready: Option<tokio::io::unix::AsyncFd<WriteFd>>,
     reader_alive: Arc<AtomicBool>,
     wake_wr: RawFd,
     reader_handle: Option<std::thread::JoinHandle<()>>,
@@ -97,6 +107,12 @@ struct AndroidDevice {
 impl Drop for AndroidDevice {
     fn drop(&mut self) {
         self.reader_alive.store(false, Ordering::SeqCst);
+        // Drop the receiver BEFORE joining the reader thread so a reader
+        // blocked in `blocking_send` on a full channel exits immediately
+        // instead of deadlocking.
+        drop(self.rx.take());
+        // Deregister epoll fd before the underlying File can be closed.
+        drop(self.write_ready.take());
         if self.wake_wr >= 0 {
             let b = [1u8];
             unsafe { libc::write(self.wake_wr, b.as_ptr().cast(), 1) };
@@ -118,7 +134,10 @@ impl AsyncRead for AndroidDevice {
         out: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         if self.pos >= self.cur.len() {
-            match self.rx.poll_recv(cx) {
+            let Some(rx) = self.rx.as_mut() else {
+                return Poll::Ready(Ok(()));
+            };
+            match rx.poll_recv(cx) {
                 Poll::Ready(Some(packet)) => {
                     self.cur = packet;
                     self.pos = 0;
@@ -140,38 +159,35 @@ impl AsyncWrite for AndroidDevice {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        // Never hold the writer mutex across a wait so AndroidEmitter
-        // cannot stall behind a congested TUN queue.
-        let fd = {
-            let mut guard = self.writer.lock();
-            match guard.write(buf) {
+        // Non-blocking write with epoll readiness via AsyncFd so we never
+        // block a Tokio worker thread or spin-wake under TUN backpressure.
+        loop {
+            match self.writer.lock().write(buf) {
                 Ok(n) => return Poll::Ready(Ok(n)),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                    guard.as_raw_fd()
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    guard.as_raw_fd()
-                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(e) => return Poll::Ready(Err(e)),
             }
-        };
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        let rc = unsafe { libc::poll(&mut pfd, 1, 5) };
-        if rc > 0 {
-            let mut guard = self.writer.lock();
-            match guard.write(buf) {
-                Ok(n) => return Poll::Ready(Ok(n)),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Poll::Ready(Err(e)),
+            let Some(write_ready) = self.write_ready.as_ref() else {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "TUN writer not ready and AsyncFd unavailable",
+                )));
+            };
+            match write_ready.poll_write_ready(cx) {
+                Poll::Ready(Ok(mut guard)) => {
+                    guard.clear_ready();
+                    match self.writer.lock().write(buf) {
+                        Ok(n) => return Poll::Ready(Ok(n)),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                        Err(e) => return Poll::Ready(Err(e)),
+                    }
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
             }
         }
-        cx.waker().wake_by_ref();
-        Poll::Pending
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -319,11 +335,16 @@ pub async fn start(
         unsafe { libc::close(wake_rd) };
     });
 
+    let write_ready = {
+        let fd = writer.lock().as_raw_fd();
+        tokio::io::unix::AsyncFd::with_interest(WriteFd(fd), tokio::io::Interest::WRITABLE).ok()
+    };
     let device = AndroidDevice {
-        rx,
+        rx: Some(rx),
         cur: Vec::new(),
         pos: 0,
         writer: writer.clone(),
+        write_ready,
         reader_alive,
         wake_wr,
         reader_handle: Some(reader_handle),

@@ -45,11 +45,14 @@ public class MainActivity extends Activity {
 
     private native int nativeStart();
     private native void nativeStop();
+    private native String nativeApiToken();
+    private native boolean nativeShouldKeepAlive();
 
     private WebView webView;
     private volatile boolean statusPolling = true;
     private volatile boolean isConnected = false;
     private volatile boolean notifRequested = false;
+    private volatile int serverPort = 0;
     private static final int VPN_PREP_REQUEST = 1;
     private static final int NOTIF_PERM_REQUEST = 2;
     private static final int NOTIFICATION_ID = TodnetVpnService.NOTIFICATION_ID;
@@ -119,17 +122,32 @@ public class MainActivity extends Activity {
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
-                String host = request.getUrl().getHost();
-                boolean local = "127.0.0.1".equals(host) || "localhost".equals(host);
+                android.net.Uri uri = request.getUrl();
+                String scheme = uri.getScheme();
+                String host = uri.getHost();
+                int port = uri.getPort();
+                boolean local = "http".equalsIgnoreCase(scheme)
+                        && ("127.0.0.1".equals(host) || "localhost".equals(host))
+                        && (serverPort > 0 && port == serverPort);
                 if (!local) {
-                    // External links (e.g. FxA pages) go to the browser.
-                    try {
-                        startActivity(new Intent(Intent.ACTION_VIEW, request.getUrl()));
-                    } catch (Exception ignored) {
+                    // Only launch external http(s) navigations from the main frame.
+                    if (request.isForMainFrame()
+                            && ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
+                        try {
+                            startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                        } catch (Exception ignored) {
+                        }
                     }
                     return true;
                 }
                 return false;
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView v, android.webkit.RenderProcessGoneDetail detail) {
+                android.util.Log.e("Todnet", "WebView renderer gone, finishing activity");
+                finish();
+                return true;
             }
         });
         setContentView(webView);
@@ -152,12 +170,22 @@ public class MainActivity extends Activity {
                     return;
                 }
                 if (port > 0) {
-                    view.loadUrl("http://127.0.0.1:" + port + "/?native=1");
+                    serverPort = port;
+                    String token = nativeApiToken();
+                    java.util.Map<String, String> headers = new java.util.HashMap<>();
+                    if (token != null && !token.isEmpty()) {
+                        headers.put("X-Todnet-Boot", token);
+                    }
+                    view.loadUrl("http://127.0.0.1:" + port + "/?native=1", headers);
                     // Only register the service silently if permission is
                     // already granted; otherwise ask on Connect via the bridge
                     // so we don't stack dialogs over the login screen.
                     if (VpnService.prepare(this) == null) {
-                        startService(new Intent(this, TodnetVpnService.class));
+                        try {
+                            startService(new Intent(this, TodnetVpnService.class));
+                        } catch (IllegalStateException | SecurityException e) {
+                            android.util.Log.w("Todnet", "could not start VPN service while backgrounded", e);
+                        }
                     }
                     startStatusNotifications(port);
                 } else {
@@ -209,6 +237,7 @@ public class MainActivity extends Activity {
 
     private void applySystemBarAppearance(boolean light) {
         int bg = light ? Color.parseColor("#f6f6f8") : Color.parseColor("#0e0e11");
+        getWindow().getDecorView().setBackgroundColor(bg);
         getWindow().setStatusBarColor(bg);
         getWindow().setNavigationBarColor(bg);
         if (webView != null) {
@@ -285,12 +314,12 @@ public class MainActivity extends Activity {
                 boolean connected = false;
                 HttpURLConnection conn = null;
                 try {
-                    String token = readTokenFile();
+                    String token = nativeApiToken();
                     conn = (HttpURLConnection) new URL(
-                            "http://127.0.0.1:" + port + "/api/state").openConnection();
+                            "http://127.0.0.1:" + port + "/api/status").openConnection();
                     conn.setConnectTimeout(3000);
                     conn.setReadTimeout(3000);
-                    if (token != null) {
+                    if (token != null && !token.isEmpty()) {
                         conn.setRequestProperty("X-Todnet-Token", token);
                     }
                     StringBuilder body = new StringBuilder();
@@ -301,14 +330,11 @@ public class MainActivity extends Activity {
                             body.append(line);
                         }
                     }
-                    JSONObject root = new JSONObject(body.toString());
-                    JSONObject status = root.optJSONObject("status");
-                    if (status != null) {
-                        connected = "connected".equals(status.optString("state"));
-                        JSONObject loc = status.optJSONObject("location");
-                        if (loc != null) {
-                            country = loc.optString("countryName", null);
-                        }
+                    JSONObject status = new JSONObject(body.toString());
+                    connected = "connected".equals(status.optString("state"));
+                    JSONObject loc = status.optJSONObject("location");
+                    if (loc != null) {
+                        country = loc.optString("countryName", null);
                     }
                 } catch (Exception ignored) {
                     // Poll again next round; notification keeps last state.
@@ -433,9 +459,9 @@ public class MainActivity extends Activity {
         if (view != null) {
             view.destroy();
         }
-        // Only tear down the tunnel when finishing and NOT actively
-        // connected; otherwise let TodnetVpnService keep the tunnel up.
-        if (isFinishing() && !isConnected) {
+        // Ask the engine synchronously whether it owns a live, connecting,
+        // or kill-switch-blocked tunnel; never rely on a stale poller flag.
+        if (isFinishing() && !nativeShouldKeepAlive()) {
             stopService(new Intent(this, TodnetVpnService.class));
             new Thread(() -> nativeStop()).start();
         }

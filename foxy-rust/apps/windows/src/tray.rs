@@ -15,19 +15,30 @@ pub struct Tray {
     toggle_id: muda::MenuId,
     quit_id: muda::MenuId,
     toggle: MenuItem,
-    is_connected: bool,
+    last_state: (tod_core::ConnState, bool),
     notice_until: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+fn tray_label_and_tip(state: tod_core::ConnState, blocked: bool) -> (&'static str, &'static str) {
+    if blocked {
+        ("Disconnect", "Todnet — Kill switch blocking")
+    } else {
+        match state {
+            tod_core::ConnState::Connected => ("Disconnect", "Todnet — Connected"),
+            tod_core::ConnState::Connecting => ("Cancel", "Todnet — Connecting…"),
+            tod_core::ConnState::Disconnecting => ("Disconnecting…", "Todnet — Disconnecting…"),
+            tod_core::ConnState::Error => ("Connect", "Todnet — Error"),
+            tod_core::ConnState::Disconnected => ("Connect", "Todnet — Disconnected"),
+        }
+    }
 }
 
 pub fn create_tray(engine: &Arc<Engine>, _url: &str) -> anyhow::Result<Tray> {
     let menu = Menu::new();
     let show = MenuItem::new("Open Todnet", true, None);
     let sep = PredefinedMenuItem::separator();
-    let toggle_label = if engine.status().state == tod_core::ConnState::Connected {
-        "Disconnect"
-    } else {
-        "Connect"
-    };
+    let st = engine.status();
+    let (toggle_label, tooltip) = tray_label_and_tip(st.state, st.blocked);
     let toggle = MenuItem::new(toggle_label, true, None);
     let quit = MenuItem::new("Quit Todnet", true, None);
     menu.append(&show)
@@ -42,7 +53,7 @@ pub fn create_tray(engine: &Arc<Engine>, _url: &str) -> anyhow::Result<Tray> {
     let show_id = show.id().clone();
     let toggle_id = toggle.id().clone();
     let quit_id = quit.id().clone();
-    let connected = engine.status().state == tod_core::ConnState::Connected;
+    let connected = st.state == tod_core::ConnState::Connected;
     let icon = crate::icons::tray_icon(
         if connected {
             crate::icons::APP_ICON
@@ -53,7 +64,7 @@ pub fn create_tray(engine: &Arc<Engine>, _url: &str) -> anyhow::Result<Tray> {
     );
 
     let tray = TrayIconBuilder::new()
-        .with_tooltip("Todnet")
+        .with_tooltip(tooltip)
         .with_menu(Box::new(menu.clone()))
         .with_icon(icon)
         .with_title("Todnet")
@@ -67,7 +78,7 @@ pub fn create_tray(engine: &Arc<Engine>, _url: &str) -> anyhow::Result<Tray> {
         toggle_id,
         quit_id,
         toggle,
-        is_connected: connected,
+        last_state: (st.state, st.blocked),
         notice_until: std::sync::Mutex::new(None),
     })
 }
@@ -96,8 +107,11 @@ pub fn poll_events(
             // Spawn on the app's runtime: proxies live there, so a
             // short-lived runtime would kill the tasks on drop.
             rt.spawn(async move {
-                if eng.status().state == tod_core::ConnState::Connected {
+                let st_now = eng.status();
+                if st_now.blocked || st_now.state == tod_core::ConnState::Connected {
                     eng.disconnect().await;
+                } else if st_now.state == tod_core::ConnState::Connecting {
+                    eng.cancel().await;
                 } else if let Err(e) = tod_api::server::connect_default(&st).await {
                     tod_core::log::warn_at(
                         tod_core::log::Layer::Application,
@@ -123,9 +137,11 @@ pub fn poll_events(
     // Keep the state-worth of the icon in step with the engine: the
     // connected fox is bright, the cold one is not, so the tray says what
     // the tunnel is doing without a hover.
-    let connected = engine.status().state == tod_core::ConnState::Connected;
-    if connected != tray.is_connected {
-        tray.is_connected = connected;
+    let st = engine.status();
+    let cur = (st.state, st.blocked);
+    if cur != tray.last_state {
+        tray.last_state = cur;
+        let connected = st.state == tod_core::ConnState::Connected;
         let _ = tray._tray.set_icon(Some(crate::icons::tray_icon(
             if connected {
                 crate::icons::APP_ICON
@@ -134,9 +150,9 @@ pub fn poll_events(
             },
             32,
         )));
-        let label = if connected { "Disconnect" } else { "Connect" };
+        let (label, tooltip) = tray_label_and_tip(st.state, st.blocked);
         tray.toggle.set_text(label);
-        let _ = tray._tray.set_tooltip(Some("Todnet"));
+        let _ = tray._tray.set_tooltip(Some(tooltip));
         *tray.notice_until.lock().unwrap() = None;
     }
     // Restore the normal tooltip after a transient notice.
@@ -147,7 +163,8 @@ pub fn poll_events(
         .is_some_and(|until| until <= std::time::Instant::now());
     if expired {
         *tray.notice_until.lock().unwrap() = None;
-        let _ = tray._tray.set_tooltip(Some("Todnet"));
+        let (_, tooltip) = tray_label_and_tip(tray.last_state.0, tray.last_state.1);
+        let _ = tray._tray.set_tooltip(Some(tooltip));
     }
     false
 }

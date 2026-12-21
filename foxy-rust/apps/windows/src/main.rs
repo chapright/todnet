@@ -32,9 +32,28 @@ async fn main() -> anyhow::Result<()> {
     win32::enable_dpi_awareness();
 
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        let msg = format!("Todnet {VERSION}");
+        #[cfg(windows)]
+        win32::message_box(&msg, "Todnet");
+        #[cfg(not(windows))]
+        println!("{msg}");
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        let msg = "Usage: Todnet.exe [--headless] [--minimized] [--verbose] [--wait-instance] [--connect-tun] [--version]";
+        #[cfg(windows)]
+        win32::message_box(msg, "Todnet");
+        #[cfg(not(windows))]
+        println!("{msg}");
+        return Ok(());
+    }
     let headless = args.iter().any(|a| a == "--headless" || a == "-headless");
     let minimized = args.iter().any(|a| a == "--minimized" || a == "-minimized");
     let verbose = args.iter().any(|a| a == "--verbose" || a == "-verbose");
+    let connect_tun = args
+        .iter()
+        .any(|a| a == "--connect-tun" || a == "-connect-tun");
     // An elevated restart passes this: the old process is still releasing
     // the single-instance lock when the new one starts.
     let wait_prev = args
@@ -69,7 +88,14 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    let settings = Arc::new(Store::new()?);
+    let settings = match Store::new() {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            #[cfg(windows)]
+            win32::message_box(&format!("Could not open settings:\n{e}"), "Todnet");
+            return Err(e.into());
+        }
+    };
     configure_logging(&settings, verbose);
     if let Some(err) = settings.load_error() {
         tod_core::log::warn_at(
@@ -140,7 +166,14 @@ async fn main() -> anyhow::Result<()> {
         format!("control service listening on {addr}"),
     );
     write_port_file(&addr);
-    tod_api::server::maybe_auto_connect(&state).await;
+    if connect_tun && tod_api::server::is_elevated() {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let _ = tod_api::server::connect_default(&st).await;
+        });
+    } else {
+        tod_api::server::maybe_auto_connect(&state).await;
+    }
 
     let url = format!(
         "http://{addr}/?native=1{}",
@@ -198,7 +231,14 @@ fn configure_logging(settings: &Store, verbose: bool) {
 }
 
 async fn run_headless(verbose: bool) -> anyhow::Result<()> {
-    let settings = Arc::new(Store::new()?);
+    let settings = match Store::new() {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            #[cfg(windows)]
+            win32::message_box(&format!("Could not open settings:\n{e}"), "Todnet");
+            return Err(e.into());
+        }
+    };
     configure_logging(&settings, verbose);
     // A headless service is just as likely to start after a crash as the GUI
     // shell, so it must self-heal the same stale TUN/proxy state.

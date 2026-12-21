@@ -315,6 +315,9 @@ function connectedCountryCode(status) {
   return '';
 }
 
+let lastAppliedTheme = '';
+let disconnectInFlight = false;
+
 async function refreshState() {
   // One poll at a time: the endpoint timeout (5s) exceeds the 1s cadence,
   // so without this guard a slow service stacks concurrent polls that can
@@ -329,7 +332,10 @@ async function refreshState() {
     const prevStatus = state.status && state.status.state;
     state = { ...fresh, settings: fresh.settings || {} };
     document.body.classList.toggle('is-android', state.platform === 'android');
-    if (state.settings.theme) applyTheme(state.settings.theme);
+    if (state.settings.theme && state.settings.theme !== lastAppliedTheme) {
+      lastAppliedTheme = state.settings.theme;
+      applyTheme(state.settings.theme);
+    }
     if (state.settings.language && state.settings.language !== prevLang) {
       applyLang(state.settings.language, { rebuild: true });
     }
@@ -340,13 +346,21 @@ async function refreshState() {
     void setFlagBackground(connectedCountryCode(state.status));
 
     // Announce connection-state transitions to assistive tech.
-    const s = (state.status && state.status.state) || 'disconnected';
-    const blocked = !!(state.status && state.status.blocked);
-    const annKey = `${s}:${blocked}`;
+    const st = state.status || {};
+    const s = st.state || 'disconnected';
+    const blocked = !!st.blocked;
+    const verifying = s === 'connected' && !!st.verifying;
+    const exitErr = s === 'connected' && typeof st.exitError === 'string' && !!st.exitError.trim();
+    const annKey = `${s}:${blocked}:${verifying}:${exitErr}`;
     if (annKey !== lastAnnounced) {
       lastAnnounced = annKey;
       const lr = document.getElementById('liveRegion');
-      if (lr && prevStatus !== undefined) lr.textContent = blocked ? t('state.blocked') : t(`state.${s}`);
+      if (lr && prevStatus !== undefined) {
+        if (blocked) lr.textContent = t('state.blocked');
+        else if (verifying) lr.textContent = t('state.verifying');
+        else if (exitErr) lr.textContent = t('state.degraded');
+        else lr.textContent = t(`state.${s}`);
+      }
     }
 
     const signedIn = !!(state.user && state.user.signedIn);
@@ -422,6 +436,7 @@ async function doConnect() {
     }
   }
   connectInFlight = true;
+  syncViews();
   try {
     await endpoints.connect({
       tunMode: !!cfg.tunMode,
@@ -436,14 +451,22 @@ async function doConnect() {
     }
   } finally {
     connectInFlight = false;
+    syncViews();
     refreshState();
   }
 }
 
 async function doDisconnect() {
+  if (disconnectInFlight) return;
+  disconnectInFlight = true;
+  syncViews();
   try { await endpoints.disconnect(); }
   catch (err) { toast((err && err.message) || t('err.generic'), 'error'); }
-  finally { refreshState(); }
+  finally {
+    disconnectInFlight = false;
+    syncViews();
+    refreshState();
+  }
 }
 
 async function doCancel() {
@@ -872,6 +895,7 @@ function buildVpnView() {
   const subEl = el('p', { class: 'hero-sub' });
   const exitPill = el('button', { class: 'exit-pill ltr', type: 'button', hidden: true });
   const ctaBtn = el('button', { class: 'cta is-primary', type: 'button', text: t('cta.connect') });
+  const unblockBtn = el('button', { class: 'cta is-secondary', type: 'button', text: t('cta.disconnect'), hidden: true, onClick: doDisconnect });
 
   const statusCard = el('div', { class: 'status-card', 'data-tone': 'idle' }, [
     el('div', { class: 'status-row' }, [
@@ -881,6 +905,7 @@ function buildVpnView() {
     el('div', {}, [titleEl, subEl]),
     exitPill,
     ctaBtn,
+    unblockBtn,
   ]);
 
   const locBadge = ccBadge('REC');
@@ -936,6 +961,7 @@ function buildVpnView() {
 
   let modeHintKey = '';
   let noticeKey = '';
+  let lastDetailsSig = '';
 
   const update = () => {
     const signedIn = !!(state.user && state.user.signedIn);
@@ -947,16 +973,24 @@ function buildVpnView() {
     const cfg = state.settings || {};
     const s = st.state || 'disconnected';
     const connected = s === 'connected';
-    const busy = s === 'connecting' || s === 'disconnecting';
+    const verifying = connected && !!st.verifying;
+    const exitErr = typeof st.exitError === 'string' && st.exitError.trim();
+    const degraded = connected && !!exitErr;
+    const busy = s === 'connecting' || s === 'disconnecting' || connectInFlight || disconnectInFlight;
     const err = s === 'error';
-    const tone = st.blocked ? 'warn' : (connected ? 'ok' : (busy ? 'busy' : (err ? 'error' : 'idle')));
+    const tone = st.blocked
+      ? 'warn'
+      : (connected ? (verifying ? 'busy' : (degraded ? 'warn' : 'ok')) : (busy ? 'busy' : (err ? 'error' : 'idle')));
     statusCard.setAttribute('data-tone', tone);
 
     const loc = st.location || preferredLocation(cfg, state.locations);
     const locTitle = loc ? (countryName(loc.countryCode) || loc.countryName || loc.countryCode) : t('loc.auto');
 
-    setText(badgeText, st.blocked ? t('state.blocked') : t(`state.${s}`));
-    setText(titleEl, st.blocked ? t('state.blocked') : t(`state.${s}`));
+    const stateLabel = st.blocked
+      ? t('state.blocked')
+      : (verifying ? t('state.verifying') : (degraded ? t('state.degraded') : t(`state.${s}`)));
+    setText(badgeText, stateLabel);
+    setText(titleEl, stateLabel);
     setText(timerEl, connected && st.connectedAt ? formatDuration(Date.now() - new Date(st.connectedAt).getTime()) : '');
 
     let hint = t('hint.disconnected');
@@ -964,12 +998,11 @@ function buildVpnView() {
     else if (connected) {
       hint = st.verifying
         ? t('hint.verifying')
-        : (st.mode === 'tun' ? t('hint.tun') : (state.platform === 'android' ? t('hint.proxyAndroid') : t('hint.proxy')));
+        : (degraded ? t('exit.failedText') : (st.mode === 'tun' ? t('hint.tun') : (state.platform === 'android' ? t('hint.proxyAndroid') : t('hint.proxy'))));
     } else if (err) hint = describeError(st.error || '').text;
     setText(subEl, hint);
 
     // Exit pill
-    const exitErr = typeof st.exitError === 'string' && st.exitError.trim();
     if (connected && exitErr) {
       exitPill.hidden = false;
       exitPill.className = 'exit-pill is-error';
@@ -991,17 +1024,22 @@ function buildVpnView() {
 
     // CTA button
     if (s === 'connecting') {
-      ctaBtn.textContent = cancelling ? t('state.disconnecting') : t('cta.cancel');
+      ctaBtn.textContent = cancelling ? t('cta.cancelling') : t('cta.cancel');
       ctaBtn.className = 'cta is-secondary';
       ctaBtn.disabled = cancelling;
       ctaBtn.onclick = doCancel;
     } else if (connected) {
-      ctaBtn.textContent = t('cta.disconnect');
+      ctaBtn.textContent = disconnectInFlight ? t('state.disconnecting') : t('cta.disconnect');
       ctaBtn.className = 'cta is-ok';
-      ctaBtn.disabled = false;
+      ctaBtn.disabled = disconnectInFlight;
       ctaBtn.onclick = doDisconnect;
-    } else if (s === 'disconnecting') {
+    } else if (s === 'disconnecting' || disconnectInFlight) {
       ctaBtn.textContent = t('state.disconnecting');
+      ctaBtn.className = 'cta is-secondary';
+      ctaBtn.disabled = true;
+      ctaBtn.onclick = null;
+    } else if (connectInFlight) {
+      ctaBtn.textContent = t('state.connecting');
       ctaBtn.className = 'cta is-secondary';
       ctaBtn.disabled = true;
       ctaBtn.onclick = null;
@@ -1011,6 +1049,10 @@ function buildVpnView() {
       ctaBtn.disabled = false;
       ctaBtn.onclick = doConnect;
     }
+    // Always offer a Disconnect escape hatch when kill switch is blocking
+    // outside the Connected state (e.g. Error / Disconnected after drop).
+    unblockBtn.hidden = !(st.blocked && !connected && s !== 'disconnecting' && !disconnectInFlight);
+    unblockBtn.disabled = disconnectInFlight;
 
     // Location & mode controls
     const cc = (loc && loc.countryCode) ? String(loc.countryCode).toUpperCase() : 'REC';
@@ -1106,7 +1148,11 @@ function buildVpnView() {
         [t('details.kill'), cfg.killSwitch ? t('common.on') : t('common.off')],
         ...(st.routeEvents || []).slice(0, 2).map((r) => [t('details.route'), `${r.route} · ${r.target}`]),
       ].filter(Boolean);
-      detailsDl.replaceChildren(...rows.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { class: 'ltr', text: v })]));
+      const detailsSig = JSON.stringify(rows);
+      if (detailsSig !== lastDetailsSig) {
+        lastDetailsSig = detailsSig;
+        detailsDl.replaceChildren(...rows.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { class: 'ltr', text: v })]));
+      }
     }
   };
 
@@ -1427,7 +1473,16 @@ function buildSettingsView() {
     el('div', { class: 'card', style: 'margin-top:12px' }, [
       el('div', { class: 'setting-row' }, [
         verEl,
-        btn(t('set.diag'), { onClick: async () => copyText(await endpoints.diagnostics(), t('set.diagCopied')) }),
+        btn(t('set.diag'), {
+          onClick: async () => {
+            try {
+              const diag = await endpoints.diagnostics();
+              copyText(diag, t('set.diagCopied'));
+            } catch (err) {
+              toast((err && err.message) || t('err.generic'), 'error');
+            }
+          },
+        }),
       ]),
     ]),
   );
@@ -1723,7 +1778,10 @@ function updateTopbar() {
   for (const b of tabs) {
     const label = b.querySelector('.tab-label');
     setText(label || b, t(`nav.${b.dataset.view}`));
-    b.classList.toggle('is-active', b.dataset.view === activeView);
+    const isActive = b.dataset.view === activeView;
+    b.classList.toggle('is-active', isActive);
+    if (isActive) b.setAttribute('aria-current', 'page');
+    else b.removeAttribute('aria-current');
   }
   const nav = document.getElementById('navTabs');
   if (nav) nav.setAttribute('aria-label', t('win.views'));
@@ -1924,6 +1982,8 @@ function boot() {
       navFromKeyboard = true;
       navigate(['vpn', 'locations', 'settings', 'logs'][Number(e.key) - 1]);
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+      const target = e.target;
+      if (target instanceof Element && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
       e.preventDefault();
       if (activeView === 'locations' || activeView === 'logs') views[activeView].focusSearch();
       else { navigate('locations'); requestAnimationFrame(() => views.locations.focusSearch()); }

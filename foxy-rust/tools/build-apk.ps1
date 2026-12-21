@@ -87,12 +87,34 @@ Set-Item "env:CARGO_TARGET_$($EnvSuffix.ToUpper())_CXX" $Clang
 Set-Item "env:CARGO_TARGET_$($EnvSuffix.ToUpper())_AR" (Join-Path $Toolchain "llvm-ar.exe")
 Set-Item "env:CARGO_TARGET_$($EnvSuffix.ToUpper())_RANLIB" (Join-Path $Toolchain "llvm-ranlib.exe")
 
+$RustFlagsVar = "CARGO_TARGET_$($EnvSuffix.ToUpper())_RUSTFLAGS"
+$ExistingFlags = (Get-Item "env:$RustFlagsVar" -ErrorAction SilentlyContinue).Value
+$PageFlag = "-C link-arg=-Wl,-z,max-page-size=16384"
+if ($ExistingFlags) {
+    Set-Item "env:$RustFlagsVar" "$ExistingFlags $PageFlag"
+} else {
+    Set-Item "env:$RustFlagsVar" $PageFlag
+}
+
 Write-Host "Building libtodnet_android.so for $Target (NDK: $NdkHome)..." -ForegroundColor Cyan
 cargo build --locked --release -p todnet-android --lib --target $Target
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
 $SoSrc = Join-Path $Root "target\$Target\release\libtodnet_android.so"
 if (-not (Test-Path $SoSrc)) { throw "Missing $SoSrc" }
+
+$ReadElf = Join-Path $Toolchain "llvm-readelf.exe"
+if (Test-Path $ReadElf) {
+    $LoadLines = & $ReadElf -l $SoSrc | Select-String "^\s*LOAD\s"
+    foreach ($line in $LoadLines) {
+        if ($line.Line -match "0x([0-9a-fA-F]+)\s*$") {
+            $align = [Convert]::ToInt64($Matches[1], 16)
+            if ($align -lt 0x4000) {
+                throw "libtodnet_android.so has LOAD alignment 0x$($align.ToString('x')) < 0x4000 (not 16 KB page compatible)"
+            }
+        }
+    }
+}
 
 $Dist = Join-Path $Root "dist"
 New-Item -ItemType Directory -Force -Path $Dist | Out-Null
@@ -127,7 +149,10 @@ $Manifest = @"
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <application android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
-        android:extractNativeLibs="true"
+        android:allowBackup="false"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:extractNativeLibs="false"
         android:networkSecurityConfig="@xml/network_security_config"
         android:debuggable="false"
         android:theme="@android:style/Theme.Material.NoActionBar">
@@ -172,14 +197,14 @@ Write-Host "Compiling the Java host activity..." -ForegroundColor Cyan
 if (-not (Get-Command javac -ErrorAction SilentlyContinue)) { throw "javac not found on PATH. Install JDK 17+." }
 $ClassesDir = Join-Path $Stage "classes"
 New-Item -ItemType Directory -Force -Path $ClassesDir | Out-Null
-& javac -cp $AndroidJar -sourcepath (Join-Path $Root "apps\android\java") -d $ClassesDir `
+& javac --release 11 -cp $AndroidJar -sourcepath (Join-Path $Root "apps\android\java") -d $ClassesDir `
     (Join-Path $Root "apps\android\java\org\todnet\rust\MainActivity.java") `
     (Join-Path $Root "apps\android\java\org\todnet\rust\TodnetVpnService.java")
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 $DexDir = Join-Path $Stage "dex"
 New-Item -ItemType Directory -Force -Path $DexDir | Out-Null
 $ClassFiles = Get-ChildItem $ClassesDir -Recurse -Filter *.class | ForEach-Object { $_.FullName }
-& (Join-Path $BT "d8.bat") --lib $AndroidJar --output $DexDir $ClassFiles
+& (Join-Path $BT "d8.bat") --min-api 26 --lib $AndroidJar --output $DexDir $ClassFiles
 if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 if (-not (Test-Path (Join-Path $DexDir "classes.dex"))) { throw "d8 produced no classes.dex" }
 
@@ -194,7 +219,7 @@ Write-Host "Adding native lib..." -ForegroundColor Cyan
 Add-Type -AssemblyName System.IO.Compression | Out-Null
 Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
 $zip = [System.IO.Compression.ZipFile]::Open($Unsigned, [System.IO.Compression.ZipArchiveMode]::Update)
-$entry = $zip.CreateEntry("lib/$Abi/libtodnet_android.so", [System.IO.Compression.CompressionLevel]::Optimal)
+$entry = $zip.CreateEntry("lib/$Abi/libtodnet_android.so", [System.IO.Compression.CompressionLevel]::NoCompression)
 $out = $entry.Open()
 $in = [System.IO.File]::OpenRead($SoSrc)
 $in.CopyTo($out)
@@ -215,7 +240,16 @@ $zip.Dispose()
 Write-Host "Aligning..." -ForegroundColor Cyan
 $Aligned = Join-Path $Dist "Todnet-$Version-android-$Abi-aligned.apk"
 if (Test-Path $Aligned) { Remove-Item $Aligned -Force }
-& $zipalign -f 4 $Unsigned $Aligned
+$PrevEAP = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+$ZipAlignHelp = (& $zipalign 2>&1 | Out-String)
+$ErrorActionPreference = $PrevEAP
+$UseP16 = $ZipAlignHelp -cmatch "\s-P\b"
+if ($UseP16) {
+    & $zipalign -P 16 -f 4 $Unsigned $Aligned
+} else {
+    & $zipalign -p -f 4 $Unsigned $Aligned
+}
 if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
 
 Write-Host "Signing with the release keystore..." -ForegroundColor Cyan
@@ -234,7 +268,11 @@ if (Test-Path "$Aligned.idsig") { Remove-Item "$Aligned.idsig" -Force }
 Write-Host "Verifying the APK..." -ForegroundColor Cyan
 & $apksigner verify --verbose $Apk
 if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed" }
-& $zipalign -c 4 $Apk
+if ($UseP16) {
+    & $zipalign -c -P 16 4 $Apk
+} else {
+    & $zipalign -c -p 4 $Apk
+}
 if ($LASTEXITCODE -ne 0) { throw "zipalign verification failed" }
 
 Remove-Item $Aligned -Force

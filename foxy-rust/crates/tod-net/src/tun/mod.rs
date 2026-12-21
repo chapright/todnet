@@ -1,4 +1,4 @@
-﻿//! TUN mode (Windows, administrator only).
+//! TUN mode (Windows, administrator only).
 //!
 //! Mirrors Go `internal/tun`: a virtual adapter carries every IPv4 packet the
 //! machine sends, a userspace TCP/IP stack (`ipstack`) terminates TCP, and
@@ -14,8 +14,9 @@
 //! something like Cloudflare WARP ships its own `wintun.dll`, and
 //! wintun-bindings refuses to load anyone else's signature.
 //!
-//! On non-Windows builds this is a stub that returns an honest error: the
-//! Android build currently ships proxy mode only (no VpnService TUN).
+//! On Android, `android.rs` provides the system-wide TUN forwarder backed by
+//! `TodnetVpnService`. On other non-Windows targets this is a stub that
+//! returns an explicit unsupported error.
 
 use std::sync::Arc;
 
@@ -214,6 +215,9 @@ impl TunHandle {
                 let competing = netcfg::competing_default_routes(self.if_index);
                 if !competing.is_empty() {
                     let mut saved = self.suppressed_routes.lock();
+                    let mut pending = saved.clone();
+                    pending.extend(competing.iter().cloned());
+                    netcfg::save_suppressed_routes(&pending);
                     for route in &competing {
                         tod_core::log::warn_at(
                             tod_core::log::Layer::Network,
@@ -281,6 +285,9 @@ impl TunHandle {
             for route in suppressed.iter().rev() {
                 route.restore();
             }
+            if !suppressed.is_empty() {
+                netcfg::clear_suppressed_routes_file();
+            }
             // The routes go first: while the default route still points at
             // the adapter, the machine has no way out.
             let routes = std::mem::take(&mut *self.routes.lock());
@@ -314,6 +321,9 @@ impl Drop for TunHandle {
             let suppressed = std::mem::take(&mut *self.suppressed_routes.lock());
             for route in suppressed.iter().rev() {
                 route.restore();
+            }
+            if !suppressed.is_empty() {
+                netcfg::clear_suppressed_routes_file();
             }
             let routes = std::mem::take(&mut *self.routes.lock());
             if !routes.is_empty() || self.ipv6_sinkhole {
@@ -471,6 +481,21 @@ pub async fn start_tun(
         return Err(format!(
             "DNS would leak through the physical adapter; cannot enable the kill switch with resolver {resolver:?}"
         ));
+    }
+    if kill_switch && !ipv6_sinkhole {
+        netcfg::unblock_ipv6();
+        netcfg::remove_ipv6_sinkhole();
+        for r in routes.lock().iter().rev() {
+            r.remove();
+        }
+        tod_core::log::error_at(
+            tod_core::log::Layer::Network,
+            "tun: refusing to connect with the kill switch on: IPv6 sinkhole could not be installed",
+        );
+        return Err(
+            "IPv6 sinkhole could not be installed; cannot enable the kill switch safely"
+                .to_string(),
+        );
     }
     tod_core::log::info_at(
         tod_core::log::Layer::Network,

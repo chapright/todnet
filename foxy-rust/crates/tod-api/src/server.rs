@@ -385,6 +385,7 @@ pub fn user_from_account(a: &Account) -> UserInfo {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/state", get(handle_state))
+        .route("/api/status", get(handle_status))
         .route("/api/login", post(handle_login))
         .route("/api/login/captcha", post(handle_login_captcha))
         .route("/api/verify", post(handle_verify))
@@ -516,6 +517,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+async fn handle_status(State(s): State<Arc<AppState>>) -> Response {
+    api_json(s.engine.status())
 }
 
 async fn handle_state(State(s): State<Arc<AppState>>) -> Response {
@@ -2252,6 +2257,10 @@ async fn handle_tray_notice(
     api_json(serde_json::json!({ "ok": true }))
 }
 
+pub fn api_token(s: &Arc<AppState>) -> String {
+    s.api_token.clone()
+}
+
 pub fn tray_notice(s: &Arc<AppState>) -> (String, String) {
     s.tray_notice.lock().clone()
 }
@@ -2284,6 +2293,19 @@ async fn serve_static(
     let served =
         crate::static_files::lookup(target).or_else(|| crate::static_files::lookup("index.html"));
     if let Some((data, mime)) = served {
+        // On Android, loopback is shared across apps, so never serve the
+        // token-bearing HTML document to an unauthenticated GET /. The
+        // hosting MainActivity sends `X-Todnet-Boot: <token>` via
+        // WebView.loadUrl(url, headers); any other app gets 403.
+        if mime.starts_with("text/html") && s.platform == "android" {
+            let boot = headers
+                .get("x-todnet-boot")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !constant_time_eq(boot.as_bytes(), s.api_token.as_bytes()) {
+                return api_err(StatusCode::FORBIDDEN, "missing or invalid boot token");
+            }
+        }
         // The token is injected into the page we serve, not shipped in the
         // bundle: a script on another origin cannot read this response, so it
         // cannot learn the secret needed to use the control plane.
@@ -2436,37 +2458,40 @@ where
 }
 
 pub fn is_elevated() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        unsafe {
-            let mut token = windows::Win32::Foundation::HANDLE::default();
-            let cur = windows::Win32::System::Threading::GetCurrentProcess();
-            let ok = windows::Win32::System::Threading::OpenProcessToken(
-                cur,
-                windows::Win32::Security::TOKEN_QUERY,
-                &mut token,
-            );
-            if ok.is_err() {
-                return false;
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        {
+            unsafe {
+                let mut token = windows::Win32::Foundation::HANDLE::default();
+                let cur = windows::Win32::System::Threading::GetCurrentProcess();
+                let ok = windows::Win32::System::Threading::OpenProcessToken(
+                    cur,
+                    windows::Win32::Security::TOKEN_QUERY,
+                    &mut token,
+                );
+                if ok.is_err() {
+                    return false;
+                }
+                // TokenElevation: check whether elevated.
+                let mut elevation = windows::Win32::Security::TOKEN_ELEVATION::default();
+                let mut ret = 0u32;
+                let r = windows::Win32::Security::GetTokenInformation(
+                    token,
+                    windows::Win32::Security::TokenElevation,
+                    Some(&mut elevation as *mut _ as *mut std::ffi::c_void),
+                    std::mem::size_of::<windows::Win32::Security::TOKEN_ELEVATION>() as u32,
+                    &mut ret,
+                );
+                let _ = windows::Win32::Foundation::CloseHandle(token);
+                r.is_ok() && elevation.TokenIsElevated != 0
             }
-            // TokenElevation: check whether elevated.
-            let mut elevation = windows::Win32::Security::TOKEN_ELEVATION::default();
-            let mut ret = 0u32;
-            let r = windows::Win32::Security::GetTokenInformation(
-                token,
-                windows::Win32::Security::TokenElevation,
-                Some(&mut elevation as *mut _ as *mut std::ffi::c_void),
-                std::mem::size_of::<windows::Win32::Security::TOKEN_ELEVATION>() as u32,
-                &mut ret,
-            );
-            let _ = windows::Win32::Foundation::CloseHandle(token);
-            r.is_ok() && elevation.TokenIsElevated != 0
         }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        false
-    }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    })
 }
 
 pub async fn maybe_auto_connect(s: &Arc<AppState>) {

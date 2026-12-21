@@ -400,9 +400,13 @@ impl DnsRelay {
         let n = self.queries.fetch_add(1, Ordering::Relaxed) + 1;
         let started = Instant::now();
         let label = question_label(query);
-        let result = match tokio::time::timeout(DNS_LOOKUP_TIMEOUT, self.exchange(query)).await {
-            Ok(result) => result,
-            Err(_) => Err("the DNS lookup timed out".to_string()),
+        let result = if let Some(nodata) = Self::aaaa_nodata_response(query) {
+            Ok((nodata, "v4-only-nodata".to_string()))
+        } else {
+            match tokio::time::timeout(DNS_LOOKUP_TIMEOUT, self.exchange(query)).await {
+                Ok(result) => result,
+                Err(_) => Err("the DNS lookup timed out".to_string()),
+            }
         };
         match result {
             Ok((mut resp, source)) => {
@@ -448,6 +452,33 @@ impl DnsRelay {
                 Err(e)
             }
         }
+    }
+
+    /// Build a minimal NOERROR/NODATA reply for AAAA queries while the tunnel is
+    /// IPv4-only, so clients fall straight back to IPv4 instead of hitting the
+    /// `::/0` sinkhole.
+    fn aaaa_nodata_response(query: &[u8]) -> Option<Vec<u8>> {
+        if query.len() < 12 {
+            return None;
+        }
+        let q = question_section(query)?;
+        if q.len() < 5 {
+            return None;
+        }
+        let qtype = u16::from_be_bytes([q[q.len() - 4], q[q.len() - 3]]);
+        let qclass = u16::from_be_bytes([q[q.len() - 2], q[q.len() - 1]]);
+        if qtype != 28 || qclass != 1 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(12 + q.len());
+        out.extend_from_slice(&query[0..2]); // transaction ID
+        out.extend_from_slice(&[0x81, 0x80]); // QR=1, RD=1, RA=1, NOERROR
+        out.extend_from_slice(&[0x00, 0x01]); // QDCOUNT = 1
+        out.extend_from_slice(&[0x00, 0x00]); // ANCOUNT = 0
+        out.extend_from_slice(&[0x00, 0x00]); // NSCOUNT = 0
+        out.extend_from_slice(&[0x00, 0x00]); // ARCOUNT = 0
+        out.extend_from_slice(&q);
+        Some(out)
     }
 
     async fn exchange(&self, query: &[u8]) -> Result<(Vec<u8>, String), String> {
@@ -674,30 +705,37 @@ impl DnsRelay {
             .await
             .map_err(|_| contended())?
             .map_err(|_| PostError::Failed("the DNS connection limit was closed".to_string()))?;
-        let conn = tokio::time::timeout(budget, self.connect(idx))
-            .await
-            .map_err(|_| {
-                // A setup that merely ran out of its phase budget says
-                // little about the endpoint: right after a session
-                // replacement the first setups race a cold edge and a
-                // shrinking lookup budget. Benching on that took both
-                // endpoints out for a minute after the tunnel was back.
-                // Treat it like contention (retry next query); only
-                // completed-setup failures (TLS/HTTP/transport on the
-                // exchange path) bench an endpoint.
-                PostError::Contended(format!("{} connection setup timed out", endpoint.host))
-            })?
-            .map_err(|error| {
-                // No upstream session (an engine replacement is in flight)
-                // is not this endpoint's failure: every query during the
-                // ~seconds-long replacement window would otherwise bench
-                // both endpoints for a minute.
-                if error.contains("no usable upstream proxy session") {
-                    contended()
-                } else {
-                    PostError::Failed(error)
+        let conn = {
+            let phase_deadline = Instant::now() + budget;
+            loop {
+                let remaining = phase_deadline.saturating_duration_since(Instant::now());
+                if remaining < DNS_MIN_ATTEMPT_BUDGET {
+                    return Err(contended());
                 }
-            })?;
+                match tokio::time::timeout(remaining, self.connect(idx)).await {
+                    Ok(Ok(conn)) => break conn,
+                    Ok(Err(error)) if error.contains("no usable upstream proxy session") => {
+                        // A session replacement is in flight; wait briefly and
+                        // retry within the phase budget instead of failing fast.
+                        let wait = Duration::from_millis(250)
+                            .min(phase_deadline.saturating_duration_since(Instant::now()));
+                        if wait.is_zero() {
+                            return Err(contended());
+                        }
+                        tokio::time::sleep(wait).await;
+                    }
+                    Ok(Err(error)) => return Err(PostError::Failed(error)),
+                    Err(_) => {
+                        // A setup that merely ran out of its phase budget says
+                        // little about the endpoint: treat it like contention.
+                        return Err(PostError::Contended(format!(
+                            "{} connection setup timed out",
+                            endpoint.host
+                        )));
+                    }
+                }
+            }
+        };
         let lease = conn.lease();
         *pooled = Some(conn);
         Ok(lease)
@@ -736,10 +774,10 @@ impl DnsRelay {
             ),
         );
         let (sender, connection) = h2::client::Builder::new()
-            .initial_window_size(1_000_000)
+            .initial_window_size(4 * 1024 * 1024)
             // Connection window defaults to 64KB shared across streams
             // (see masque.rs); concurrent queries share it here too.
-            .initial_connection_window_size(16 * 1024 * 1024)
+            .initial_connection_window_size(32 * 1024 * 1024)
             .max_header_list_size(16 * 1024)
             .handshake(tls)
             .await
@@ -998,11 +1036,11 @@ pub async fn serve_tcp(mut tcp: ipstack::IpStackTcpStream, relay: Arc<DnsRelay>)
     }
 }
 
-/// TLS over the tunnel, with the HTTP/2 ALPN the DoH endpoints require.
-async fn tls_connect(
-    stream: AnyStream,
-    host: &str,
-) -> Result<tokio_rustls::client::TlsStream<AnyStream>, String> {
+fn doh_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    static CFG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    if let Some(cfg) = CFG.get() {
+        return Ok(cfg.clone());
+    }
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
@@ -1014,7 +1052,17 @@ async fn tls_connect(
     .with_root_certificates(roots)
     .with_no_client_auth();
     cfg.alpn_protocols = vec![b"h2".to_vec()];
-    let connector = tokio_rustls::client::TlsConnector::from(Arc::new(cfg));
+    let arc = Arc::new(cfg);
+    let _ = CFG.set(arc.clone());
+    Ok(arc)
+}
+
+/// TLS over the tunnel, with the HTTP/2 ALPN the DoH endpoints require.
+async fn tls_connect(
+    stream: AnyStream,
+    host: &str,
+) -> Result<tokio_rustls::client::TlsStream<AnyStream>, String> {
+    let connector = tokio_rustls::client::TlsConnector::from(doh_tls_config()?);
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|e| format!("invalid server name {host}: {e}"))?;
     let tls = connector

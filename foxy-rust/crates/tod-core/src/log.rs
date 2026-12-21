@@ -213,12 +213,15 @@ fn rotate_file(path: &str) -> std::io::Result<()> {
     std::fs::rename(path, old)
 }
 
+static VERBOSE_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn set_verbose(v: bool) {
+    VERBOSE_FAST.store(v, std::sync::atomic::Ordering::Relaxed);
     state().lock().unwrap().verbose = v;
 }
 
 pub fn is_verbose() -> bool {
-    state().lock().unwrap().verbose
+    VERBOSE_FAST.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn add_sink(f: std::sync::Arc<dyn Fn(LogEntry) + Send + Sync>) {
@@ -231,6 +234,9 @@ pub fn record(layer: Layer, level: Level, message: impl Into<String>) {
 }
 
 pub fn debug_at(layer: Layer, message: impl Into<String>) {
+    if !VERBOSE_FAST.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     record(layer, Level::DEBUG, message);
 }
 
@@ -299,6 +305,9 @@ pub fn install_panic_hook() {
 }
 
 fn push(level: Level, message: String) {
+    if level == Level::DEBUG && !VERBOSE_FAST.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let entry = LogEntry {
         time: chrono::Utc::now().to_rfc3339(),
         level,

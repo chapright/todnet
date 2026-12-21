@@ -279,7 +279,8 @@ function drawFrame(tSec) {
 
 function sizeCanvas() {
   if (!canvas) return;
-  const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+  const isAndroid = document.body && document.body.classList.contains('is-android');
+  const dpr = Math.min(window.devicePixelRatio || 1, isAndroid ? 1.25 : 1.75);
   const { w, h } = viewportSize();
   canvas.width = Math.round(w * dpr);
   canvas.height = Math.round(h * dpr);

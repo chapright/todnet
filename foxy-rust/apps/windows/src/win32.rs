@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Set once a quit has been requested (API `/api/quit` or tray menu).
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static QUIT_READY: AtomicBool = AtomicBool::new(false);
 
 /// The modal move/size loop blocks the event-loop thread, so a quit arriving
 /// mid-drag would otherwise be ignored until the mouse is released. This
@@ -57,6 +58,7 @@ enum NativeWindowEvent {
     /// The page has painted its first frame (or the fallbacks fired): the
     /// window was created hidden so the user never sees the empty surface
     /// between creation and the first paint.
+    Show,
     Reveal,
 }
 
@@ -92,7 +94,7 @@ pub fn request_quit(engine: &Arc<Engine>, rt: &tokio::runtime::Handle, own_addr:
             }
         }
         tod_core::log::info_at(tod_core::log::Layer::Platform, "Todnet exiting");
-        std::process::exit(0);
+        QUIT_READY.store(true, Ordering::SeqCst);
     });
 }
 
@@ -362,7 +364,7 @@ pub fn remove_legacy_autostart() {
     {
         return;
     }
-    for name in ["Tod", "TodRust", "Todnet"] {
+    for name in ["Tod", "TodRust"] {
         let n: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             let _ = RegDeleteValueW(out, PCWSTR(n.as_ptr()));
@@ -773,7 +775,7 @@ pub fn run_window(
     let hwnd = window.hwnd();
     // Captured by value in the `on_show` hook instead of reconstructing an
     // AppState from a raw pointer. The hook outlives this borrow safely.
-    let window_handle = Arc::new(std::sync::Mutex::new(Some(hwnd as usize)));
+    let _window_handle = Arc::new(std::sync::Mutex::new(Some(hwnd as usize)));
     state.window_maximized.store(
         unsafe { IsZoomed(HWND(hwnd as *mut _)).as_bool() },
         std::sync::atomic::Ordering::Relaxed,
@@ -781,7 +783,9 @@ pub fn run_window(
 
     // Keep WebView2's profile next to settings, not beside the exe (which
     // is read-only under Program Files).
-    let profile = tod_core::appdir::path("webview2");
+    let profile = std::env::var_os("LOCALAPPDATA")
+        .map(|d| std::path::PathBuf::from(d).join("Todnet").join("webview2"))
+        .unwrap_or_else(|| tod_core::appdir::path("webview2"));
     let _ = std::fs::create_dir_all(&profile);
     // SAFETY: set before the webview is created, on the main thread.
     unsafe {
@@ -855,17 +859,9 @@ pub fn run_window(
         }));
     }
     {
-        let handle_slot = window_handle.clone();
-        *hooks.on_show.lock() = Some(Box::new(move || unsafe {
-            let handle = handle_slot.lock().ok().and_then(|slot| *slot);
-            if let Some(h) = handle {
-                let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    hwnd,
-                    windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
-                );
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
-            }
+        let proxy = window_proxy.clone();
+        *hooks.on_show.lock() = Some(Box::new(move || {
+            let _ = proxy.send_event(NativeWindowEvent::Show);
         }));
     }
     {
@@ -888,7 +884,7 @@ pub fn run_window(
             move || {
                 // Elevated already: the caller checks that first, so reaching
                 // here means raise-and-restart, like the Go build.
-                relaunch_elevated("-wait-instance")?;
+                relaunch_elevated("-wait-instance -connect-tun")?;
                 // Give the elevated copy a moment to claim the single-instance
                 // lock before we drop it and the tunnel.
                 let engine = engine.clone();
@@ -922,7 +918,7 @@ pub fn run_window(
         *control_flow = ControlFlow::WaitUntil(
             std::time::Instant::now() + std::time::Duration::from_millis(150),
         );
-        if QUIT_REQUESTED.load(Ordering::SeqCst) {
+        if QUIT_READY.load(Ordering::SeqCst) {
             *control_flow = ControlFlow::Exit;
             return;
         }
@@ -936,13 +932,26 @@ pub fn run_window(
                 *state_arc.tray_notice.lock() = (String::new(), String::new());
             }
         }
-        let show = || window.set_visible(true);
+        let show = || {
+            window.set_visible(true);
+            unsafe {
+                let h = HWND(hwnd as *mut _);
+                if IsIconic(h).as_bool() {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(h, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(h);
+            }
+        };
         if crate::tray::poll_events(&mut tray, &engine, &state_arc, &rt, &show) {
             request_quit(&engine, &rt, &own_addr);
-            *control_flow = ControlFlow::Exit;
             return;
         }
         match event {
+            Event::UserEvent(NativeWindowEvent::Show) => {
+                show();
+            }
             Event::UserEvent(NativeWindowEvent::Command { request, reply }) => {
                 let modal = request.action.is_modal();
                 if modal {

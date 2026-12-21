@@ -17,6 +17,10 @@
 use std::sync::Arc;
 
 #[cfg(target_os = "android")]
+static LIFECYCLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(target_os = "android")]
+static API_TOKEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+#[cfg(target_os = "android")]
 static RUNTIME: std::sync::Mutex<Option<tokio::runtime::Runtime>> = std::sync::Mutex::new(None);
 #[cfg(target_os = "android")]
 static ENGINE: std::sync::Mutex<Option<Arc<tod_net::engine::Engine>>> = std::sync::Mutex::new(None);
@@ -27,7 +31,8 @@ static PORT: std::sync::Mutex<Option<i32>> = std::sync::Mutex::new(None);
 #[cfg(target_os = "android")]
 static SERVICE: std::sync::Mutex<Option<jni::objects::GlobalRef>> = std::sync::Mutex::new(None);
 #[cfg(target_os = "android")]
-static ACTIVITY_REF: std::sync::Mutex<Option<jni::objects::GlobalRef>> = std::sync::Mutex::new(None);
+static ACTIVITY_REF: std::sync::Mutex<Option<jni::objects::GlobalRef>> =
+    std::sync::Mutex::new(None);
 #[cfg(target_os = "android")]
 static VM_PTR: std::sync::atomic::AtomicPtr<jni::sys::JavaVM> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
@@ -44,18 +49,40 @@ fn with_service_env<R>(f: impl FnOnce(&mut jni::JNIEnv) -> Option<R>) -> Option<
 }
 
 #[cfg(target_os = "android")]
+fn clear_jni_exception(env: &mut jni::JNIEnv, ctx: &str) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+        tod_core::log::warn_at(
+            tod_core::log::Layer::Platform,
+            format!("android JNI exception cleared during {ctx}"),
+        );
+    }
+}
+
+#[cfg(target_os = "android")]
 fn call_service_protect(fd: std::os::unix::io::RawFd) -> bool {
     with_service_env(|env| {
         let guard = SERVICE.lock().unwrap_or_else(|e| e.into_inner());
         let service = guard.as_ref()?;
-        env.call_method(
-            service.as_obj(),
-            "protectSocket",
-            "(I)Z",
-            &[jni::objects::JValue::Int(fd)],
-        )
-        .and_then(|v| v.z())
-        .ok()
+        match env
+            .call_method(
+                service.as_obj(),
+                "protectSocket",
+                "(I)Z",
+                &[jni::objects::JValue::Int(fd)],
+            )
+            .and_then(|v| v.z())
+        {
+            Ok(v) => Some(v),
+            Err(e) => {
+                clear_jni_exception(env, "protectSocket");
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Platform,
+                    format!("android protectSocket({fd}) failed: {e}"),
+                );
+                None
+            }
+        }
     })
     .unwrap_or(false)
 }
@@ -65,11 +92,20 @@ fn call_service_establish() -> Option<std::os::unix::io::RawFd> {
     with_service_env(|env| {
         let guard = SERVICE.lock().unwrap_or_else(|e| e.into_inner());
         let service = guard.as_ref()?;
-        let fd = env
+        match env
             .call_method(service.as_obj(), "establishTunnel", "()I", &[])
             .and_then(|v| v.i())
-            .ok()?;
-        (fd >= 0).then_some(fd)
+        {
+            Ok(fd) => (fd >= 0).then_some(fd),
+            Err(e) => {
+                clear_jni_exception(env, "establishTunnel");
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Platform,
+                    format!("android establishTunnel failed: {e}"),
+                );
+                None
+            }
+        }
     })
 }
 
@@ -113,8 +149,34 @@ pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeProvideTunFd(
     tod_net::tun::provide_tun_fd(fd);
 }
 
-/// System revoked the VPN: drop any parked fd so Rust stops treating the
-/// tunnel as live (the forwarder sees EOF on its next read).
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeUnregisterService(
+    _env: jni::JNIEnv,
+    _this: jni::objects::JObject,
+) {
+    let _ = SERVICE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    tod_net::process_bypass::set_protect_hook(None);
+    tod_net::tun::set_tun_establish_hook(None);
+    tod_net::tun::clear_tun_fd();
+}
+
+/// Underlying network changed (e.g. Wi-Fi <-> cellular handover): trigger
+/// an immediate liveness probe on the live edge session instead of waiting
+/// for the idle ping timer.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeNetworkChanged(
+    _env: jni::JNIEnv,
+    _this: jni::objects::JObject,
+) {
+    if let Some(engine) = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        engine.request_probe();
+    }
+}
+
+/// System revoked the VPN: drop any parked fd AND transition the engine out
+/// of `Connected` so the UI and notification never lie about protection.
 #[cfg(target_os = "android")]
 #[no_mangle]
 pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeTunnelRevoked(
@@ -126,6 +188,58 @@ pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeTunnelRevoked
         "android: VpnService revoked the tunnel",
     );
     tod_net::tun::clear_tun_fd();
+    let engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+    if let (Some(engine), Some(rt)) = (engine, rt.as_ref()) {
+        rt.spawn(async move {
+            engine.tunnel_lost("VPN permission revoked by system").await;
+        });
+    }
+}
+
+/// Returns the current control-API token so MainActivity can authenticate
+/// `GET /` (via `X-Todnet-Boot`) and `/api/status` without reading disk.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeApiToken(
+    env: jni::JNIEnv,
+    _this: jni::objects::JObject,
+) -> jni::sys::jstring {
+    let token = API_TOKEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default();
+    env.new_string(token)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// True when the engine owns an active, connecting, or kill-switch-blocked
+/// tunnel so `MainActivity.onDestroy()` never tears it down on swipe-away.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeShouldKeepAlive(
+    _env: jni::JNIEnv,
+    _this: jni::objects::JObject,
+) -> jni::sys::jboolean {
+    let keep = ENGINE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|e| {
+            let st = e.status();
+            st.blocked
+                || matches!(
+                    st.state,
+                    tod_core::types::ConnState::Connected | tod_core::types::ConnState::Connecting
+                )
+        });
+    if keep {
+        1
+    } else {
+        0
+    }
 }
 
 /// Starts the control server and returns its loopback port (or -1).
@@ -137,6 +251,7 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
 ) -> jni::sys::jint {
     use tod_core::log::Layer;
 
+    let _lifecycle = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     // Idempotent: an activity recreation must not spawn a second runtime
     // and orphan the first (its server would keep the old port bound).
     if let Some(port) = *PORT.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -188,6 +303,23 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
         }
     };
 
+    // Check VPN consent before honoring auto-connect on Android so we do
+    // not burn 6 s waiting on an unstarted VpnService and show a confusing
+    // generic error.
+    let vpn_prepared = env
+        .call_static_method(
+            "android/net/VpnService",
+            "prepare",
+            "(Landroid/content/Context;)Landroid/content/Intent;",
+            &[(&this).into()],
+        )
+        .and_then(|v| v.l())
+        .map(|obj| obj.is_null())
+        .unwrap_or_else(|_| {
+            clear_jni_exception(&mut env, "VpnService.prepare");
+            false
+        });
+
     let started = rt.block_on(async {
         let settings = match tod_core::settings::Store::new() {
             Ok(s) => Arc::new(s),
@@ -231,19 +363,30 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
                 return None;
             }
         };
-        // Honour "connect on launch" on Android too, like the desktop shell.
-        tod_api::server::maybe_auto_connect(&state).await;
+        let api_token = tod_api::server::api_token(&state);
+        // Honour "connect on launch" on Android only when VPN permission is
+        // already granted (or proxy mode is configured).
+        let cfg = state.settings.get();
+        if !cfg.tun_mode || vpn_prepared {
+            tod_api::server::maybe_auto_connect(&state).await;
+        } else {
+            tod_core::log::info_at(
+                Layer::Platform,
+                "deferring auto-connect until Android VPN permission is granted",
+            );
+        }
         tod_core::log::info_at(
             Layer::Platform,
             format!("android control server on http://{addr}/?native=1"),
         );
-        Some((engine, handle, addr))
+        Some((engine, handle, addr, api_token))
     });
 
-    let Some((engine, handle, addr)) = started else {
+    let Some((engine, handle, addr, api_token)) = started else {
         return -1;
     };
     let port = addr.port();
+    *API_TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(api_token);
     *PORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(port as i32);
     *ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine);
     *SERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
@@ -268,6 +411,8 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStop(
     _env: jni::JNIEnv,
     _this: jni::objects::JObject,
 ) {
+    let _lifecycle = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    *API_TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *PORT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     // Release the service global ref and callbacks: a destroyed service
     // must not be callable through stale hooks.

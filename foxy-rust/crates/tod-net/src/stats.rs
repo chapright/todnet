@@ -267,7 +267,7 @@ where
         stats,
         direction: ByteDirection::Up,
     };
-    tokio::io::copy_bidirectional(&mut local, &mut remote).await
+    tokio::io::copy_bidirectional_with_sizes(&mut local, &mut remote, 64 * 1024, 64 * 1024).await
 }
 
 #[cfg(test)]

@@ -277,8 +277,8 @@ pub struct MasqueSession {
 fn client_builder() -> h2::client::Builder {
     let mut builder = h2::client::Builder::new();
     builder
-        .initial_window_size(1_000_000)
-        .initial_connection_window_size(16 * 1024 * 1024)
+        .initial_window_size(4 * 1024 * 1024)
+        .initial_connection_window_size(32 * 1024 * 1024)
         .max_header_list_size(16 * 1024)
         .max_frame_size(16_384);
     builder
@@ -321,25 +321,33 @@ async fn connect_edge_tcp(
     }
 }
 
+fn h2_tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
+    static CFG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    if let Some(cfg) = CFG.get() {
+        return Ok(cfg.clone());
+    }
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    .map_err(|e| anyhow::anyhow!("TLS12/13: {e}"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let arc = Arc::new(cfg);
+    let _ = CFG.set(arc.clone());
+    Ok(arc)
+}
+
 pub async fn dial_h2(
     edge: &EdgeAddr,
     bearer_token: &str,
     timeout: Duration,
 ) -> anyhow::Result<MasqueSession> {
-    let tls_config = {
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .map_err(|e| anyhow::anyhow!("TLS12/13: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        cfg.alpn_protocols = vec![b"h2".to_vec()];
-        Arc::new(cfg)
-    };
+    let tls_config = h2_tls_config()?;
 
     let timeout = if timeout.is_zero() {
         Duration::from_secs(30)
@@ -366,9 +374,20 @@ pub async fn dial_h2(
     let connector = tokio_rustls::client::TlsConnector::from(tls_config);
     let server_name = rustls::pki_types::ServerName::try_from(edge.host.clone())
         .map_err(|e| anyhow::anyhow!("invalid server name: {e}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    let per_addr_cap = if addrs.len() > 1 {
+        Duration::from_secs(5).min(timeout)
+    } else {
+        timeout
+    };
     let mut last_err: Option<anyhow::Error> = None;
     let mut tls_stream: Option<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> = None;
     for addr in &addrs {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let attempt_timeout = per_addr_cap.min(remaining);
         let tcp_started = std::time::Instant::now();
         tod_core::log::debug_at(
             tod_core::log::Layer::Transport,
@@ -376,22 +395,32 @@ pub async fn dial_h2(
         );
         let attempt = async {
             #[cfg(target_os = "android")]
-            let tcp = connect_edge_tcp(*addr, timeout).await?;
+            let tcp = connect_edge_tcp(*addr, attempt_timeout).await?;
             #[cfg(not(target_os = "android"))]
-            let tcp = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr))
+            let tcp = tokio::time::timeout(attempt_timeout, tokio::net::TcpStream::connect(addr))
                 .await
                 .map_err(|_| anyhow::anyhow!("tcp connect to {addr} timed out"))??;
             let _ = tcp.set_nodelay(true);
+            {
+                let sock_ref = socket2::SockRef::from(&tcp);
+                let keepalive = socket2::TcpKeepalive::new()
+                    .with_time(Duration::from_secs(30))
+                    .with_interval(Duration::from_secs(10));
+                let _ = sock_ref.set_tcp_keepalive(&keepalive);
+            }
             let tls_started = std::time::Instant::now();
             tod_core::log::debug_at(
                 tod_core::log::Layer::Presentation,
                 format!("TLS handshake starting host={} peer={addr}", edge.host),
             );
-            let tls =
-                tokio::time::timeout(timeout, connector.clone().connect(server_name.clone(), tcp))
-                    .await
-                    .map_err(|_| anyhow::anyhow!("TLS handshake to {} timed out", edge.host))?
-                    .map_err(|e| anyhow::anyhow!("TLS handshake: {e}"))?;
+            let tls_remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let tls = tokio::time::timeout(
+                tls_remaining.min(attempt_timeout),
+                connector.clone().connect(server_name.clone(), tcp),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("TLS handshake to {} timed out", edge.host))?
+            .map_err(|e| anyhow::anyhow!("TLS handshake: {e}"))?;
             let negotiated = tls.get_ref().1.alpn_protocol().map(|p| p.to_vec());
             tod_core::log::debug_at(
                 tod_core::log::Layer::Presentation,
@@ -674,7 +703,9 @@ impl MasqueSession {
             if !crate::process_bypass::protect_registered() {
                 tod_core::log::warn_at(
                     tod_core::log::Layer::Session,
-                    format!("edge socket fd={fd} could not be protected: VpnService not registered"),
+                    format!(
+                        "edge socket fd={fd} could not be protected: VpnService not registered"
+                    ),
                 );
             } else if !crate::process_bypass::protect_socket(fd) {
                 tod_core::log::warn_at(
@@ -684,7 +715,10 @@ impl MasqueSession {
             } else {
                 tod_core::log::info_at(
                     tod_core::log::Layer::Session,
-                    format!("edge socket protected fd={fd} host={}", self.handle.proxy_host),
+                    format!(
+                        "edge socket protected fd={fd} host={}",
+                        self.handle.proxy_host
+                    ),
                 );
             }
         }
@@ -747,9 +781,9 @@ impl MasqueSession {
                     tod_core::log::warn_at(
                         tod_core::log::Layer::Session,
                         format!(
-                            "flow={flow_id} CONNECT timeout phase=capacity target={authority} in_flight={}",
-                            self.handle.in_flight.load(Ordering::Relaxed)
-                        ),
+                    "flow={flow_id} CONNECT timeout phase=capacity target={authority} in_flight={}",
+                    self.handle.in_flight.load(Ordering::Relaxed)
+                ),
                     );
                     self.request_liveness_probe();
                     MasqueError::OpenTimeout(timeout)

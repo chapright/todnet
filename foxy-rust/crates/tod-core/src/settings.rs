@@ -207,7 +207,9 @@ impl Store {
                     },
                     set_system_proxy: parsed.set_system_proxy,
                     tun_mode: parsed.tun_mode,
-                    direct_fallback: parsed.direct_fallback,
+                    // Kill switch and direct fallback are mutually exclusive;
+                    // fail closed on load if both are set in settings.json.
+                    direct_fallback: parsed.direct_fallback && !parsed.kill_switch,
                     kill_switch: parsed.kill_switch,
                     bypass_domains: clean_bypass_domains(&parsed.bypass_domains),
                     bypass_processes: clean_bypass_processes(&parsed.bypass_processes),

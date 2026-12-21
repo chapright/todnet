@@ -34,8 +34,8 @@ pub fn port_unreachable(
     quoted.extend_from_slice(&ipv4_header(client, server, IP_PROTO_UDP, 28, 0));
     quoted.extend_from_slice(&client_port.to_be_bytes());
     quoted.extend_from_slice(&server_port.to_be_bytes());
-    quoted.extend_from_slice(&0u16.to_be_bytes()); // UDP length
-    quoted.extend_from_slice(&0u16.to_be_bytes()); // UDP checksum
+    quoted.extend_from_slice(&8u16.to_be_bytes()); // UDP header length (RFC 792)
+    quoted.extend_from_slice(&0u16.to_be_bytes()); // UDP checksum (optional in v4)
 
     let mut icmp = Vec::with_capacity(8 + quoted.len());
     icmp.push(ICMP_DEST_UNREACHABLE);

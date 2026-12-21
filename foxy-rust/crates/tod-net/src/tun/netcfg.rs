@@ -150,6 +150,41 @@ impl DefaultRoute {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedRoute {
+    if_index: u32,
+    gateway: String,
+    metric: u32,
+}
+
+const KILLSWITCH_RESTORE_FILE: &str = "killswitch-restore.json";
+
+/// Persist suppressed competing default routes atomically before removing them,
+/// so a crash or kill while blocked can restore connectivity on next launch.
+pub fn save_suppressed_routes(routes: &[DefaultRoute]) {
+    let path = tod_core::appdir::path(KILLSWITCH_RESTORE_FILE);
+    if routes.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let data: Vec<PersistedRoute> = routes
+        .iter()
+        .map(|r| PersistedRoute {
+            if_index: r.if_index,
+            gateway: r.gateway.to_string(),
+            metric: r.metric,
+        })
+        .collect();
+    if let Ok(json) = serde_json::to_vec(&data) {
+        let _ = tod_core::atomic::write(&path, &json);
+    }
+}
+
+/// Remove the persisted kill-switch route snapshot once routes are restored.
+pub fn clear_suppressed_routes_file() {
+    let _ = std::fs::remove_file(tod_core::appdir::path(KILLSWITCH_RESTORE_FILE));
+}
+
 /// Firewall rule used to fail closed on IPv6 while TUN owns the default route.
 pub const IPV6_BLOCK_RULE: &str = "Todnet Block IPv6 (TUN)";
 
@@ -731,10 +766,34 @@ fn adapters_have_global_ipv6(buf: &[u64]) -> bool {
     false
 }
 
-/// Remove block rules left behind by a previous crashed process.
+/// Remove block rules left behind by a previous crashed process, and restore
+/// any physical default routes suppressed by a kill-switch block.
 pub fn recover_block_rules() {
     unblock_ipv6();
     remove_ipv6_sinkhole();
+    let path = tod_core::appdir::path(KILLSWITCH_RESTORE_FILE);
+    if let Ok(bytes) = std::fs::read(&path) {
+        if let Ok(saved) = serde_json::from_slice::<Vec<PersistedRoute>>(&bytes) {
+            for r in saved {
+                if let Ok(gw) = r.gateway.parse::<Ipv4Addr>() {
+                    let dr = DefaultRoute {
+                        if_index: r.if_index,
+                        gateway: gw,
+                        metric: r.metric,
+                    };
+                    dr.restore();
+                    tod_core::log::info_at(
+                        tod_core::log::Layer::Network,
+                        format!(
+                            "recovered suppressed default route on if={} via {}",
+                            dr.if_index, dr.gateway
+                        ),
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Resolve configured bypass domains before DNS moves into the tunnel and pin

@@ -40,6 +40,51 @@ jobs:
       - name: Node regression tests
         run: node --test ui/tests/*.test.mjs
 
+  android:
+    name: Android cross-compile & Java checks
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: foxy-rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: foxy-rust
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+      - name: Install Android platform 35 & NDK
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+      - name: Rust cross-compile check (16 KB page aligned)
+        run: |
+          NDK="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CLANG="$TC/aarch64-linux-android26-clang"
+          export ANDROID_NDK_HOME="$NDK"
+          export CC_aarch64_linux_android="$CLANG"
+          export AR_aarch64_linux_android="$TC/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+          cargo build --locked -p todnet-android --lib --target aarch64-linux-android
+          "$TC/llvm-readelf" -l target/aarch64-linux-android/debug/libtodnet_android.so | awk '/^\s*LOAD/ { align = strtonum($NF); if (align < 16384) { print "BAD ALIGN:", $0; exit 1 } }'
+      - name: Compile Java sources (--release 11)
+        run: |
+          mkdir -p /tmp/todnet-classes
+          javac --release 11 -Xlint:all \
+            -cp "$ANDROID_SDK_ROOT/platforms/android-35/android.jar" \
+            -sourcepath apps/android/java \
+            -d /tmp/todnet-classes \
+            apps/android/java/org/todnet/rust/MainActivity.java \
+            apps/android/java/org/todnet/rust/TodnetVpnService.java
+
   smoke:
     name: Headless control-plane smoke test
     runs-on: windows-latest
