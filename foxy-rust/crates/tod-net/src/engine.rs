@@ -117,6 +117,16 @@ impl Dialer {
         self.session_gen.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Ask the live upstream session (if any) to send an immediate debounced
+    /// HTTP/2 PING so a silently stalled edge connection is detected quickly.
+    pub fn request_liveness_probe(&self) {
+        if let Some(s) = self.session.lock().clone() {
+            if s.is_alive() {
+                s.request_liveness_probe();
+            }
+        }
+    }
+
     pub fn set_timeout_hook(&self, hook: TimeoutHook) {
         *self.timeout_hook.lock() = Some(hook);
     }
@@ -1262,7 +1272,7 @@ impl Engine {
 
         let dial = tokio::time::timeout(
             Duration::from_secs(30),
-            dial_h2(&edge, &pass.raw_token, Duration::from_secs(30)),
+            dial_h2(&edge, &pass.raw_token, Duration::from_secs(20)),
         );
         let session = tokio::select! {
             _ = cancel_rx.changed() => return Err("cancelled".to_string()),

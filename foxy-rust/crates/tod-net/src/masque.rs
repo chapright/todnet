@@ -652,7 +652,9 @@ impl MasqueSession {
         &self.handle.proxy_host
     }
 
-    fn request_liveness_probe(&self) {
+    /// Wake the keepalive loop promptly to verify the upstream HTTP/2 session
+    /// with a short debounced PING instead of waiting for the next 30s tick.
+    pub fn request_liveness_probe(&self) {
         self.handle.probe_notify.notify_one();
     }
 

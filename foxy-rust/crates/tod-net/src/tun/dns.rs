@@ -862,6 +862,10 @@ impl DnsRelay {
         let endpoint = &self.endpoints[idx];
         let first = !endpoint.is_benched();
         endpoint.bench(DNS_UPSTREAM_COOLDOWN);
+        // Both DoH resolvers ride through the tunnel; when one stalls enough
+        // to be benched, ask the session keepalive to probe the H2 edge right
+        // away rather than waiting for the next 30s periodic PING.
+        self.dialer.request_liveness_probe();
         if first {
             tod_core::log::warn_at(
                 tod_core::log::Layer::Network,
