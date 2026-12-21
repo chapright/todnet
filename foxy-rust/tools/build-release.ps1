@@ -63,8 +63,16 @@ function Invoke-SignTool {
         if ($found) { $tool = $found }
     }
     if (-not $tool) { throw "signtool.exe not found; pass -SignTool <path>" }
-    & $tool sign /f $CertificatePath /p $CertificatePassword /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $Targets
-    if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed" }
+    # Import temporarily into CurrentUser\My so the signing password never
+    # appears on signtool's command line (process listings).
+    $secure = ConvertTo-SecureString -String $CertificatePassword -AsPlainText -Force
+    $cert = Import-PfxCertificate -FilePath $CertificatePath -CertStoreLocation "Cert:\CurrentUser\My" -Password $secure
+    try {
+        & $tool sign /sha1 $cert.Thumbprint /s My /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $Targets
+        if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed" }
+    } finally {
+        Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -Force -ErrorAction SilentlyContinue
+    }
 }
 
 if ($CertificatePath) {

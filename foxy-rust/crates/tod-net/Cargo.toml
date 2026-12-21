@@ -29,6 +29,7 @@ reqwest.workspace = true
 libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+sha2.workspace = true
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_Registry",

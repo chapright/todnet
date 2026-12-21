@@ -40,15 +40,22 @@ pub mod netcfg;
 const WINTUN_DLL: &[u8] = include_bytes!("../../assets/wintun_amd64.dll");
 
 #[cfg(target_os = "windows")]
+fn wintun_sha256_matches(path: &std::path::Path) -> bool {
+    use sha2::{Digest, Sha256};
+
+    let Ok(existing) = std::fs::read(path) else {
+        return false;
+    };
+    Sha256::digest(&existing) == Sha256::digest(WINTUN_DLL)
+}
+
+#[cfg(target_os = "windows")]
 fn ensure_wintun_dll() -> Result<std::path::PathBuf, String> {
-    // Where settings live; the unpacked dll sits beside them, so an exe
-    // under read-only Program Files is fine. The Go app unpacks to the
-    // same file, so the two builds can share it.
+    // Verify the unpacked DLL against the embedded SHA-256 digest rather than
+    // trusting byte length alone, so a swapped/tampered file in a user-writable
+    // directory is replaced before loading (or fails closed if locked).
     let path = tod_core::appdir::path("wintun.dll");
-    if std::fs::metadata(&path)
-        .map(|m| m.len() == WINTUN_DLL.len() as u64)
-        .unwrap_or(false)
-    {
+    if wintun_sha256_matches(&path) {
         return Ok(path);
     }
 
@@ -61,17 +68,15 @@ fn ensure_wintun_dll() -> Result<std::path::PathBuf, String> {
         format!("unpacking wintun.dll: {e}")
     })?;
     if std::fs::rename(&tmp, &path).is_err() {
-        // Another instance may have the DLL loaded, which locks the file.
-        // An existing copy is almost certainly the same build.
         let _ = std::fs::remove_file(&tmp);
-        if path.exists() {
+        if wintun_sha256_matches(&path) {
             return Ok(path);
         }
         tod_core::log::error_at(
             tod_core::log::Layer::DataLink,
-            "could not install wintun.dll",
+            "could not install verified wintun.dll (existing file hash mismatch or locked)",
         );
-        return Err("installing wintun.dll".to_string());
+        return Err("installing verified wintun.dll failed".to_string());
     }
     Ok(path)
 }

@@ -1256,11 +1256,11 @@ impl Engine {
         // the same treatment the edge IPs already get. The pins are removed
         // when this function returns, on every path.
         #[cfg(target_os = "windows")]
-        let _control_pins =
+        let (_control_pins, _edge_pins) =
             if self.blocked_tun.lock().is_some() || !self.blocked_routes.lock().is_empty() {
-                pin_control_plane_hosts().await
+                (pin_control_plane_hosts().await, pin_edge_ips(&edge.ips))
             } else {
-                HostPins(Vec::new())
+                (HostPins(Vec::new()), HostPins(Vec::new()))
             };
 
         // Proxy pass (Guardian), with activate retry on token-invalid. The
@@ -2454,6 +2454,24 @@ impl Drop for HostPins {
             route.remove();
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn pin_edge_ips(ips: &[std::net::IpAddr]) -> HostPins {
+    let mut pins = Vec::new();
+    let Ok((gateway, gw_idx)) =
+        crate::tun::netcfg::physical_gateway(crate::tun::netcfg::ADAPTER_NAME)
+    else {
+        return HostPins(pins);
+    };
+    for ip in ips {
+        if let std::net::IpAddr::V4(v4) = ip {
+            if let Ok(route) = crate::tun::netcfg::add_host_route(*v4, gateway, gw_idx) {
+                pins.push(route);
+            }
+        }
+    }
+    HostPins(pins)
 }
 
 /// Best-effort pinning of the Guardian/FxA hosts (see `HostPins`). If
