@@ -215,19 +215,14 @@ Copy-Item $SoSrc (Join-Path $LibDir "libtodnet_android.so") -Force
 & $aapt2 link -o $Unsigned -I $AndroidJar --manifest (Join-Path $Stage "AndroidManifest.xml") --java (Join-Path $Stage "gen") --min-sdk-version 26 --target-sdk-version $AndroidApi $ResZip
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
-Write-Host "Adding native lib..." -ForegroundColor Cyan
-Add-Type -AssemblyName System.IO.Compression | Out-Null
-Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
-$zip = [System.IO.Compression.ZipFile]::Open($Unsigned, [System.IO.Compression.ZipArchiveMode]::Update)
-$entry = $zip.CreateEntry("lib/$Abi/libtodnet_android.so", [System.IO.Compression.CompressionLevel]::NoCompression)
-$out = $entry.Open()
-$in = [System.IO.File]::OpenRead($SoSrc)
-$in.CopyTo($out)
-$in.Dispose()
-$out.Dispose()
-$zip.Dispose()
+Write-Host "Adding native lib (uncompressed STORED)..." -ForegroundColor Cyan
+if (-not (Get-Command jar -ErrorAction SilentlyContinue)) { throw "jar not found on PATH. Install JDK 17+." }
+& jar uf0 $Unsigned -C $Stage "lib/$Abi/libtodnet_android.so"
+if ($LASTEXITCODE -ne 0) { throw "jar failed to store native lib" }
 
 Write-Host "Adding Java host dex..." -ForegroundColor Cyan
+Add-Type -AssemblyName System.IO.Compression | Out-Null
+Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
 $zip = [System.IO.Compression.ZipFile]::Open($Unsigned, [System.IO.Compression.ZipArchiveMode]::Update)
 $dexEntry = $zip.CreateEntry("classes.dex", [System.IO.Compression.CompressionLevel]::Optimal)
 $dexOut = $dexEntry.Open()
