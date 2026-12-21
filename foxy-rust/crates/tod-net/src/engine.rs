@@ -2093,10 +2093,7 @@ impl Engine {
             let mut renew_at = next_renewal_at(expires, chrono::Utc::now());
             let mut expiry_warned = false;
             loop {
-                let now = chrono::Utc::now();
-                if now > expires + chrono::Duration::seconds(120) {
-                    // Nothing usable left to renew; a rebuild fetches a
-                    // fresh pass if the session is still wanted.
+                if *engine.generation.lock() != gen {
                     break;
                 }
                 // Sleep in bounded slices so a disconnect tears the task down
@@ -2113,6 +2110,11 @@ impl Engine {
                 if *engine.generation.lock() != gen {
                     break;
                 }
+                // Do not give up if the device slept past `expires + 120s`
+                // (common under Android Doze): renewing only needs the FxA
+                // access token, not the expired proxy pass. Fetching a fresh
+                // pass on wake keeps the session alive without waiting for a
+                // 401 from the edge.
                 match tokio::time::timeout(
                     Duration::from_secs(15),
                     fetch_pass_with_retry(&access_token),

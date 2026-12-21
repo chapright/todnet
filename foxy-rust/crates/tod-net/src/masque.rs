@@ -209,6 +209,10 @@ struct H2Handle {
     timeout: Duration,
     conn_abort: tokio::task::AbortHandle,
     keepalive_abort: tokio::task::AbortHandle,
+    /// Wakes the keepalive loop immediately after a CONNECT timeout so a
+    /// silently wedged HTTP/2 session is probed and replaced promptly instead
+    /// of waiting for the next periodic tick.
+    probe_notify: Arc<tokio::sync::Notify>,
     /// Android: raw fd of the underlying edge TCP socket, so it can be
     /// (re-)protected after the VpnService TUN comes up — protecting
     /// before any VPN exists does not stick when routes later change.
@@ -493,25 +497,44 @@ pub async fn dial_h2(
     // anywhere except the already selected Mozilla edge.
     let keepalive_alive = alive.clone();
     let keepalive_conn_abort = conn_abort.clone();
+    let probe_notify = Arc::new(tokio::sync::Notify::new());
+    let keepalive_probe = probe_notify.clone();
     let keepalive = tokio::spawn(async move {
         let Some(mut ping_pong) = ping_pong else {
             return;
         };
+        const PERIODIC_PING_TIMEOUT: Duration = Duration::from_secs(25);
+        const PROBE_PING_TIMEOUT: Duration = Duration::from_secs(8);
+        const PROBE_DEBOUNCE: Duration = Duration::from_secs(5);
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
+        let mut last_ping_ok: Option<std::time::Instant> = None;
         while keepalive_alive.load(Ordering::Relaxed) {
-            interval.tick().await;
+            let is_probe = tokio::select! {
+                _ = interval.tick() => false,
+                _ = keepalive_probe.notified() => true,
+            };
             if !keepalive_alive.load(Ordering::Relaxed) {
                 break;
             }
-            // 25s, not 10s: mobile radios/AP roams stall longer than a
-            // desktop NIC does, and a false death here churns the whole
-            // session (DNS benches, flow resets) for nothing.
-            match tokio::time::timeout(Duration::from_secs(25), ping_pong.ping(h2::Ping::opaque()))
-                .await
+            if is_probe
+                && last_ping_ok.is_some_and(|at| at.elapsed() < PROBE_DEBOUNCE)
             {
-                Ok(Ok(_)) => {}
+                continue;
+            }
+            // 25s for periodic ticks (mobile radios/AP roams stall longer
+            // than a desktop NIC); 8s for probes triggered by a 20s CONNECT
+            // timeout so a dead session is replaced promptly.
+            let ping_timeout = if is_probe {
+                PROBE_PING_TIMEOUT
+            } else {
+                PERIODIC_PING_TIMEOUT
+            };
+            match tokio::time::timeout(ping_timeout, ping_pong.ping(h2::Ping::opaque())).await {
+                Ok(Ok(_)) => {
+                    last_ping_ok = Some(std::time::Instant::now());
+                }
                 Ok(Err(error)) => {
                     tod_core::log::warn_at(
                         tod_core::log::Layer::Presentation,
@@ -528,7 +551,12 @@ pub async fn dial_h2(
                 Err(_) => {
                     tod_core::log::warn_at(
                         tod_core::log::Layer::Presentation,
-                        "HTTP/2 keepalive ping timed out".to_string(),
+                        if is_probe {
+                            "HTTP/2 liveness probe ping timed out after CONNECT timeout"
+                                .to_string()
+                        } else {
+                            "HTTP/2 keepalive ping timed out".to_string()
+                        },
                     );
                     keepalive_alive.store(false, Ordering::Relaxed);
                     keepalive_conn_abort.abort();
@@ -558,6 +586,7 @@ pub async fn dial_h2(
             timeout,
             conn_abort,
             keepalive_abort,
+            probe_notify,
             #[cfg(target_os = "android")]
             edge_fd,
         }),
@@ -623,6 +652,10 @@ impl MasqueSession {
         &self.handle.proxy_host
     }
 
+    fn request_liveness_probe(&self) {
+        self.handle.probe_notify.notify_one();
+    }
+
     /// Open a TCP tunnel to `authority` ("host:port") through the edge.
     pub async fn open_tunnel(
         &self,
@@ -644,7 +677,10 @@ impl MasqueSession {
         let _permit =
             tokio::time::timeout_at(deadline, self.handle.capacity.clone().acquire_owned())
                 .await
-                .map_err(|_| MasqueError::OpenTimeout(timeout))?
+                .map_err(|_| {
+                    self.request_liveness_probe();
+                    MasqueError::OpenTimeout(timeout)
+                })?
                 .map_err(|_| MasqueError::Unhealthy("CONNECT capacity closed".to_string()))?;
         let stream_id = self.handle.next_stream.fetch_add(1, Ordering::Relaxed);
         let in_flight = self.handle.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
@@ -687,7 +723,10 @@ impl MasqueSession {
         let mut sender = self.handle.sender.clone();
         sender = tokio::time::timeout_at(deadline, sender.ready())
             .await
-            .map_err(|_| MasqueError::OpenTimeout(timeout))?
+            .map_err(|_| {
+                self.request_liveness_probe();
+                MasqueError::OpenTimeout(timeout)
+            })?
             .map_err(|e| MasqueError::Other(anyhow::anyhow!("h2 not ready: {e}")))?;
 
         let authority = authority.to_string();
@@ -707,10 +746,16 @@ impl MasqueSession {
         };
         let (response_fut, send_stream) = tokio::time::timeout_at(deadline, send)
             .await
-            .map_err(|_| MasqueError::OpenTimeout(timeout))??;
+            .map_err(|_| {
+                self.request_liveness_probe();
+                MasqueError::OpenTimeout(timeout)
+            })??;
         let response = tokio::time::timeout_at(deadline, response_fut)
             .await
-            .map_err(|_| MasqueError::OpenTimeout(timeout))?
+            .map_err(|_| {
+                self.request_liveness_probe();
+                MasqueError::OpenTimeout(timeout)
+            })?
             .map_err(|e| MasqueError::Other(anyhow::anyhow!("CONNECT response: {e}")))?;
         let status = response.status();
         tod_core::log::debug_at(
@@ -1094,6 +1139,7 @@ mod tests {
                 timeout: Duration::from_secs(5),
                 conn_abort: conn.abort_handle(),
                 keepalive_abort: keepalive.abort_handle(),
+                probe_notify: Arc::new(tokio::sync::Notify::new()),
             }),
             conn,
             keepalive,
@@ -1240,6 +1286,7 @@ mod tests {
                 timeout: Duration::from_secs(5),
                 conn_abort,
                 keepalive_abort,
+                probe_notify: Arc::new(tokio::sync::Notify::new()),
             }),
             conn,
             keepalive,
