@@ -19,6 +19,43 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// Set once a quit has been requested (API `/api/quit` or tray menu).
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static QUIT_READY: AtomicBool = AtomicBool::new(false);
+static SUBCLASS_ENGINE: std::sync::Mutex<Option<Arc<Engine>>> = std::sync::Mutex::new(None);
+
+const WM_ENDSESSION: u32 = 0x0016;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+
+unsafe extern "system" fn lifecycle_subclass_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+    _uid: usize,
+    _ref_data: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    match msg {
+        WM_ENDSESSION if wparam.0 != 0 => {
+            // Best-effort synchronous cleanup before Windows terminates us on
+            // shutdown or logoff: restore proxy settings and remove any
+            // leftover kill-switch blocks so connectivity recovers on boot.
+            let _ = tod_net::sysproxy::SystemProxy::recover();
+            broadcast_settings_change();
+            tod_net::tun::netcfg::recover_block_rules();
+        }
+        WM_POWERBROADCAST
+            if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND =>
+        {
+            if let Ok(guard) = SUBCLASS_ENGINE.lock() {
+                if let Some(eng) = guard.as_ref() {
+                    eng.request_probe();
+                }
+            }
+        }
+        _ => {}
+    }
+    windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wparam, lparam)
+}
 
 /// The modal move/size loop blocks the event-loop thread, so a quit arriving
 /// mid-drag would otherwise be ignored until the mouse is released. This
@@ -776,6 +813,17 @@ pub fn run_window(
     // Captured by value in the `on_show` hook instead of reconstructing an
     // AppState from a raw pointer. The hook outlives this borrow safely.
     let _window_handle = Arc::new(std::sync::Mutex::new(Some(hwnd as usize)));
+    if let Ok(mut slot) = SUBCLASS_ENGINE.lock() {
+        *slot = Some(engine.clone());
+    }
+    unsafe {
+        let _ = windows::Win32::UI::Shell::SetWindowSubclass(
+            HWND(hwnd as *mut _),
+            Some(lifecycle_subclass_proc),
+            1,
+            0,
+        );
+    }
     state.window_maximized.store(
         unsafe { IsZoomed(HWND(hwnd as *mut _)).as_bool() },
         std::sync::atomic::Ordering::Relaxed,

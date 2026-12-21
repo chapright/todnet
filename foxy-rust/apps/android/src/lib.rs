@@ -266,14 +266,26 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
         );
     }
     // ndk-context globals for tod-api's open-url helper (external links).
-    // Promote `this` to a GlobalRef: local JNI refs die as soon as
-    // `nativeStart` returns.
-    if let Ok(global) = env.new_global_ref(&this) {
-        let raw_activity = global.as_raw() as *mut std::ffi::c_void;
+    // Promote ApplicationContext (process-lifetime safe) rather than the
+    // Activity itself so recreation or finish() never leaves a stale ref.
+    let ctx_obj = env
+        .call_method(
+            &this,
+            "getApplicationContext",
+            "()Landroid/content/Context;",
+            &[],
+        )
+        .and_then(|v| v.l())
+        .unwrap_or_else(|_| {
+            clear_jni_exception(&mut env, "getApplicationContext");
+            env.new_local_ref(&this).unwrap()
+        });
+    if let Ok(global) = env.new_global_ref(&ctx_obj) {
+        let raw_ctx = global.as_raw() as *mut std::ffi::c_void;
         *ACTIVITY_REF.lock().unwrap_or_else(|e| e.into_inner()) = Some(global);
         tod_api::server::init_android_context(
             VM_PTR.load(std::sync::atomic::Ordering::SeqCst) as *mut std::ffi::c_void,
-            raw_activity,
+            raw_ctx,
         );
     }
 

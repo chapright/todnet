@@ -1557,8 +1557,17 @@ async fn handle_settings_post(
     let mut next = previous.clone();
     let obj = match patch.as_object() {
         Some(o) => o.clone(),
-        None => return api_err(StatusCode::BAD_REQUEST, "settings must be an object"),
+        None => {
+            return api_err_code(
+                StatusCode::BAD_REQUEST,
+                "settings must be an object",
+                "invalid-settings",
+            )
+        }
     };
+    if let Err(msg) = validate_settings_patch(&obj, &previous) {
+        return api_err_code(StatusCode::BAD_REQUEST, msg, "invalid-settings");
+    }
     apply_patch(&mut next, &obj);
 
     // Apply the runtime logging switches only after validation, and restore
@@ -1650,6 +1659,54 @@ async fn handle_settings_post(
         );
     }
     api_json(s.settings.get())
+}
+
+fn validate_settings_patch(
+    patch: &serde_json::Map<String, serde_json::Value>,
+    current: &Settings,
+) -> Result<(), String> {
+    if let Some(v) = patch.get("theme") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "theme must be a string".to_string())?;
+        if !matches!(s, "system" | "light" | "dark") {
+            return Err(format!("invalid theme: {s}"));
+        }
+    }
+    if let Some(v) = patch.get("language") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "language must be a string".to_string())?;
+        if !matches!(s, "en" | "fa") {
+            return Err(format!("invalid language: {s}"));
+        }
+    }
+    if let Some(v) = patch.get("transport") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "transport must be a string".to_string())?;
+        if !matches!(s, "auto" | "h2" | "h3") {
+            return Err(format!("invalid transport: {s}"));
+        }
+    }
+    let parse_port = |key: &str| -> Result<Option<u16>, String> {
+        let Some(v) = patch.get(key) else {
+            return Ok(None);
+        };
+        let n = v
+            .as_u64()
+            .ok_or_else(|| format!("{key} must be an integer between 1 and 65535"))?;
+        if n == 0 || n > u16::MAX as u64 {
+            return Err(format!("{key} must be between 1 and 65535"));
+        }
+        Ok(Some(n as u16))
+    };
+    let socks = parse_port("socksPort")?.unwrap_or(current.socks_port);
+    let http = parse_port("httpPort")?.unwrap_or(current.http_port);
+    if socks == http {
+        return Err("socksPort and httpPort must be different".to_string());
+    }
+    Ok(())
 }
 
 fn apply_patch(next: &mut Settings, patch: &serde_json::Map<String, serde_json::Value>) {
