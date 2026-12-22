@@ -297,6 +297,20 @@ test('vpn denial surfaces an in-UI notice and connect primes the dialog (PLT-A-0
   assert.equal(i18n.split("'err.vpnPriming'").length - 1, 2);
 });
 
+test('Android service poller is change-gated and backs off (RES-A-02)', () => {
+  const java = readFileSync(
+    resolve(uiRoot, '../apps/android/java/org/todnet/rust/TodnetVpnService.java'),
+    'utf8',
+  );
+  assert.match(java, /isForeground && normTitle\.equals\(lastNotifTitle\)\s*\n\s*&& normText\.equals\(lastNotifText\)/);
+  assert.match(java, /POLL_CONNECTED_MS = 15_000/);
+  assert.match(java, /POLL_TRANSITION_MS = 5_000/);
+  assert.match(java, /POLL_IDLE_MS = 30_000/);
+  assert.match(java, /cachedTokenPort == port/);
+  assert.match(java, /waitBeforeNextPoll\(nextPollDelay\)/);
+  assert.doesNotMatch(java, /Thread\.sleep\(1000\)/);
+});
+
 test('pending connect survives Activity recreation and resumes once (REL-A-12)', () => {
   const app = source('js/app.js');
   assert.match(app, /function clearAndroidPendingConnect\(\)/);

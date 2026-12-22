@@ -53,6 +53,26 @@ public class TodnetVpnService extends VpnService {
     private volatile boolean tunnelActive = false;
     private volatile boolean statusPolling = true;
     private Thread statusThread;
+    // RES-A-02: adaptive cadence — transition states poll every 5 s, a
+    // connected tunnel every 15 s, and an idle/disconnected service only
+    // wakes on demand (with a slow 30 s safety refresh).
+    private static final long POLL_TRANSITION_MS = 5_000;
+    private static final long POLL_CONNECTED_MS = 15_000;
+    private static final long POLL_IDLE_MS = 30_000;
+    // Poller-thread-owned endpoint cache: the port and API token are stable
+    // for a runtime's lifetime, so no per-poll JNI string/lock round-trips.
+    private int cachedPort = -1;
+    private String cachedToken = "";
+    private int cachedTokenPort = -1;
+    private long nextPollDelay = POLL_IDLE_MS;
+    private final Object pollWake = new Object();
+    private boolean pollNow = false;
+    // Notification-change gate (guarded by notifLock): rebuilding an
+    // identical notification + startForeground binder call is pure waste.
+    private final Object notifLock = new Object();
+    private String lastNotifTitle = "";
+    private String lastNotifText = "";
+    private boolean channelReady = false;
     private volatile android.net.Network underlyingNetwork;
     private android.net.ConnectivityManager.NetworkCallback networkCallback;
     // PLT-A-01: validated = underlying network has INTERNET+VALIDATED caps.
@@ -77,18 +97,48 @@ public class TodnetVpnService extends VpnService {
      *  stickiness and boot decisions then follow Rust truth. */
     public void onTunnelClosed() {
         tunnelActive = false;
+        requestImmediatePoll();
     }
 
     /** PLT-A-09: called from Rust when a connect attempt starts, so the
      *  service promotes to foreground at initiation instead of at
      *  establish time (the pre-tunnel window is otherwise killable). */
     public void promoteConnecting() {
+        requestImmediatePoll();
         new Handler(Looper.getMainLooper()).post(() -> {
             if (!isForeground) {
                 promoteForeground(getString(R.string.notif_title_connecting),
                         getString(R.string.notif_text_connecting));
             }
         });
+    }
+
+    /** RES-A-02: let a lifecycle callback wake the poller without waiting
+     *  out the idle/connected sleep. */
+    private void requestImmediatePoll() {
+        synchronized (pollWake) {
+            pollNow = true;
+            pollWake.notifyAll();
+        }
+    }
+
+    private void waitBeforeNextPoll(long delayMs) {
+        long deadline = android.os.SystemClock.elapsedRealtime() + delayMs;
+        synchronized (pollWake) {
+            while (statusPolling && !pollNow) {
+                long remaining = deadline - android.os.SystemClock.elapsedRealtime();
+                if (remaining <= 0) {
+                    break;
+                }
+                try {
+                    pollWake.wait(remaining);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+            pollNow = false;
+        }
     }
 
     private void ensureChannel() {
@@ -99,6 +149,7 @@ public class TodnetVpnService extends VpnService {
                     NotificationManager.IMPORTANCE_LOW);
             ch.setShowBadge(false);
             nm.createNotificationChannel(ch);
+            channelReady = true;
         }
     }
 
@@ -131,28 +182,50 @@ public class TodnetVpnService extends VpnService {
 
     /** Returns false when the platform refused foreground promotion.
      *  Callers that establish a tunnel must not proceed without it
-     *  (CQ-A-05: a non-promoted service is killed by the platform). */
+     *  (CQ-A-05: a non-promoted service is killed by the platform).
+     *  RES-A-02: an unchanged title/text while already foreground is a
+     *  no-op (the platform would re-post an identical notification). */
     private boolean promoteForeground(String title, String text) {
-        ensureChannel();
-        Notification n = buildNotification(title, text);
-        try {
-            if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-            } else {
-                startForeground(NOTIFICATION_ID, n);
+        synchronized (notifLock) {
+            String normTitle = title != null && !title.isEmpty() ? title
+                    : getString(R.string.notif_title);
+            String normText = text != null && !text.isEmpty() ? text
+                    : getString(R.string.notif_text_protected);
+            if (isForeground && normTitle.equals(lastNotifTitle)
+                    && normText.equals(lastNotifText)) {
+                return true;
             }
-            isForeground = true;
-            return true;
-        } catch (Exception e) {
-            android.util.Log.e("TodnetVpn", "startForeground failed", e);
-            return false;
+            if (!channelReady) {
+                ensureChannel();
+            }
+            Notification n = buildNotification(normTitle, normText);
+            try {
+                if (Build.VERSION.SDK_INT >= 34) {
+                    startForeground(NOTIFICATION_ID, n,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                } else {
+                    startForeground(NOTIFICATION_ID, n);
+                }
+                isForeground = true;
+                lastNotifTitle = normTitle;
+                lastNotifText = normText;
+                android.util.Log.d("TodnetVpn", "foreground notification updated");
+                return true;
+            } catch (Exception e) {
+                android.util.Log.e("TodnetVpn", "startForeground failed", e);
+                return false;
+            }
         }
     }
 
     private void demoteForeground() {
-        if (isForeground) {
-            stopForeground(STOP_FOREGROUND_REMOVE);
-            isForeground = false;
+        synchronized (notifLock) {
+            if (isForeground) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                isForeground = false;
+            }
+            lastNotifTitle = "";
+            lastNotifText = "";
         }
     }
 
@@ -338,57 +411,110 @@ public class TodnetVpnService extends VpnService {
      *  stopped updating altogether when the activity was destroyed. */
     private void pollStatusLoop() {
         boolean pollErrorLogged = false;
-        while (statusPolling) {
+        while (statusPolling && !Thread.currentThread().isInterrupted()) {
             // REL-A-06: never boot the runtime from the poller (that
             // resurrected a stopped engine every 5 s). Boot is owned by
-            // onStartCommand/Activity/tile; here we only observe. When
-            // the runtime is stopped, idle cheaply.
-            int port;
-            try {
-                port = nativeCurrentPort();
-            } catch (Exception e) {
-                port = -1;
-            }
+            // onStartCommand/Activity/tile; here we only observe.
+            int port = resolvePort();
             if (port <= 0) {
-                try {
-                    Thread.sleep(1000);
-                } catch (InterruptedException e) {
-                    break;
-                }
+                waitBeforeNextPoll(POLL_IDLE_MS);
                 continue;
             }
             try {
-                if (pollNotificationOnce(port)) {
+                String state = pollNotificationOnce(port);
+                if (state != null) {
                     pollErrorLogged = false;
-                } else if (!pollErrorLogged) {
-                    pollErrorLogged = true;
-                    android.util.Log.w("TodnetVpn",
-                            "status poll skipped: API token unavailable");
+                    waitBeforeNextPoll(nextPollDelay);
+                } else {
+                    if (!pollErrorLogged) {
+                        pollErrorLogged = true;
+                        android.util.Log.w("TodnetVpn",
+                                "status poll skipped: API token unavailable");
+                    }
+                    waitBeforeNextPoll(POLL_TRANSITION_MS);
                 }
             } catch (Exception e) {
-                // Poll again next round; notification keeps last state.
-                // Log the first failure of a streak only (avoids 5 s spam).
+                // The runtime may have stopped or restarted on a new port;
+                // drop the cached endpoint and retry shortly.
+                invalidateEndpoint();
                 if (!pollErrorLogged) {
                     pollErrorLogged = true;
                     android.util.Log.w("TodnetVpn", "status poll failed", e);
                 }
-            }
-            try {
-                Thread.sleep(5000);
-            } catch (InterruptedException e) {
-                break;
+                waitBeforeNextPoll(POLL_TRANSITION_MS);
             }
         }
     }
 
-    /** One status poll; returns false when the API token is not ready yet
-     *  (CQ-A-05: an unauthenticated request is a guaranteed 401). */
-    private boolean pollNotificationOnce(int port) throws Exception {
+    /** RES-A-02: cached control-plane port. Native JNI is only called when
+     *  the endpoint is unknown, not on every poll. */
+    private int resolvePort() {
+        if (cachedPort <= 0) {
+            int port;
+            try {
+                port = nativeCurrentPort();
+            } catch (Exception e) {
+                android.util.Log.w("TodnetVpn", "nativeCurrentPort failed", e);
+                port = -1;
+            }
+            if (port != cachedPort) {
+                cachedPort = port;
+                cachedToken = "";
+                cachedTokenPort = -1;
+            }
+        }
+        return cachedPort;
+    }
+
+    /** RES-A-02: cache the per-runtime API token instead of allocating a
+     *  JNI string on every poll. */
+    private String resolveToken(int port) {
+        if (cachedTokenPort == port && cachedToken != null && !cachedToken.isEmpty()) {
+            return cachedToken;
+        }
+        String token;
+        try {
+            token = nativeApiToken();
+        } catch (Exception e) {
+            android.util.Log.w("TodnetVpn", "nativeApiToken failed", e);
+            return null;
+        }
+        if (token == null || token.isEmpty()) {
+            return null;
+        }
+        cachedToken = token;
+        cachedTokenPort = port;
+        return token;
+    }
+
+    private void invalidateEndpoint() {
+        cachedPort = -1;
+        cachedToken = "";
+        cachedTokenPort = -1;
+    }
+
+    private static long nextPollDelayFromState(String state, boolean blocked) {
+        if (blocked) {
+            return POLL_TRANSITION_MS;
+        }
+        if ("connected".equals(state)) {
+            return POLL_CONNECTED_MS;
+        }
+        if ("disconnected".equals(state) || state.isEmpty()) {
+            return POLL_IDLE_MS;
+        }
+        return POLL_TRANSITION_MS;
+    }
+
+    /** One status poll; returns the observed state, or null when the API
+     *  token is not ready yet (CQ-A-05: an unauthenticated request is a
+     *  guaranteed 401). Updates `nextPollDelay` for the caller. */
+    private String pollNotificationOnce(int port) throws Exception {
         HttpURLConnection conn = null;
         try {
-            String token = nativeApiToken();
+            String token = resolveToken(port);
             if (token == null || token.isEmpty()) {
-                return false;
+                return null;
             }
             conn = (HttpURLConnection) new URL(
                     "http://127.0.0.1:" + port + "/api/status").openConnection();
@@ -442,7 +568,9 @@ public class TodnetVpnService extends VpnService {
             } else {
                 demoteForeground();
             }
-            return true;
+            nextPollDelay = nextPollDelayFromState(state,
+                    blocked || degraded || "error".equals(state));
+            return state;
         } finally {
             if (conn != null) {
                 conn.disconnect();
@@ -584,6 +712,9 @@ public class TodnetVpnService extends VpnService {
             promoteForeground(getString(R.string.notif_title_connecting),
                     getString(R.string.notif_text_connecting));
         }
+        // RES-A-02: wake the poller on every start command instead of
+        // relying on a fixed fast poll loop to notice the runtime.
+        requestImmediatePoll();
         if (!tunnelActive && (intent == null
                 || !ACTION_STOP_FOREGROUND.equals(intent.getAction()))) {
             // CQ-A-07: never run nativeStart's full boot (disk loads,
@@ -607,6 +738,9 @@ public class TodnetVpnService extends VpnService {
                         }
                         return;
                     }
+                    // RES-A-02: the runtime is now reachable; wake the poller
+                    // so the notification updates without an idle wait.
+                    requestImmediatePoll();
                     if (sys && !tunnelActive) {
                         // If the boot never establishes (signed out / consent /
                         // failure), demote so the system surfaces its own

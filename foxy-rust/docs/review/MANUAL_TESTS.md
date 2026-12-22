@@ -212,6 +212,21 @@ Set `TODNET_GUARDIAN_URL=http://127.0.0.1:<capture-port>`, elevate,
 connect: capture server receives **no** Bearer token (real Guardian
 used). Unelevated, the loopback override is honoured as before.
 
+## RES-A-02 — Android service notification poller wakeups (device)
+
+1. `adb logcat -c`, connect, then count `TodnetVpn: foreground notification
+   updated` lines over 10 minutes while connected (expect one per actual state
+   or text change, not one every poll). Before/after comparison can use the
+   same logcat filter; the old build had no per-rebuild line, so use a
+   `startForeground` trace or count batterystats wakeups instead.
+2. `adb shell dumpsys batterystats --reset`; connect; screen off for 10 min;
+   `adb shell dumpsys batterystats org.todnet.rust` and Android Studio Energy
+   Profiler wakeup/lock traces. Expect far fewer wakes than the old 5 s
+   cadence (~720 startForeground rebuilds/hour arithmetic).
+3. Verify shade still updates within ~15 s on disconnect/error and promptly
+   on connect initiation (promoteConnecting wake); background the app for
+   10 min and confirm the notification still reflects the true state.
+
 ## SPD-W-01 — Latency probe breakdown and edge selection (Windows user machine)
 
 Measurements before/after must be captured on the user's own resolver/edges
