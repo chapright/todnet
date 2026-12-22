@@ -257,6 +257,10 @@ let state = {
   platform: '',
 };
 let offline = false;
+// UX-W-08: until the first successful poll settles, identity/state are
+// unknown — show a booting surface, never the signed-out gate or defaults.
+let booting = true;
+let lastGoodAt = 0;
 let activeView = 'vpn';
 let views = {};
 let rateSample = null;
@@ -355,6 +359,8 @@ async function refreshState() {
     const fresh = await endpoints.state(state.locationsRevision ?? null);
     if (!fresh) return;
     offline = false;
+    booting = false;
+    lastGoodAt = Date.now();
     const prevLang = getLocale();
     const prevStatus = state.status && state.status.state;
     state = { ...fresh, settings: fresh.settings || {} };
@@ -938,6 +944,13 @@ function buildVpnView() {
   // on failure revert the segment instead of flipping locally — the next
   // poll would rebuild back and discard view state.
   const langSeg = seg([['en', 'English'], ['fa', 'فارسی']], getLocale(), t('set.lang'), (v) => saveSetting({ language: v }).catch(() => segSet(langSeg, getLocale())));
+  // UX-W-08: booting surface until the first poll settles.
+  const bootSubEl = el('p', { class: 'hero-sub', text: t('state.booting') });
+  const bootBox = el('div', { class: 'status-card', 'data-tone': 'busy', hidden: true }, [
+    el('h1', { class: 'hero-title', text: 'Todnet' }),
+    bootSubEl,
+  ]);
+
   const signOutBox = el('div', { class: 'status-card', 'data-tone': 'idle', hidden: true }, [
     el('h1', { class: 'hero-title', text: 'Todnet' }),
     el('p', { class: 'hero-sub', text: t('hint.signedOut') }),
@@ -1018,7 +1031,7 @@ function buildVpnView() {
   ]);
 
   const shell = el('div', { class: 'vpn-shell' }, [statusCard, ctrlCard, noticeBox, metricsGrid, detailsBox]);
-  wrap.append(signOutBox, shell);
+  wrap.append(bootBox, signOutBox, shell);
 
   let modeHintKey = '';
   let noticeKey = '';
@@ -1026,9 +1039,15 @@ function buildVpnView() {
 
   const update = () => {
     const signedIn = !!(state.user && state.user.signedIn);
-    signOutBox.hidden = signedIn;
-    shell.hidden = !signedIn;
-    if (!signedIn) return;
+    // UX-W-08: booting (or unreachable-at-boot) shows the boot surface —
+    // never the signed-out gate on unknown identity.
+    bootBox.hidden = !booting;
+    if (booting) {
+      setText(bootSubEl, offline ? t('err.unreachable') : t('state.booting'));
+    }
+    signOutBox.hidden = signedIn || booting;
+    shell.hidden = !signedIn || booting;
+    if (!signedIn || booting) return;
 
     const st = state.status || {};
     const cfg = state.settings || {};
@@ -1064,8 +1083,12 @@ function buildVpnView() {
         : (unprotected ? t('state.unprotected')
           : (s === 'connecting' && st.reconnecting ? t('state.reconnecting')
             : (degraded ? t('state.degraded') : t(`state.${s}`)))));
-    setText(badgeText, stateLabel);
-    setText(titleEl, stateLabel);
+    // UX-W-08: offline renders last-known state as such, never as live.
+    const shownLabel = offline && lastGoodAt
+      ? `${stateLabel} · ${t('state.lastChecked')} ${formatDuration(Date.now() - lastGoodAt)}`
+      : stateLabel;
+    setText(badgeText, shownLabel);
+    setText(titleEl, shownLabel);
     setText(timerEl, connected && st.connectedAt
       ? formatDuration(Date.now() - new Date(st.connectedAt).getTime())
       : (connectingElapsedMs ? formatDuration(connectingElapsedMs) : ''));
@@ -1115,12 +1138,12 @@ function buildVpnView() {
     if (s === 'connecting') {
       ctaBtn.textContent = cancelling ? t('cta.cancelling') : t('cta.cancel');
       ctaBtn.className = 'cta is-secondary' + (connectingElapsedMs > 10000 ? ' is-urgent' : '');
-      ctaBtn.disabled = cancelling;
+      ctaBtn.disabled = cancelling || offline;
       ctaBtn.onclick = doCancel;
     } else if (connected) {
       ctaBtn.textContent = disconnectInFlight ? t('state.disconnecting') : t('cta.disconnect');
       ctaBtn.className = 'cta is-ok';
-      ctaBtn.disabled = disconnectInFlight;
+      ctaBtn.disabled = disconnectInFlight || offline;
       ctaBtn.onclick = doDisconnect;
     } else if (s === 'disconnecting' || disconnectInFlight) {
       ctaBtn.textContent = t('state.disconnecting');

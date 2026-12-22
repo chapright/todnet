@@ -212,6 +212,16 @@ Set `TODNET_GUARDIAN_URL=http://127.0.0.1:<capture-port>`, elevate,
 connect: capture server receives **no** Bearer token (real Guardian
 used). Unelevated, the loopback override is honoured as before.
 
+## UX-W-08 — boot / offline honesty (Windows)
+
+1. Start the app with the service slow/stopped: the window shows
+   "Starting Todnet…" / "Local service unreachable — retrying…" — never
+   the sign-in gate while identity is unknown.
+2. Connect, then kill the background service: the state shows the
+   last-known label with "· last checked Ns" and the Connect/Disconnect
+   CTA is disabled (no 30 s raw timeout toast).
+3. Restart the service: the UI recovers to live state on the next poll.
+
 ## PLT-A-09 — prompt promotion + battery guidance (Android device)
 
 Tap Connect and immediately lock/background the phone on a slow network:

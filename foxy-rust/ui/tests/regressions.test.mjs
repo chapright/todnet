@@ -370,6 +370,22 @@ test('direct-fallback egress surfaces as unprotected (SEC-W-05)', () => {
   assert.equal(i18n.split("'hint.unprotected'").length - 1, 2);
 });
 
+test('boot shows a booting surface, never the signed-out gate on unknown identity (UX-W-08)', () => {
+  const app = source('js/app.js');
+  assert.match(app, /let booting = true;/);
+  assert.match(app, /booting = false;/);
+  assert.match(app, /bootBox\.hidden = !booting;/);
+  assert.match(app, /signOutBox\.hidden = signedIn \|\| booting;/);
+  assert.match(app, /shell\.hidden = !signedIn \|\| booting;/);
+  assert.match(app, /state\.lastChecked/);
+  assert.match(app, /disabled = cancelling \|\| offline/);
+  assert.match(app, /disabled = disconnectInFlight \|\| offline/);
+  const i18n = source('js/i18n.js');
+  for (const key of ['state.booting', 'state.lastChecked', 'err.unreachable']) {
+    assert.equal(i18n.split(`'${key}'`).length - 1, 2, `${key} must exist in en + fa`);
+  }
+});
+
 test('Android mode dialog does not offer Restart as Admin', () => {
   const app = source('js/app.js');
   assert.match(app, /function openTunDialog\(\)[\s\S]*state\.platform === 'android'/);
