@@ -206,6 +206,12 @@ during the rebuild: flow egresses physical **and** the UI shows the
 Unprotected warning (badge/hint/notice) until the next Connected
 publication clears it.
 
+## SEC-W-07 — endpoint env overrides vs elevation (Windows VM)
+
+Set `TODNET_GUARDIAN_URL=http://127.0.0.1:<capture-port>`, elevate,
+connect: capture server receives **no** Bearer token (real Guardian
+used). Unelevated, the loopback override is honoured as before.
+
 ## PLT-A-09 — prompt promotion + battery guidance (Android device)
 
 Tap Connect and immediately lock/background the phone on a slow network:

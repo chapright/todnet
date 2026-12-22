@@ -10,6 +10,13 @@ fn endpoint_from_env(name: &str, fallback: &str) -> String {
     if raw.is_empty() {
         return fallback.to_string();
     }
+    // SEC-W-07: an elevated process must never honour caller-set endpoint
+    // overrides — the token would go to a local listener the caller chose.
+    #[cfg(target_os = "windows")]
+    if tod_core::appdir::is_elevated() {
+        eprintln!("{name} override ignored while elevated; using {fallback}");
+        return fallback.to_string();
+    }
     let Ok(url) = reqwest::Url::parse(raw) else {
         eprintln!("{name} is not an http URL; using {fallback}");
         return fallback.to_string();
@@ -68,6 +75,20 @@ pub fn apply_fxa_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilde
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_override_honoured_only_when_not_elevated() {
+        // SEC-W-07: unelevated honours a loopback override; elevated
+        // ignores every override (fallback wins).
+        std::env::set_var("TODNET_TEST_LOOPBACK", "http://127.0.0.1:9");
+        let v = endpoint_from_env("TODNET_TEST_LOOPBACK", "https://fallback.example");
+        if tod_core::appdir::is_elevated() {
+            assert_eq!(v, "https://fallback.example");
+        } else {
+            assert_eq!(v, "http://127.0.0.1:9");
+        }
+        std::env::remove_var("TODNET_TEST_LOOPBACK");
+    }
 
     #[test]
     fn loopback_only() {

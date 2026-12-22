@@ -47,6 +47,40 @@ pub fn dir() -> anyhow::Result<PathBuf> {
     Ok(p)
 }
 
+/// Whether this process carries an elevated (admin) token. Windows:
+/// TokenElevation query; other platforms: false (no UAC equivalent —
+/// Android's VpnService consent is the platform gate there).
+#[cfg(target_os = "windows")]
+pub fn is_elevated() -> bool {
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        let cur = GetCurrentProcess();
+        if OpenProcessToken(cur, TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret = 0u32;
+        let r = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut std::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret,
+        );
+        let _ = windows::Win32::Foundation::CloseHandle(token);
+        r.is_ok() && elevation.TokenIsElevated != 0
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_elevated() -> bool {
+    false
+}
+
 pub fn path(name: &str) -> PathBuf {
     if let Ok(d) = dir() {
         d.join(name)

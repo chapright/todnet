@@ -533,6 +533,26 @@ pub fn relaunch_elevated(args: &str) -> Result<(), String> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
+    // SEC-W-07: ShellExecuteW offers no environment block, so strip the
+    // endpoint overrides from our own environment for the relaunch (the
+    // elevated child inherits it) and restore them afterwards. The
+    // endpoints layer also ignores overrides while elevated (defense in
+    // depth for other elevation paths).
+    const ENDPOINT_ENV: [&str; 4] = [
+        "TODNET_FXA_AUTH_URL",
+        "TODNET_FXA_PROFILE_URL",
+        "TODNET_GUARDIAN_URL",
+        "TODNET_SERVERLIST_URL",
+    ];
+    let saved_env: Vec<(&str, Option<String>)> = ENDPOINT_ENV
+        .iter()
+        .map(|name| (*name, std::env::var(name).ok().filter(|v| !v.is_empty())))
+        .collect();
+    for (name, value) in &saved_env {
+        if value.is_some() {
+            std::env::remove_var(name);
+        }
+    }
     let r = unsafe {
         ShellExecuteW(
             None,
@@ -543,6 +563,11 @@ pub fn relaunch_elevated(args: &str) -> Result<(), String> {
             SW_SHOWNORMAL,
         )
     };
+    for (name, value) in saved_env {
+        if let Some(v) = value {
+            std::env::set_var(name, v);
+        }
+    }
     // ShellExecute returns a value greater than 32 on success.
     if (r.0 as usize) <= 32 {
         if (r.0 as usize) == 5 {
