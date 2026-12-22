@@ -69,7 +69,7 @@ fn parked_file() -> Option<File> {
 /// it, else via the Java establish hook. The service registers its hooks
 /// shortly after launch, and a TUN connect can race that — wait briefly
 /// for registration instead of failing the first connect.
-async fn acquire_tun_file() -> Option<File> {
+pub(crate) async fn acquire_tun_file() -> Option<File> {
     let deadline = std::time::Instant::now() + Duration::from_secs(6);
     loop {
         if let Some(file) = parked_file() {

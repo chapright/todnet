@@ -1813,6 +1813,27 @@ impl Engine {
                 if !suppressed.is_empty() {
                     *self.blocked_routes.lock() = suppressed;
                 }
+                // SEC-A-04 (Android): establish the replacement TUN first
+                // (system-level replace is atomic) and only then close
+                // the blocked fd — closing first would drop every route
+                // to the physical network for the establish latency.
+                // If pre-establish fails, keep the blocked handle draining
+                // instead of opening the physical window.
+                #[cfg(target_os = "android")]
+                if cfg.tun_mode && !crate::tun::pre_establish_tun().await {
+                    tod_core::log::warn_at(
+                        tod_core::log::Layer::Network,
+                        "blocked handover: replacement TUN could not be established yet; keeping the blocked adapter draining",
+                    );
+                    let mut slot = self.blocked_tun.lock();
+                    if slot.is_none() {
+                        *slot = Some(old_tun);
+                    }
+                    drop(slot);
+                } else {
+                    old_tun.close().await;
+                }
+                #[cfg(not(target_os = "android"))]
                 old_tun.close().await;
             }
             *self.session.lock() = Some(session.clone());

@@ -240,6 +240,13 @@ are `KS1` (debug build / Device File Explorer; never print contents).
 Force-stop → relaunch via launcher *and* via QS tile → still signed in
 and able to connect. Legacy plaintext blobs re-encrypt on next save.
 
+## SEC-A-04 — blocked handover window (Android device)
+
+Kill switch on, kill the edge session, tap Connect while capturing
+`dumpsys connectivity` route changes: expect no interval with a physical
+default route while state ≠ disconnected. Repeat with establishment
+fault-injected to fail: blocked handle stays draining, no physical leak.
+
 ## PLT-W-07 — tray failure surfacing + FA tray (Windows VM)
 
 Unelevated, `tunMode=true`, window hidden to tray: tray Connect must show

@@ -1053,6 +1053,23 @@ pub(crate) fn notify_tunnel_closed() {
     }
 }
 
+/// SEC-A-04: establish the replacement TUN (parking its fd for the
+/// imminent `start_tun`) BEFORE the blocked handle is closed, so the
+/// blocked→reconnect handover never drops routes to the physical
+/// network. A second `Builder.establish()` replaces the active VPN at
+/// the system level atomically. Returns false when no fd arrived.
+#[cfg(target_os = "android")]
+pub async fn pre_establish_tun() -> bool {
+    use std::os::unix::io::IntoRawFd as _;
+    match android::acquire_tun_file().await {
+        Some(file) => {
+            android::provide_tun_fd(file.into_raw_fd());
+            true
+        }
+        None => false,
+    }
+}
+
 /// Android JNI entry: register the re-establish callback used when a
 /// connect happens after a previous tunnel fd was consumed/closed.
 #[cfg(target_os = "android")]
