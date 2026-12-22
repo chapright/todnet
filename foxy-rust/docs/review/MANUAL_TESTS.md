@@ -145,6 +145,13 @@ notice naming Settings > VPN / Local proxy (not Toast-only). Deny
 notifications → connect still proceeds to consent. Note: pending-connect
 surviving Activity recreation is REL-A-12 (separate finding).
 
+## UX-W-02 — coded errors in FA locale
+
+Set UI language to Persian, trigger: quota-exceeded connect, wrong
+password, timeout. Toasts/notices must be Persian (no raw English engine
+strings). Engineering choice recorded: additive boundary codes instead of
+a wholesale typed-ConnectError refactor (old strings remain in logs).
+
 ## REL-W-05 — kill switch must fail closed (proxy mode)
 
 1. Windows VM: make the Internet Settings registry key read-only for the

@@ -191,6 +191,9 @@ public class TodnetVpnService extends VpnService {
 
     // AndroidKeystore-backed secret encryption for OAuth tokens (AES/GCM).
     // Ciphertext layout returned to Rust: IV (12 bytes) || ciphertext+tag.
+    // CQ-A-06: blob layout is shared with Rust (tod-core secrets.rs):
+    // "KS1" || IV(12) || AES-GCM ciphertext+tag. Changing either side
+    // breaks every saved secret — keep both constants in sync.
     private static final String SECRET_KEY_ALIAS = "todnet_secrets_v1";
     private static final int SECRET_IV_LEN = 12;
 

@@ -1,5 +1,7 @@
 // Lightweight control-plane API client for Todnet.
 
+import { t } from './i18n.js';
+
 function readToken() {
   const el = document.querySelector('meta[name="todnet-api-token"]');
   return el ? el.getAttribute('content') || '' : '';
@@ -44,10 +46,16 @@ async function req(path, opts = {}, expectText = false) {
       }
     }
     if (!res.ok) {
-      throw new ApiError((json && json.error) || `Request failed (${res.status})`, {
-        status: res.status,
-        code: (json && json.code) || '',
-      });
+      const code = (json && json.code) || '';
+      let message = (json && json.error) || `Request failed (${res.status})`;
+      // UX-W-02: a stable server code localises the message (err.code.*);
+      // unmapped codes keep the server's (English, diagnostic) text.
+      if (code) {
+        const key = `err.code.${code}`;
+        const localized = t(key);
+        if (localized !== key) message = localized;
+      }
+      throw new ApiError(message, { status: res.status, code });
     }
     return { data: json, headers: res.headers };
   } catch (err) {

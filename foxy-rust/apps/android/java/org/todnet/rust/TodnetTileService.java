@@ -21,6 +21,13 @@ import android.service.quicksettings.TileService;
  * failed silently.
  */
 public class TodnetTileService extends TileService {
+    // CQ-A-06: nativeConnectionState() codes, mirrored from the Rust
+    // match in lib.rs (Java_org_todnet_rust_TodnetTileService_nativeConnectionState).
+    // Keep both sides in sync — these are the only tile-state vocabulary.
+    private static final int NATIVE_DISCONNECTED = 0;
+    private static final int NATIVE_CONNECTING = 1;
+    private static final int NATIVE_CONNECTED = 2;
+    private static final int NATIVE_BLOCKED = 3;
     static {
         try {
             System.loadLibrary("todnet_android");
@@ -44,14 +51,15 @@ public class TodnetTileService extends TileService {
         } catch (Exception e) {
             state = 0;
         }
-        tile.setState(state == 1 || state == 2 || state == 3
+        tile.setState(state == NATIVE_CONNECTING || state == NATIVE_CONNECTED
+                || state == NATIVE_BLOCKED
                 ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
         tile.setLabel(getString(R.string.app_name));
         if (Build.VERSION.SDK_INT >= 29) {
             // Honest sub-state instead of greying out while connecting.
-            tile.setSubtitle(state == 0 ? "" : getString(
-                    state == 3 ? R.string.notif_text_blocked
-                            : state == 2 ? R.string.notif_text_protected
+            tile.setSubtitle(state == NATIVE_DISCONNECTED ? "" : getString(
+                    state == NATIVE_BLOCKED ? R.string.notif_text_blocked
+                            : state == NATIVE_CONNECTED ? R.string.notif_text_protected
                             : R.string.notif_text_connecting));
         }
         tile.updateTile();
@@ -78,7 +86,8 @@ public class TodnetTileService extends TileService {
             Handler main = new Handler(Looper.getMainLooper());
             try {
                 int state = nativeConnectionState();
-                boolean tunnelBusy = state == 1 || state == 2 || state == 3;
+                boolean tunnelBusy = state == NATIVE_CONNECTING
+                        || state == NATIVE_CONNECTED || state == NATIVE_BLOCKED;
                 if (!tunnelBusy) {
                     Intent consent = VpnService.prepare(this);
                     if (consent != null) {
@@ -116,7 +125,7 @@ public class TodnetTileService extends TileService {
                                 "starting TodnetVpnService failed", e);
                     }
                 }
-                if (state == 0) {
+                if (state == NATIVE_DISCONNECTED) {
                     nativeEnsureStarted();
                 }
                 nativeToggleConnection();

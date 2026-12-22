@@ -161,6 +161,9 @@ pub fn set_android_crypto_hooks(hooks: Option<AndroidCryptoHooks>) {
     *ANDROID_HOOKS.lock() = hooks;
 }
 
+/// CQ-A-06: blob layout shared with Java (TodnetVpnService): "KS1" ||
+/// IV(12 bytes, Java-side SECRET_IV_LEN) || AES-GCM ciphertext+tag.
+/// Changing either side breaks every saved secret — keep in sync.
 #[cfg(target_os = "android")]
 const KEYSTORE_PREFIX: &[u8] = b"KS1";
 

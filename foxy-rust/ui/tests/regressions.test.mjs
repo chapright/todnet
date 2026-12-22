@@ -297,6 +297,40 @@ test('vpn denial surfaces an in-UI notice and connect primes the dialog (PLT-A-0
   assert.equal(i18n.split("'err.vpnPriming'").length - 1, 2);
 });
 
+test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {
+  const { endpoints } = await import('../js/api.js');
+  // A coded error message must be replaced by its localised text; the
+  // server code itself rides along on the ApiError for specific flows.
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 409,
+    text: async () => JSON.stringify({ error: 'quota exceeded (HTTP 429)', code: 'quota' }),
+  });
+  await assert.rejects(endpoints.connect(), (err) => {
+    assert.equal(err.code, 'quota');
+    assert.equal(err.message, 'Monthly data allowance reached. Switch or top up account.');
+    return true;
+  });
+  setLocale('fa');
+  await assert.rejects(endpoints.connect(), (err) => {
+    assert.equal(err.code, 'quota');
+    assert.match(err.message, /سهمیه/);
+    return true;
+  });
+  setLocale('en');
+  // Unmapped codes keep the server message.
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 500,
+    text: async () => JSON.stringify({ error: 'weird failure', code: 'no-such-code' }),
+  });
+  await assert.rejects(endpoints.connect(), (err) => {
+    assert.equal(err.code, 'no-such-code');
+    assert.equal(err.message, 'weird failure');
+    return true;
+  });
+});
+
 test('Android mode dialog does not offer Restart as Admin', () => {
   const app = source('js/app.js');
   assert.match(app, /function openTunDialog\(\)[\s\S]*state\.platform === 'android'/);

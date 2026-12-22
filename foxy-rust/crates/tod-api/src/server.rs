@@ -769,7 +769,8 @@ fn fxa_login_error_response(error: &tod_auth::fxa::FxaError) -> Response {
         ),
         // FxaError's Display impl is redacted (status/errno only), so this is
         // safe to forward while still giving support a useful diagnostic.
-        _ => api_err(StatusCode::UNAUTHORIZED, error.to_string()),
+        // UX-W-02: carry a stable code so the UI can localise it.
+        _ => api_err_code(StatusCode::UNAUTHORIZED, error.to_string(), "fxa-error"),
     }
 }
 
@@ -1278,13 +1279,38 @@ async fn handle_connect(
     }
 }
 
+/// UX-W-02/CQ-W-05: stable codes for connect failure classes. The engine
+/// still returns strings (its log messages stay); classification happens
+/// once at this boundary so the UI localises by code, not substrings.
+fn connect_error_code(msg: &str) -> &'static str {
+    let m = msg.to_ascii_lowercase();
+    if m.contains("administrator") {
+        "tun-needs-admin"
+    } else if m.contains("quota") || m.contains("allowance") {
+        "quota"
+    } else if m.contains("not signed in") {
+        "not-signed-in"
+    } else if m.contains("already ") {
+        "already-running"
+    } else if m.contains("server list") || m.contains("no locations") {
+        "server-list"
+    } else if m.contains("timed out") || m.contains("timeout") {
+        "timeout"
+    } else if m.contains("cancel") {
+        "cancelled"
+    } else {
+        "tunnel"
+    }
+}
+
 fn connect_error_response(code: StatusCode, msg: String) -> Response {
-    if msg.contains("administrator") {
+    let err_code = connect_error_code(&msg);
+    if err_code == "tun-needs-admin" {
         // The engine reports this as a connection conflict, but the frontend
         // needs a stable code to open the elevation flow.
-        api_err_code(StatusCode::FORBIDDEN, msg, "tun-needs-admin")
+        api_err_code(StatusCode::FORBIDDEN, msg, err_code)
     } else {
-        api_err(code, msg)
+        api_err_code(code, msg, err_code)
     }
 }
 
@@ -2695,7 +2721,16 @@ where
             }
             Some(auth)
         }
-        Err(_) => None,
+        Err(e) => {
+            // CQ-W-05: keep the failure kind in the log (Display is
+            // redacted: status/errno only) instead of collapsing every
+            // refresh failure into an indistinguishable "not signed in".
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Security,
+                format!("token refresh failed for {email}: {e}"),
+            );
+            None
+        }
     }
 }
 
@@ -3440,6 +3475,27 @@ mod tests {
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["code"], "tun-needs-admin");
+    }
+
+    #[tokio::test]
+    async fn connect_errors_carry_stable_codes() {
+        // UX-W-02/CQ-W-05: every connect failure class gets a stable code
+        // the UI can localise, instead of bare English strings.
+        for (msg, expected_code) in [
+            ("quota exceeded (HTTP 429)", "quota"),
+            ("TLS handshake timed out", "timeout"),
+            ("already connecting", "already-running"),
+            ("not signed in", "not-signed-in"),
+            ("no locations available", "server-list"),
+            ("the proxy pass expired before the edge could be reached", "tunnel"),
+        ] {
+            let response = connect_error_response(StatusCode::CONFLICT, msg.to_string());
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["code"], expected_code, "msg={msg}");
+        }
     }
 
     fn stored_account(email: &str, quota_left: i64, quota_max: i64) -> Account {
