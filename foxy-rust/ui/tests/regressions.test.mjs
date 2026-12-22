@@ -288,6 +288,15 @@ test('signed-out protected tabs are locked and explain themselves (UX-W-15)', ()
   assert.equal(i18n.split("'nav.signinRequired'").length - 1, 2); // en + fa
 });
 
+test('vpn denial surfaces an in-UI notice and connect primes the dialog (PLT-A-07)', () => {
+  const app = source('js/app.js');
+  assert.match(app, /if \(!granted && wasPending\) toast\(t\('err\.vpnDenied'\), 'error'\)/);
+  assert.match(app, /__todnetPrimedForPerm[\s\S]*toast\(t\('err\.vpnPriming'\)\)/);
+  const i18n = source('js/i18n.js');
+  assert.equal(i18n.split("'err.vpnDenied'").length - 1, 2); // en + fa
+  assert.equal(i18n.split("'err.vpnPriming'").length - 1, 2);
+});
+
 test('Android mode dialog does not offer Restart as Admin', () => {
   const app = source('js/app.js');
   assert.match(app, /function openTunDialog\(\)[\s\S]*state\.platform === 'android'/);

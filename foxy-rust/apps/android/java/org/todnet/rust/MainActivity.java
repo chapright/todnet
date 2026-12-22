@@ -50,6 +50,10 @@ public class MainActivity extends Activity {
 
     private WebView webView;
     private volatile boolean notifRequested = false;
+    // PLT-A-07: a connect that asked for POST_NOTIFICATIONS first resumes
+    // into the VPN-consent step from onRequestPermissionsResult, so the
+    // user never faces two system dialogs at once.
+    private volatile boolean pendingConsentAfterNotif = false;
     private volatile int serverPort = 0;
     private static final int VPN_PREP_REQUEST = 1;
     private static final int NOTIF_PERM_REQUEST = 2;
@@ -67,13 +71,16 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public boolean ensureVpnPermission() {
-            // Ask for notification permission at connect time (user intent),
-            // not lazily after the tunnel is already up.
+            // PLT-A-07: sequence the dialogs — notification permission
+            // first, VPN consent only from its result callback. Returning
+            // false in both waiting cases keeps the JS pending-connect
+            // armed; the callback re-invokes __todnetOnVpnPermission.
             if (Build.VERSION.SDK_INT >= 33
                     && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
                             != android.content.pm.PackageManager.PERMISSION_GRANTED
                     && !notifRequested) {
                 notifRequested = true;
+                pendingConsentAfterNotif = true;
                 runOnUiThread(() -> {
                     if (!isFinishing()) {
                         requestPermissions(new String[]{
@@ -81,19 +88,9 @@ public class MainActivity extends Activity {
                                 NOTIF_PERM_REQUEST);
                     }
                 });
-            }
-            Intent intent = VpnService.prepare(MainActivity.this);
-            if (intent != null) {
-                runOnUiThread(() -> startActivityForResult(intent, VPN_PREP_REQUEST));
                 return false;
             }
-            try {
-                startService(new Intent(MainActivity.this, TodnetVpnService.class));
-            } catch (IllegalStateException | SecurityException e) {
-                android.util.Log.w("Todnet", "could not start VpnService from bridge", e);
-                return false;
-            }
-            return true;
+            return launchVpnConsentOrStart();
         }
 
         @JavascriptInterface
@@ -318,6 +315,32 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** VPN-consent step, run only after any notification prompt settles.
+     *  Returns true when consent already exists and the service started. */
+    private boolean launchVpnConsentOrStart() {
+        Intent intent = VpnService.prepare(MainActivity.this);
+        if (intent != null) {
+            runOnUiThread(() -> startActivityForResult(intent, VPN_PREP_REQUEST));
+            return false;
+        }
+        try {
+            startService(new Intent(MainActivity.this, TodnetVpnService.class));
+        } catch (IllegalStateException | SecurityException e) {
+            android.util.Log.w("Todnet", "could not start VpnService from bridge", e);
+            return false;
+        }
+        return true;
+    }
+
+    private void reportVpnPermissionToJs(boolean ready) {
+        if (webView != null) {
+            webView.evaluateJavascript(
+                    "window.__todnetOnVpnPermission && window.__todnetOnVpnPermission("
+                            + ready + ")",
+                    null);
+        }
+    }
+
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions,
             int[] grantResults) {
@@ -332,6 +355,17 @@ public class MainActivity extends Activity {
             if (!granted) {
                 android.util.Log.w("Todnet", "POST_NOTIFICATIONS denied; continuing without tray notifications");
             }
+            // PLT-A-07: notification denial is non-fatal — proceed to the
+            // VPN-consent step now (one dialog at a time), and report its
+            // outcome to the pending JS connect.
+            if (pendingConsentAfterNotif) {
+                pendingConsentAfterNotif = false;
+                if (launchVpnConsentOrStart()) {
+                    reportVpnPermissionToJs(true);
+                }
+                // Consent launched -> onActivityResult reports (its denial
+                // also goes through the JS notice now, not Toast-only).
+            }
         }
     }
 
@@ -340,16 +374,16 @@ public class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == VPN_PREP_REQUEST) {
             if (resultCode == RESULT_OK) {
+                boolean started = true;
                 try {
                     startService(new Intent(this, TodnetVpnService.class));
                 } catch (IllegalStateException | SecurityException e) {
+                    // PLT-A-07/REL-A-12 wedge: never report success to JS
+                    // when the service did not start.
                     android.util.Log.w("Todnet", "could not start VpnService after consent", e);
+                    started = false;
                 }
-                if (webView != null) {
-                    webView.evaluateJavascript(
-                            "window.__todnetOnVpnPermission && window.__todnetOnVpnPermission(true)",
-                            null);
-                }
+                reportVpnPermissionToJs(started);
             } else {
                 Toast.makeText(this,
                         getString(R.string.vpn_denied),

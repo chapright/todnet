@@ -442,7 +442,11 @@ window.__todnetOnVpnPermission = (granted) => {
     pendingConnectAfterPerm = false;
     doConnect();
   } else {
+    const wasPending = pendingConnectAfterPerm;
     pendingConnectAfterPerm = false;
+    // PLT-A-07/UX-A-02: denial used to be a 2 s native Toast only, leaving
+    // an unchanged screen. Surface a localised, persistent-enough notice.
+    if (!granted && wasPending) toast(t('err.vpnDenied'), 'error');
   }
 };
 
@@ -476,6 +480,12 @@ async function doConnect() {
   const cfg = state.settings || {};
   // On Android, ask for VPN permission on demand when starting TUN.
   if (cfg.tunMode && window.TodnetAndroid && typeof window.TodnetAndroid.ensureVpnPermission === 'function') {
+    // PLT-A-07 priming (once per page load): the system dialog that may
+    // follow is expected, not a surprise.
+    if (!window.__todnetPrimedForPerm) {
+      window.__todnetPrimedForPerm = true;
+      toast(t('err.vpnPriming'));
+    }
     if (!window.TodnetAndroid.ensureVpnPermission()) {
       pendingConnectAfterPerm = true;
       return;

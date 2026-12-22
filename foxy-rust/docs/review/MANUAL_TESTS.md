@@ -137,6 +137,14 @@ unlock. Repeat in FA.
    dialog; granting it connects (or the next tap does), no 6 s silent fail.
 3. Locked device: tile tap prompts unlock, then toggles.
 
+## PLT-A-07 — first-connect dialog sequencing (Android device)
+
+Fresh install (API 33+): Connect → priming toast, then **one** dialog at a
+time (notifications, then VPN consent). Deny VPN consent → in-UI error
+notice naming Settings > VPN / Local proxy (not Toast-only). Deny
+notifications → connect still proceeds to consent. Note: pending-connect
+surviving Activity recreation is REL-A-12 (separate finding).
+
 ## REL-W-05 — kill switch must fail closed (proxy mode)
 
 1. Windows VM: make the Internet Settings registry key read-only for the
