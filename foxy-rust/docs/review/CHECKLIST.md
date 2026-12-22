@@ -176,3 +176,10 @@ Statuses: TODO / DONE / DONE-NEEDS-DEVICE-TEST / NOT-REPRODUCED / BLOCKED / NEED
 - Build routine (from fix #39): scoped check/test per touched crate,
   Android aarch64 check for cfg(android) code, javac-only for Java,
   node checks for UI-only; full gate every 10 fixes and at phase ends.
+- **Gate (after PLT-W-08, Phase-3 batch #33):** `cargo test --workspace --locked`
+  — 150 passed (tod-api 29, tod-auth 10, tod-core 24, tod-net 77,
+  todnet-windows 10), JS 33/33, javac clean, Android aarch64 `cargo check` OK,
+  Windows release build OK (7m18s). APK build attempt stops at the
+  release-keystore-required gate (signing env absent — identical to baseline).
+  No failure attributable to any fix commit. Covers SPD-W-06 + Phase-3
+  REL-W-14/15/18/19, PLT-A-11/13, PLT-W-08.
