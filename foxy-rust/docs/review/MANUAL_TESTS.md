@@ -55,3 +55,14 @@ fix pass; these are for the user's device(s).
 3. Android: shade notification in connected / connecting / blocked /
    degraded / error states must match the in-app state text; Error must
    show the problem notification, not vanish or say "connected".
+
+## PLT-A-01 — Android network callback liveness
+
+1. Install fixed APK; `adb logcat | findstr TodnetVpn` must show **no**
+   "could not register network callback"; `aapt dump permissions` includes
+   `ACCESS_NETWORK_STATE`.
+2. Airplane mode on/off mid-session: log shows rebuild pause/resume and a
+   forced probe; repeated Wi-Fi↔LTE handovers recover with no manual
+   intervention and never stick in `Connecting` (REL-A-03 recipe).
+3. Captive portal: authenticate after >60 s; expect automatic recovery to
+   Connected without touching the app (REL-A-04 recipe).

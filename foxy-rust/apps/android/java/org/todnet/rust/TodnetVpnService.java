@@ -52,6 +52,10 @@ public class TodnetVpnService extends VpnService {
     private Thread statusThread;
     private volatile android.net.Network underlyingNetwork;
     private android.net.ConnectivityManager.NetworkCallback networkCallback;
+    // PLT-A-01: validated = underlying network has INTERNET+VALIDATED caps.
+    // Unvalidated (captive portal) holds the Rust rebuild budget via
+    // nativeNetworkLost() without claiming the network is gone.
+    private volatile boolean networkValidated;
 
     private native void nativeRegisterService();
     private native int nativeEnsureStarted();
@@ -337,19 +341,34 @@ public class TodnetVpnService extends VpnService {
                     @Override
                     public void onAvailable(android.net.Network network) {
                         underlyingNetwork = network;
+                        // Capabilities have not been delivered for this
+                        // network yet: hold (budget pause), don't claim up.
+                        networkValidated = false;
                         updateUnderlyingNetworks();
-                        nativeNetworkChanged();
+                        pushAvailability();
                     }
 
                     @Override
                     public void onCapabilitiesChanged(android.net.Network network,
                             android.net.NetworkCapabilities caps) {
-                        boolean was = underlyingNetwork == network;
-                        underlyingNetwork = network;
-                        updateUnderlyingNetworks();
-                        if (!was) {
-                            nativeNetworkChanged();
+                        // Never pin protected sockets into a VPN transport
+                        // (can only be delivered here if self-exclusion
+                        // failed): keep the previous physical underlying.
+                        if (caps.hasTransport(
+                                android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                            return;
                         }
+                        if (underlyingNetwork == network) {
+                            updateUnderlyingNetworks();
+                        } else {
+                            underlyingNetwork = network;
+                            updateUnderlyingNetworks();
+                        }
+                        networkValidated = caps.hasCapability(
+                                        android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                                && caps.hasCapability(
+                                        android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                        pushAvailability();
                     }
 
                     @Override
@@ -357,32 +376,66 @@ public class TodnetVpnService extends VpnService {
                             android.net.LinkProperties linkProperties) {
                         if (underlyingNetwork == network) {
                             updateUnderlyingNetworks();
-                            nativeNetworkChanged();
+                            pushAvailability();
                         }
                     }
 
                     @Override
                     public void onLost(android.net.Network network) {
+                        // REL-A-03: only the loss of the *current* underlying
+                        // network pauses rebuilds. A handover whose old
+                        // network is lost after onAvailable already switched
+                        // us must not latch offline over the healthy new one.
                         if (underlyingNetwork == network) {
                             underlyingNetwork = null;
+                            networkValidated = false;
                             updateUnderlyingNetworks();
+                            nativeNetworkLost();
                         }
-                        // Pause Rust-side session rebuilds while offline;
-                        // onAvailable for the replacement network resumes
-                        // them with a forced probe (nativeNetworkChanged).
-                        nativeNetworkLost();
                     }
                 };
                 cm.registerDefaultNetworkCallback(networkCallback);
+                // Seed from the current default network: registration alone
+                // fires nothing while offline (flag would boot "available"
+                // over a dead network), and caps may lag onAvailable.
+                android.net.Network active = cm.getActiveNetwork();
+                if (active != null) {
+                    underlyingNetwork = active;
+                    updateUnderlyingNetworks();
+                    android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                    networkValidated = caps != null
+                            && caps.hasCapability(
+                                    android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            && caps.hasCapability(
+                                    android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                }
+                pushAvailability();
             }
         } catch (Exception e) {
-            android.util.Log.w("TodnetVpn", "could not register network callback", e);
+            // PLT-A-01: never silent — without the callback every handover
+            // recovery path is dead, so this is an ERROR (logcat + the
+            // in-app log ring surface it via /api/diagnostics too).
+            android.util.Log.e("TodnetVpn",
+                    "could not register network callback; handover recovery disabled", e);
+        }
+    }
+
+    // PLT-A-01: push the (present && validated) truth into Rust.
+    // nativeNetworkLost() pauses rebuild budget; nativeNetworkChanged()
+    // resumes it and forces a probe on the live session.
+    private void pushAvailability() {
+        if (underlyingNetwork != null && networkValidated) {
+            nativeNetworkChanged();
+        } else {
+            nativeNetworkLost();
         }
     }
 
     private void updateUnderlyingNetworks() {
         try {
             android.net.Network n = underlyingNetwork;
+            // null = "system default underlying network", not "none"
+            // (platform semantics) — safe while no network is tracked.
             setUnderlyingNetworks(n == null ? null : new android.net.Network[]{n});
         } catch (Exception e) {
             android.util.Log.w("TodnetVpn", "setUnderlyingNetworks failed", e);

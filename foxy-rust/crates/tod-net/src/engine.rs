@@ -2104,9 +2104,24 @@ impl Engine {
             // burning the rebuild budget; the budget end is pushed out by
             // the paused time so reconnect resumes with a fresh-ish budget
             // when connectivity returns.
+            // PLT-A-01/REL-A-03 self-heal: a stale `false` (missed callback,
+            // OEM VALIDATED lag) must not park the rebuild forever — after
+            // a bounded pause, try dialing anyway with a fresh budget.
+            let pause_started = std::time::Instant::now();
             while !self.network_available.load(Ordering::Relaxed) {
                 if *self.generation.lock() != gen {
                     return false;
+                }
+                if pause_started.elapsed() > Duration::from_secs(300) {
+                    tod_core::log::warn_at(
+                        tod_core::log::Layer::Session,
+                        format!(
+                            "session={gen} network unavailable for over 5m; trying to dial anyway (stale availability?)"
+                        ),
+                    );
+                    self.network_available.store(true, Ordering::Relaxed);
+                    budget_end = std::time::Instant::now() + REBUILD_BUDGET;
+                    break;
                 }
                 // Backstop (REL-W-02): re-derive availability from the raw
                 // physical route in case the OS watcher missed the change
