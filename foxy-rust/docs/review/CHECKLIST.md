@@ -165,6 +165,14 @@ Statuses: TODO / DONE / DONE-NEEDS-DEVICE-TEST / NOT-REPRODUCED / BLOCKED / NEED
   Windows release build OK. APK build stops at the keystore-required gate
   (signing env absent in this shell — identical to baseline; password
   files were not read). No failure attributable to any fix commit.
+- **Gate #50 (after REL-A-12, Phase 1 end):** `cargo test --workspace --locked` — 128 passed
+  (tod-api 27 incl. CQ-W-04 test, tod-auth 10, tod-core 24, tod-net 60, todnet-windows 7),
+  JS 30/30, `node --check` + javac clean, Android aarch64 `cargo check` OK,
+  Windows release build OK (`cargo build --release -p todnet-windows`, 7m41s).
+  APK build attempt (`tools/build-apk.ps1` with `ANDROID_HOME` set) stops at the
+  release-keystore-required gate (`TODNET_ANDROID_KEYSTORE` absent in this shell —
+  identical to baseline; password files were not read). No failure attributable
+  to any fix commit. Phase 1 complete; next: Phase 2 `SPD-W-01`.
 - Build routine (from fix #39): scoped check/test per touched crate,
   Android aarch64 check for cfg(android) code, javac-only for Java,
   node checks for UI-only; full gate every 10 fixes and at phase ends.
