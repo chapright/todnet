@@ -382,6 +382,22 @@ test('close-to-tray setting gates every OS close path (PLT-W-13)', () => {
   assert.match(win32, /state_arc\.settings\.get\(\)\.close_to_tray/);
 });
 
+test('installer WebView2 gate matches the app pv check and offers the download (PLT-W-15)', () => {
+  const iss = readFileSync(
+    resolve(uiRoot, '../installer/Todnet.iss'),
+    'utf8',
+  );
+  // Same predicate as win32.rs webview2_pv_acceptable, in all four hives.
+  assert.match(iss, /RegQueryStringValue\(Root, Key, 'pv', Version\)/);
+  assert.match(iss, /'0\.0\.0\.0'/);
+  assert.match(iss, /WebView2VersionOK\(HKLM, WebView2Key\)/);
+  assert.match(iss, /WebView2VersionOK\(HKCU, WebView2KeyWow64\)/);
+  assert.doesNotMatch(iss, /RegKeyExists\(HKLM, WebView2Key\)/);
+  // Refusal offers to open the download page instead of a bare URL to type.
+  assert.match(iss, /MB_YESNO\) = IDYES/);
+  assert.match(iss, /ShellExec\('open', 'https:\/\/developer\.microsoft\.com\/microsoft-edge\/webview2\/'/);
+});
+
 test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {
   const { endpoints } = await import('../js/api.js');
   // A coded error message must be replaced by its localised text; the

@@ -500,3 +500,9 @@ blocked-reconnect) — warm step must no longer serialise the normal path.
 ## PLT-W-14 - Tray/window icon DPI (mixed-DPI hosts)
 
 1. Two monitors at different scaling (e.g. 150% laptop + 100% external): move the Todnet window between them and toggle scaling; tray icon should resize/sharpen without a reconnect, taskbar icon sharp at the window monitor DPI.
+
+## PLT-W-15 - WebView2 gate agreement (Windows VM, network off)
+
+1. VM without WebView2, network off: run installer - expect refusal BEFORE any file copy, with a Yes/No offer to open the download page.
+2. Fixture: EdgeUpdate client key present with pv=0.0.0.0 (or empty) - installer and app must both refuse; with a real pv both proceed.
+3. Note: ISCC was not available on the dev host, so Todnet.iss was not compiled here.

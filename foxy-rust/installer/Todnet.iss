@@ -68,13 +68,27 @@ end;
 const WebView2Key = 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
 const WebView2KeyWow64 = 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
 
+// PLT-W-15: match the app's own gate exactly (win32.rs webview2_available):
+// the EdgeUpdate client key must carry a real `pv` version value — a stub
+// registration with an empty/placeholder pv passes a key-exists check but
+// the app refuses to build the WebView, so the installer must refuse too.
+function WebView2VersionOK(Root: Integer; Key: String): Boolean;
+var
+  Version: String;
+begin
+  Result :=
+    RegQueryStringValue(Root, Key, 'pv', Version) and
+    (Trim(Version) <> '') and
+    (Trim(Version) <> '0.0.0.0');
+end;
+
 function WebView2Installed: Boolean;
 begin
   Result :=
-    RegKeyExists(HKLM, WebView2Key) or
-    RegKeyExists(HKLM, WebView2KeyWow64) or
-    RegKeyExists(HKCU, WebView2Key) or
-    RegKeyExists(HKCU, WebView2KeyWow64);
+    WebView2VersionOK(HKLM, WebView2Key) or
+    WebView2VersionOK(HKLM, WebView2KeyWow64) or
+    WebView2VersionOK(HKCU, WebView2Key) or
+    WebView2VersionOK(HKCU, WebView2KeyWow64);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -98,10 +112,13 @@ begin
   Result := True;
   if not WebView2Installed then
   begin
-    MsgBox('Todnet needs the Microsoft WebView2 Runtime, which is not installed on this computer.' + #13#10 +
-           'Download "WebView2 Runtime" from:' + #13#10 +
-           'https://developer.microsoft.com/microsoft-edge/webview2/' + #13#10 +
-           'Install it, then run this installer again.', mbError, MB_OK);
+    // Offer to open the download page instead of asking the user to type
+    // a bare URL (offline/LTSC machines otherwise dead-end here).
+    if MsgBox('Todnet needs the Microsoft WebView2 Runtime, which is not installed on this computer.' + #13#10 + #13#10 +
+              'Open the Microsoft WebView2 download page now?' + #13#10 +
+              '(Install it, then run this installer again. If this computer is offline, copy the installer to a machine with network access.)',
+              mbError, MB_YESNO) = IDYES then
+      ShellExec('open', 'https://developer.microsoft.com/microsoft-edge/webview2/', '', '', SW_SHOW, ewNoWait);
     Result := False;
   end;
 end;

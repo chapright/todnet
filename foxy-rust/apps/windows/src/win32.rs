@@ -645,6 +645,13 @@ pub fn relaunch_elevated(args: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// PLT-W-15: the `pv` predicate shared with the installer gate
+/// (Todnet.iss `WebView2VersionOK`): non-empty and not the placeholder.
+fn webview2_pv_acceptable(version: &str) -> bool {
+    let v = version.trim_end_matches('\0').trim();
+    !v.is_empty() && v != "0.0.0.0"
+}
+
 /// WebView2 is a runtime dependency, but the installer does not bootstrap it.
 /// Detect a missing runtime before building the WebView so the user gets a
 /// clear message instead of an app window that never appears.
@@ -695,8 +702,7 @@ pub fn webview2_available() -> bool {
         let version = String::from_utf16_lossy(unsafe {
             std::slice::from_raw_parts(data.as_ptr() as *const u16, alloc)
         });
-        let version = version.trim_end_matches('\0').trim();
-        if !version.is_empty() && version != "0.0.0.0" {
+        if webview2_pv_acceptable(&version) {
             return true;
         }
     }
@@ -1867,6 +1873,19 @@ pub fn system_uses_dark_theme() -> bool {
 #[cfg(test)]
 mod tests {
     use super::parse_build_number;
+
+    #[test]
+    fn webview2_pv_predicate_matches_installer_gate() {
+        // PLT-W-15: installer (Todnet.iss) and app must agree — stub/partial
+        // registrations (empty or 0.0.0.0 pv) are "not installed" on both.
+        use super::webview2_pv_acceptable;
+        assert!(webview2_pv_acceptable("109.0.1518.78"));
+        assert!(webview2_pv_acceptable("109.0.1518.78\0"));
+        assert!(!webview2_pv_acceptable(""));
+        assert!(!webview2_pv_acceptable("\0"));
+        assert!(!webview2_pv_acceptable("0.0.0.0"));
+        assert!(!webview2_pv_acceptable(" 0.0.0.0 "));
+    }
 
     #[test]
     fn close_action_honours_close_to_tray_setting() {
