@@ -678,6 +678,48 @@ pub fn set_launch_at_startup(enabled: bool) -> std::io::Result<()> {
     result
 }
 
+/// PLT-W-03: whether our Run value currently exists (read-only check for
+/// startup reconciliation against the settings source of truth).
+pub fn launch_at_startup_registered() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::*;
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut out = HKEY::default();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_READ,
+            &mut out,
+        )
+    }
+    .is_err()
+    {
+        return false;
+    }
+    let n: Vec<u16> = "Todnet".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut size: u32 = 0;
+    let found = unsafe {
+        RegQueryValueExW(
+            out,
+            PCWSTR(n.as_ptr()),
+            None,
+            None,
+            None,
+            Some(&mut size),
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = RegCloseKey(out);
+    }
+    found
+}
+
 pub fn broadcast_settings_change() {
     use windows::Win32::Networking::WinInet::InternetSetOptionW;
     unsafe {

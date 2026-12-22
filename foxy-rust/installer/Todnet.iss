@@ -49,7 +49,20 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
     ValueName: "Todnet"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; \
     Flags: uninsdeletevalue; Tasks: autostart
 
+[UninstallDelete]
+Type: files; Name: "{app}\autostart-seeded.txt"
+
 [Code]
+// PLT-W-03: when the autostart task is ticked, drop a marker the app
+// consumes on first run to seed its launch_at_startup setting (the
+// settings file is the source of truth; the Run value alone left the
+// in-app toggle showing OFF while autostart was on).
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('autostart') then
+    SaveStringToFile(ExpandConstant('{app}\autostart-seeded.txt'), '1', False);
+end;
+
 // WebView2 is a runtime dependency. The app detects it at startup, but a
 // clear installer error is better than an installed app that never appears.
 const WebView2Key = 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';

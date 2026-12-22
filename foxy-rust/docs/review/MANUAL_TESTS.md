@@ -205,6 +205,14 @@ Tap Connect and immediately lock/background the phone on a slow network:
 the FGS notification appears at initiation (not only at establish) and the
 attempt survives. Settings → Battery & background row opens app settings.
 
+## PLT-W-03 — autostart reconciliation (Windows VM)
+
+Install matrix (task on/off × prior setting on/off): Run value, in-app
+toggle, and logon behaviour must agree after first launch; installer-ticked
+fresh installs show the toggle ON. Manually delete the Run value with the
+setting on → next launch re-adds it; add the Run value with the setting
+off → next launch removes it and logs the divergence.
+
 ## REL-W-05 — kill switch must fail closed (proxy mode)
 
 1. Windows VM: make the Internet Settings registry key read-only for the

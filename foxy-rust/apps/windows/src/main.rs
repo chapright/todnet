@@ -100,6 +100,9 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // PLT-W-03: remember whether a settings file already existed, for
+    // first-run autostart seeding from the installer's marker (below).
+    let settings_existed = tod_core::appdir::path("settings.json").exists();
     let settings = match Store::new() {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -148,11 +151,52 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         win32::remove_legacy_autostart();
-        if settings.get().launch_at_startup {
+        // PLT-W-03: reconcile autostart in both directions against the
+        // settings source of truth. The installer drops an
+        // `autostart-seeded.txt` marker next to the exe when its task is
+        // ticked; on a genuine first run (no prior settings file) that
+        // seeds the setting so the in-app toggle tells the truth, and
+        // the marker is consumed either way.
+        let marker = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|d| d.join("autostart-seeded.txt")));
+        if let Some(marker_path) = &marker {
+            if marker_path.exists() {
+                if !settings_existed {
+                    let mut seeded = settings.get();
+                    seeded.launch_at_startup = true;
+                    match settings.save(seeded) {
+                        Ok(()) => tod_core::log::info_at(
+                            tod_core::log::Layer::Platform,
+                            "launch at startup seeded from the installer task",
+                        ),
+                        Err(e) => tod_core::log::warn_at(
+                            tod_core::log::Layer::Platform,
+                            format!("could not seed launch-at-startup from installer marker: {e}"),
+                        ),
+                    }
+                }
+                let _ = std::fs::remove_file(marker_path);
+            }
+        }
+        let want = settings.get().launch_at_startup;
+        let have = win32::launch_at_startup_registered();
+        if want && !have {
             if let Err(e) = win32::set_launch_at_startup(true) {
                 tod_core::log::warn_at(
                     tod_core::log::Layer::Platform,
                     format!("launch at startup could not be refreshed: {e}"),
+                );
+            }
+        } else if !want && have {
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
+                "autostart Run value diverged from settings (launch_at_startup=false); removing it",
+            );
+            if let Err(e) = win32::set_launch_at_startup(false) {
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Platform,
+                    format!("diverged autostart Run value could not be removed: {e}"),
                 );
             }
         }
@@ -293,6 +337,14 @@ async fn run_headless(verbose: bool) -> anyhow::Result<()> {
     );
     let engine = Engine::new();
     let hooks = HostHooks::default();
+    // PLT-W-03: headless must apply launch-at-startup changes too (the
+    // hook was GUI-only, so a headless save silently wrote no Run value).
+    #[cfg(windows)]
+    {
+        *hooks.on_launch_at_startup.lock() = Some(Box::new(|enabled| {
+            win32::set_launch_at_startup(enabled).map_err(|e| e.to_string())
+        }));
+    }
     {
         // No window loop to end here, so `/api/quit` has to stop the tunnel
         // itself and exit. Without this hook a headless service keeps the
