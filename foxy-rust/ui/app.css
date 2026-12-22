@@ -215,8 +215,7 @@ body.flag-active .topbar::before {
   background:
     linear-gradient(135deg, var(--glass-highlight) 0%, transparent 30%),
     var(--glass-tint);
-  -webkit-backdrop-filter: blur(22px) saturate(160%);
-  backdrop-filter: blur(22px) saturate(160%);
+  /* RES-W-01: tint only over the animated flag (no backdrop-filter). */
 }
 
 button, input {
@@ -1068,14 +1067,10 @@ body.is-android .win-only-block {
   box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-highlight);
   transition: background-color 180ms var(--ease), border-color 180ms var(--ease);
 }
-/* The expensive blur only pays off over the flag artwork; when disconnected
-   the panels sit on a flat background where blur buys nothing. */
-body.flag-active .card,
-body.flag-active .status-card,
-body.flag-active .modal {
-  -webkit-backdrop-filter: blur(22px) saturate(160%);
-  backdrop-filter: blur(22px) saturate(160%);
-}
+/* RES-W-01: no backdrop blur while the flag is animating behind the
+   panels — every frame would force a full-screen re-blur of a moving
+   canvas. The translucent tint fills above carry legibility on their own
+   (the dark tint guarantees AA text over even a white flag). */
 .card:hover,
 .status-card:hover {
   background:

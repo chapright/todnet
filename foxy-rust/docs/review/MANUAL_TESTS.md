@@ -56,6 +56,15 @@ fix pass; these are for the user's device(s).
 Before/after (code-derived, **not** live-measured here): control-plane warm
 loop was sequential on every connect (up to 3 hosts × 3 s); now a background
 task. Edge DNS was unbounded; now capped at 5 s.
+
+## RES-W-01 — flag animation cost
+
+Before (code-derived): 30 fps × ~14,400 dots ≈ 430k dot evals/s at 1080p +
+full-screen backdrop blur re-pass per frame. After: ~12 fps (≈172k/s),
+integer shade keys (no per-dot string), no backdrop blur over the animated
+flag, single DPR source. CPU% **not measured** (no GUI launch): on the
+user's machine, connect + leave window visible idle 60 s, Task Manager
+renderer/GPU CPU; compare with reduced-motion forced on (delta = cost).
 On the user's machine: verbose-log timestamps across two connects (normal +
 blocked-reconnect) — warm step must no longer serialise the normal path.
 

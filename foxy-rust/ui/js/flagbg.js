@@ -4,8 +4,9 @@
 // Flags are bundled SVGs under /flags/<cc>.svg (flag-icons set, MIT — see
 // /flags/LICENSE.txt), rasterized once per country into a small sample
 // buffer and cached; nothing here touches the network beyond the app's own
-// embedded bundle. Rendering is capped at 30 fps, pauses while the
-// document is hidden, and is a single static frame under
+// embedded bundle. Rendering is capped at ~12 fps (RES-W-01: the wave is
+// a slow 5 s cycle; 30 fps of canvas dots was the dominant idle cost),
+// pauses while the document is hidden, and is a single static frame under
 // prefers-reduced-motion. Only the Connected state shows a flag; anything
 // else (or an unknown/missing country) falls back to the default
 // background via `setFlagBackground('')`.
@@ -13,7 +14,7 @@
 const FLAG_W = 256;
 const FLAG_H = 192;
 const FADE_MS = 700;
-const FRAME_MS = 33;
+const FRAME_MS = 83; // ~12 fps cap (RES-W-01)
 const WAVE_SPEED = (Math.PI * 2) / 5; // one full cycle every ~5 s
 
 // Tunables (keep in sync with the CSS scrim, which reads --flag-scrim-opacity).
@@ -122,6 +123,7 @@ function loadSample(code) {
 
 let canvas = null;
 let ctx = null;
+let canvasDpr = 0; // single DPR source, set by sizeCanvas (RES-W-01)
 let layers = [];
 let currentCode = '';
 let raf = 0;
@@ -168,7 +170,9 @@ export function shadeRgb(r, g, b, crest) {
 
 function shadeColor(layer, r, g, b, crest) {
   const level = Math.round(crest * 7);
-  const key = `${r},${g},${b},${level}`;
+  // RES-W-01: packed-integer cache key (level in the low 3 bits) — the old
+  // per-dot template string ran ~430k times/s at 30 fps/1080p.
+  const key = (((r << 16) | (g << 8) | b) << 3) | level;
   let color = layer.colors.get(key);
   if (!color) {
     const [rr, gg, bb] = shadeRgb(r, g, b, level / 7);
@@ -267,7 +271,7 @@ function viewportSize() {
 
 function drawFrame(tSec) {
   if (!ctx || !canvas) return;
-  const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+  const dpr = canvasDpr || Math.min(window.devicePixelRatio || 1, 1.75);
   const { w, h } = viewportSize();
   ctx.globalCompositeOperation = 'source-over';
   ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -281,6 +285,7 @@ function sizeCanvas() {
   if (!canvas) return;
   const isAndroid = document.body && document.body.classList.contains('is-android');
   const dpr = Math.min(window.devicePixelRatio || 1, isAndroid ? 1.25 : 1.75);
+  canvasDpr = dpr;
   const { w, h } = viewportSize();
   canvas.width = Math.round(w * dpr);
   canvas.height = Math.round(h * dpr);

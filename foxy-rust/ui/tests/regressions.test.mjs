@@ -269,6 +269,17 @@ test('connected-with-error renders degraded, never Protected (UX-W-01)', () => {
   assert.match(app, /s === 'connected' && typeof st\.error === 'string'/);
 });
 
+test('flag animation is capped and shade cache keys are integers (RES-W-01)', () => {
+  const flagbg = source('js/flagbg.js');
+  assert.match(flagbg, /const FRAME_MS = 83;/);
+  assert.match(flagbg, /const key = \(\(\(r << 16\) \| \(g << 8\) \| b\) << 3\) \| level;/);
+  assert.doesNotMatch(flagbg, /const key = `\$\{r\},\$\{g\}/);
+  // One DPR source: drawFrame must use the canvas DPR set by sizeCanvas.
+  assert.match(flagbg, /const dpr = canvasDpr \|\|/);
+  const css = source('app.css');
+  assert.doesNotMatch(css, /body\.flag-active \.card,[\s\S]*?backdrop-filter:/);
+});
+
 test('Android mode dialog does not offer Restart as Admin', () => {
   const app = source('js/app.js');
   assert.match(app, /function openTunDialog\(\)[\s\S]*state\.platform === 'android'/);
