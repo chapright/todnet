@@ -61,6 +61,14 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+# CQ-W-09: overflow-checks deliberately OFF in release (with panic=abort an
+# arithmetic overflow would abort the process). Audited 2026-12-22: every
+# length accumulation on adversarial input is parse-checked (overflow ->
+# clean error), min-clamped to its buffer, or saturating — httpproxy
+# framing/body relay (chunk sizes <=16 hex digits parse exactly,
+# Content-Length parse rejects >u64::MAX), socks5, TUN packet casts, and
+# u64 byte counters saturate or are unreachable in magnitude. Revisit if a
+# new length site lands without a checked/saturating counterpart.
 # CQ-A-01 deliberate trade-off: panic=abort (smaller binary, no unwind
 # tables in the .so) means any panic in a JNI entry or spawned task kills
 # the process — on Android that also drops the TUN fd. Mitigations that

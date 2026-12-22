@@ -150,7 +150,7 @@ Statuses: TODO / DONE / DONE-NEEDS-DEVICE-TEST / NOT-REPRODUCED / BLOCKED / NEED
 | 48 | UX-A-15 | Low | A | Cold start is a blank themed screen with no mark/progress | DONE-NEEDS-DEVICE-TEST | fix(UX-A-15): branded splash drawable as starting-theme windowBackground (day+night) | aapt2 compile+link OK (placeholder-substituted manifest copy in temp; real build substitutes version too); JS 43/43 (+1 guard); new layer-list drawables splash_background{,_night}.xml: themed solid + centred 120dp launcher foreground mark; both Theme.Todnet.Starting styles reference them; device cold-start recipe in MANUAL_TESTS |
 | 49 | UX-W-19 | Low | W | 760 px minimum window: topbar overflow arithmetic puts controls at risk | DONE-NEEDS-DEVICE-TEST | fix(UX-W-19): narrow-width topbar reflow (icon tabs, shrinkable pill, protected window controls) | JS 44/44 (+1 guard); <=860px band shows tab icons/hides labels, tightens Ctrl+K + pill cap 140px; min-width:0 shrink paths on brand/tabs/topbar-right/acct-pill; win-controls flex 0 0 auto never clipped; VM 760px EN/FA recipe in MANUAL_TESTS |
 | 50 | CQ-A-14 | Low | A | Minor JNI/threading notes (per-call attach, volatile check-then-act, inner-class bridge) | DONE-NEEDS-DEVICE-TEST | fix(CQ-A-14): clone service GlobalRef before JNI calls; document benign threading notes | Android aarch64 cargo check clean; javac clean (pre-existing deprecation note); JS 45/45 (+1 guard); SERVICE now Mutex<Option<Arc<GlobalRef>>> with service_ref() cloned under lock and released before every Java call (protect/establish/secret/closed/connecting) so a slow binder protect() no longer blocks register/unregister; (a) cached_method_id already poison-recovers via into_inner (commented); (c) one-shot tile Handler and (d) volatile check-then-act documented benign in Java; (e) bridge lifetime documented (WebView-scoped, SEC-A-10 detach); device tile-toggle latency recipe in MANUAL_TESTS (unchanged check) |
-| 51 | CQ-W-09 | Low | Both | Release profile lacks `overflow-checks`; httpproxy length sites not fully audited | TODO | | |
+| 51 | CQ-W-09 | Low | Both | Release profile lacks `overflow-checks`; httpproxy length sites not fully audited | DONE | fix(CQ-W-09): audit length arithmetic, document overflow-checks-off choice, boundary tests | tod-net 78 tests pass (+1: chunk-size u64::MAX exact/17-digit reject extended, Content-Length >u64::MAX rejected not wrapped); audit: parse_chunk_size (<=16 hex digits, exact parse), body_framing Content-Length parse overflow -> clean Err, relay_fixed/chunked remaining -= read guarded by wanted=min(remaining,buf), trailer_bytes saturating, stats add_up min-clamped - no wrap site found; Cargo.toml profile comment documents deliberate overflow-checks=off (panic=abort abort risk outweighs, sites proven bounded) |
 | 52 | CQ-W-11 | Low | Both | Renewal spawns before aborting predecessor; watcher/exit tasks fire-and-forget unstored | TODO | | |
 | 53 | CQ-W-12 | Low | Both | `transport="h3"` passes settings validation but can never connect | TODO | | |
 | 54 | CQ-W-15 | Low | W | DPAPI/registry `from_raw_parts` zero-length corners unaudited (discipline sound at audited sites) | TODO | | |
@@ -183,3 +183,11 @@ Statuses: TODO / DONE / DONE-NEEDS-DEVICE-TEST / NOT-REPRODUCED / BLOCKED / NEED
   release-keystore-required gate (signing env absent — identical to baseline).
   No failure attributable to any fix commit. Covers SPD-W-06 + Phase-3
   REL-W-14/15/18/19, PLT-A-11/13, PLT-W-08.
+- **Gate (after CQ-A-14, Phase-3 batch #50):** `cargo test --workspace --locked`
+  -- 162 passed (tod-api 32, tod-auth 11, tod-core 26, tod-net 77 at gate time,
+  todnet-windows 16), JS 45/45, javac clean, Android aarch64 check OK.
+  Windows release via build-release.ps1 -AllowUnsigned: exe 9,707,520 B
+  (9.26 MiB), zip 4,821,761 B, setup 5,321,813 B, ISCC compile OK (first zip
+  attempt hit a transient lock on dist/Todnet.exe; retry with -SkipBuild
+  completed). APK attempt stops at the release-keystore gate (baseline).
+  No failure attributable to any fix commit.

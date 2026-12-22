@@ -1104,6 +1104,29 @@ mod tests {
         assert!(parse_chunk_size(b"\r\n").is_err());
         assert!(parse_chunk_size(b"xyz\r\n").is_err());
         assert!(parse_chunk_size(b"5").is_err());
+        // CQ-W-09: 16 hex digits is the widest accepted size and parses
+        // exactly (never wraps); 17 digits is rejected outright.
+        assert_eq!(parse_chunk_size(b"ffffffffffffffff\r\n").unwrap(), u64::MAX);
+        assert!(parse_chunk_size(b"fffffffffffffffff\r\n").is_err());
+    }
+
+    #[test]
+    fn content_length_overflow_is_rejected_not_wrapped() {
+        // CQ-W-09: a Content-Length beyond u64 must error cleanly instead
+        // of wrapping to a small relay bound.
+        let huge = vec![Header {
+            name: "content-length".into(),
+            value: "18446744073709551616".into(), // u64::MAX + 1
+        }];
+        assert!(body_framing(&huge).is_err());
+        let max = vec![Header {
+            name: "content-length".into(),
+            value: "18446744073709551615".into(),
+        }];
+        assert_eq!(
+            body_framing(&max).unwrap(),
+            BodyFraming::ContentLength(u64::MAX)
+        );
     }
 
     #[tokio::test]
