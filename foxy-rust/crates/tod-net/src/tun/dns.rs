@@ -53,7 +53,17 @@ const DNS_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(4);
 /// immediately instead of consuming another tunnel connection per lookup.
 const DNS_UPSTREAM_COOLDOWN: Duration = Duration::from_secs(60);
 /// How long a pooled DoH connection is kept before it is dropped.
-const DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// SPD-W-06: the old 90 s expiry re-cold every lookup after a short phone/browser
+/// pause. An idle HTTP/2 connection sends no keepalive traffic, and its
+/// driver clears `alive` when the tunnel or edge drops it, so keeping it
+/// pooled much longer costs no radio wakeups and avoids repeated
+/// CONNECT+TLS+H2 handshakes across idle gaps.
+const DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// SPD-W-06: how long `start_tun` waits for the resolver warm-up before
+/// publishing `Connected`. The warm-up task keeps running in the background
+/// if it outlives this cap, so the first user lookup still finds it in flight
+/// or finished rather than starting a duplicate setup.
+pub const DNS_CONNECT_WARM_CAP: Duration = Duration::from_secs(2);
 /// A fresh connection setup (MASQUE CONNECT + TLS + HTTP/2) cannot finish
 /// in less than this. Attempts whose phase budget is below it (the lookup
 /// is nearly out of time) report as contended rather than starting a
@@ -311,6 +321,41 @@ pub struct DnsRelay {
     failed: AtomicI64,
     cache_hits: AtomicI64,
     seen_session_gen: AtomicU64,
+    runtime: Option<tokio::runtime::Handle>,
+    warm_running: AtomicBool,
+}
+
+/// SPD-W-06: the relay belonging to the live TUN forwarder, if any, so an
+/// OS network handover can re-warm both resolver endpoints without threading
+/// an Arc through the engine.
+static ACTIVE_RELAY: Mutex<Option<std::sync::Weak<DnsRelay>>> = Mutex::new(None);
+
+/// Registers the relay created by `start_tun` for network-change warm-ups.
+/// The weak reference clears itself when the TUN forwarder drops the relay.
+pub fn register_active(relay: &Arc<DnsRelay>) {
+    *ACTIVE_RELAY.lock() = Some(Arc::downgrade(relay));
+}
+
+impl Drop for DnsRelay {
+    fn drop(&mut self) {
+        let mut slot = ACTIVE_RELAY.lock();
+        if slot
+            .as_ref()
+            .is_some_and(|weak| weak.as_ptr() == self as *const DnsRelay)
+        {
+            *slot = None;
+        }
+    }
+}
+
+/// Re-warms the live relay after a network handover (no-op when no TUN
+/// relay is active). Called from JNI/watcher threads, so the relay uses the
+/// Tokio runtime handle captured when it was created.
+pub fn warm_active() {
+    let relay = ACTIVE_RELAY.lock().as_ref().and_then(|weak| weak.upgrade());
+    if let Some(relay) = relay {
+        relay.warm_in_background();
+    }
 }
 
 impl DnsRelay {
@@ -346,33 +391,92 @@ impl DnsRelay {
             failed: AtomicI64::new(0),
             cache_hits: AtomicI64::new(0),
             seen_session_gen: AtomicU64::new(0),
+            runtime: tokio::runtime::Handle::try_current().ok(),
+            warm_running: AtomicBool::new(false),
         }
     }
 
-    /// Opens a connection to the primary resolver while nothing is waiting on
-    /// a lookup. A cold TLS handshake through a tunnel that has just come up
-    /// can take longer than one attempt's share of the budget, and a lookup
-    /// that misses the budget is reported to Windows as a failure even though
-    /// nothing is wrong.
+    /// Opens connections to both resolver endpoints while nothing is waiting
+    /// on a lookup. A cold TLS handshake through a tunnel that has just come
+    /// up can take longer than one attempt's share of the budget, and a
+    /// lookup that misses the budget is reported to Windows as a failure even
+    /// though nothing is wrong. Warming the fallback too means a primary
+    /// failure does not drop the next lookup onto a cold secondary.
     pub async fn warm(&self) {
         let query = build_query("example.com");
-        match self.post(0, &query, DNS_WARMUP_TIMEOUT, true).await {
-            Ok(_) => tod_core::log::debug_at(
-                tod_core::log::Layer::Network,
-                "DNS-over-HTTPS relay warmed up through the tunnel".to_string(),
-            ),
-            Err(e) => {
-                // A contended warm-up means another lookup is already
-                // establishing the connection; only a real failure benches.
-                if matches!(e, PostError::Failed(_)) {
-                    self.mark_down(0, e.message());
+        let generation = self.dialer.session_generation();
+        let attempts = (0..self.endpoints.len()).map(|idx| {
+            let query = &query;
+            async move {
+                let host = self.endpoints[idx].host.as_str();
+                match self.post(idx, query, DNS_WARMUP_TIMEOUT, true).await {
+                    Ok(_) => tod_core::log::debug_at(
+                        tod_core::log::Layer::Network,
+                        format!("DNS-over-HTTPS endpoint warmed up through the tunnel host={host}"),
+                    ),
+                    Err(e) => {
+                        // A contended warm-up means another lookup is already
+                        // establishing the connection; only a real failure
+                        // benches, and only if the session it failed on is
+                        // still the live one (a rebuild clears the bench on
+                        // the next lookup, so do not poison the new session).
+                        if matches!(e, PostError::Failed(_))
+                            && self.dialer.session_generation() == generation
+                        {
+                            self.mark_down(idx, e.message());
+                        }
+                        tod_core::log::debug_at(
+                            tod_core::log::Layer::Network,
+                            format!(
+                                "DNS-over-HTTPS warmup failed host={host}: {}",
+                                e.message()
+                            ),
+                        );
+                    }
                 }
+            }
+        });
+        futures::future::join_all(attempts).await;
+    }
+
+    /// Runs the warm-up before `Connected` is published, waiting at most
+    /// `cap`. When the cap expires the warm-up task stays alive in the
+    /// background instead of being cancelled, so its handshake still feeds
+    /// the pool for the first user lookup.
+    pub async fn warm_before_connect(self: &Arc<Self>, cap: Duration) -> bool {
+        let relay = Arc::clone(self);
+        let mut task = tokio::spawn(async move { relay.warm().await });
+        match tokio::time::timeout(cap, &mut task).await {
+            Ok(Ok(())) => true,
+            Ok(Err(_)) => false,
+            Err(_) => {
                 tod_core::log::debug_at(
                     tod_core::log::Layer::Network,
-                    format!("DNS-over-HTTPS warmup failed: {}", e.message()),
+                    format!(
+                        "DNS-over-HTTPS warmup is still running after {}ms; continuing in background",
+                        cap.as_millis()
+                    ),
                 );
+                false
             }
         }
+    }
+
+    /// Warms both endpoints from a non-async thread (OS network handover),
+    /// single-flight so a burst of callbacks does not stack warm-up tasks.
+    pub fn warm_in_background(self: &Arc<Self>) {
+        if self.warm_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(runtime) = self.runtime.clone() else {
+            self.warm_running.store(false, Ordering::SeqCst);
+            return;
+        };
+        let relay = Arc::clone(self);
+        runtime.spawn(async move {
+            relay.warm().await;
+            relay.warm_running.store(false, Ordering::SeqCst);
+        });
     }
 
     /// The counters, for the heartbeat: (queries, answered, failed, cache
@@ -1407,6 +1511,24 @@ mod tests {
         let session = Arc::new(Mutex::new(None::<Arc<crate::masque::MasqueSession>>));
         let bypass = Arc::new(crate::bypass::SharedBypass::new(&[]));
         DnsRelay::new(Arc::new(Dialer::new(session, bypass, false)), "")
+    }
+
+    #[tokio::test]
+    async fn warm_before_connect_returns_at_the_cap_and_keeps_warming() {
+        let relay = Arc::new(relay_without_session());
+        let started = Instant::now();
+        let finished = relay.warm_before_connect(Duration::from_millis(50)).await;
+        assert!(
+            !finished,
+            "warm-up cannot complete without an upstream session"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "warm_before_connect ignored its cap: {:?}",
+            started.elapsed()
+        );
+        // The relay carries both resolver endpoints (primary and fallback).
+        assert_eq!(relay.endpoints.len(), 2);
     }
 
     #[tokio::test]

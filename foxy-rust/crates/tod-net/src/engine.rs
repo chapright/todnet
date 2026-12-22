@@ -180,6 +180,15 @@ impl Dialer {
         }
     }
 
+    /// Android: re-protect the live edge socket after the VpnService TUN
+    /// comes up (the resolver warm-up dials through it before Connected).
+    #[cfg(target_os = "android")]
+    pub fn protect_live_session(&self) {
+        if let Some(s) = self.session.lock().clone() {
+            s.protect_edge_socket();
+        }
+    }
+
     pub fn set_timeout_hook(&self, hook: TimeoutHook) {
         *self.timeout_hook.lock() = Some(hook);
     }
@@ -3182,6 +3191,11 @@ impl Engine {
         self.network_available.store(available, Ordering::Relaxed);
         if available {
             self.request_probe();
+            // SPD-W-06: pooled DoH connections can die with the old network;
+            // re-warm both resolver endpoints in the background after a
+            // handover instead of making the first lookup pay a cold setup.
+            #[cfg(any(target_os = "windows", target_os = "android"))]
+            crate::tun::dns::warm_active();
         }
     }
 

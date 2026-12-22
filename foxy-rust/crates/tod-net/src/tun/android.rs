@@ -304,6 +304,9 @@ pub async fn start(
     let file = acquire_tun_file()
         .await
         .ok_or_else(|| "Android VPN service is not ready yet; reconnect in a moment".to_string())?;
+    // The VpnService now owns the route table; re-protect the established
+    // edge socket before the resolver warm-up dials through it (SPD-W-06).
+    dialer.protect_live_session();
     // Non-blocking: readiness is driven by AsyncFd (epoll) for both the
     // reader and writer ends, so no thread ever blocks in read().
     {
@@ -365,6 +368,7 @@ pub async fn start(
     }
     let stack = ipstack::IpStack::new(stack_config, device);
     let dns = Arc::new(dns::DnsRelay::new(dialer.clone(), doh_host));
+    let warm_dns = dns.clone();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let drain = Arc::new(AtomicBool::new(false));
     let closing = Arc::new(AtomicBool::new(false));
@@ -387,7 +391,7 @@ pub async fn start(
         tod_core::log::Layer::DataLink,
         "tun(android): VpnService fd pumping (0.0.0.0/0 + IPv6 sinkhole ::/0)",
     );
-    Ok(TunHandle {
+    let handle = TunHandle {
         adapter_name: "Todnet".to_string(),
         adapter_ip: "198.18.0.1/32".to_string(),
         task: Some(task),
@@ -395,7 +399,14 @@ pub async fn start(
         drain,
         closing,
         ipv6_sinkhole: true,
-    })
+    };
+    // SPD-W-06: gate Connected on the cold DoH handshake, capped at 2 s;
+    // the warm-up keeps running in the background if it takes longer.
+    dns::register_active(&warm_dns);
+    warm_dns
+        .warm_before_connect(dns::DNS_CONNECT_WARM_CAP)
+        .await;
+    Ok(handle)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -411,9 +422,8 @@ async fn forward_loop_android(
     bypass_ips: Arc<std::collections::HashSet<std::net::IpAddr>>,
 ) {
     let mut children = tokio::task::JoinSet::new();
-    // Warm the DoH relay now so the first user query doesn't pay setup.
-    let warm_dns = dns.clone();
-    children.spawn(async move { warm_dns.warm().await });
+    // The DoH relay warm-up is started by `start()` and gated before
+    // Connected (SPD-W-06); children only own per-flow tasks.
     let mut draining = false;
     loop {
         if drain.load(Ordering::SeqCst) {

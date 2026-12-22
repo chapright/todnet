@@ -624,6 +624,7 @@ pub async fn start_tun(
     let drain = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let dns = Arc::new(dns::DnsRelay::new(dialer.clone(), doh_host));
+    let warm_dns = dns.clone();
     let raw = Arc::new(RawEmitter::new(writer));
     let device = SharedDevice::new(reader, raw.writer());
     let mut stack_config = ipstack::IpStackConfig::default();
@@ -705,7 +706,7 @@ pub async fn start_tun(
         );
     }
 
-    Ok(TunHandle {
+    let handle = TunHandle {
         adapter_name: netcfg::ADAPTER_NAME.to_string(),
         adapter_ip: format!("{}/15", netcfg::IPV4_ADDRESS),
         task: Some(task),
@@ -718,7 +719,16 @@ pub async fn start_tun(
         drain,
         closing,
         ipv6_sinkhole,
-    })
+    };
+    // SPD-W-06: let the cold resolver handshake finish (or overlap with the
+    // last connect steps) before Connected is published, capped at 2 s so a
+    // slow edge cannot delay the UI. The handle is built first so cancelling
+    // the connect during this wait drops it and cleans up routes/tasks.
+    dns::register_active(&warm_dns);
+    warm_dns
+        .warm_before_connect(dns::DNS_CONNECT_WARM_CAP)
+        .await;
+    Ok(handle)
 }
 
 /// Configures the adapter's address, resolver and routes.
@@ -1370,12 +1380,11 @@ async fn forward_loop(
     closing: Arc<std::sync::atomic::AtomicBool>,
     pins: Arc<DestPins>,
 ) {
-    // Every flow and the resolver warm-up belong to this task's lifetime.
-    // A JoinSet makes disconnect cancellation explicit: dropping the set
-    // aborts the children instead of leaving resolver tunnels behind.
+    // Every flow belongs to this task's lifetime. A JoinSet makes disconnect
+    // cancellation explicit: dropping the set aborts the children instead of
+    // leaving resolver tunnels behind. (The resolver warm-up is started by
+    // `start_tun` and gated before Connected, see SPD-W-06.)
     let mut children = tokio::task::JoinSet::new();
-    let warm_dns = dns.clone();
-    children.spawn(async move { warm_dns.warm().await });
 
     // A heartbeat rather than one line per connection: the log ring is
     // short, and the useful fact is "is traffic flowing?", not every flow.

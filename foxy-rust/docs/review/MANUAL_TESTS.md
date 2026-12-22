@@ -436,3 +436,19 @@ blocked-reconnect) — warm step must no longer serialise the normal path.
    lookups, and no `route.exe` per bypass address on the normal path (native
    IpHelper is used; a `route.exe` fallback only appears if the API rejects
    it). Test with/without AV scanning if possible.
+
+## SPD-W-06 - Cold DoH first lookup (Windows + Android device)
+
+1. Connect in TUN mode with verbose logging, wait for Connected, then load a
+   fresh site immediately. Expect `Connected` to arrive within ~2 s of the
+   tunnel setup finishing even if the handshake is slow; the log shows both
+   resolver endpoints warmed up (or still warming in background) and the
+   first query's `duration_ms` is near one query RTT rather than a full
+   CONNECT+TLS+H2 sequence. Cold vs warm `duration_ms` not measured here.
+2. Leave the device idle 2-5 min without DNS traffic, then load a new site:
+   expect no repeat cold `DoH tunnel connection starting` for the pooled
+   endpoint (idle expiry raised from 90 s to 30 min).
+3. Toggle Wi-Fi <-> LTE (Android) or renew DHCP (Windows) while connected:
+   log should show background endpoint warm-up after the network callback,
+   and the first lookup after handover should find a warm connection when the
+   edge session survived.
