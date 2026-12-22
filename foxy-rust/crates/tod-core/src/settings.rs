@@ -299,6 +299,13 @@ impl Store {
         // relying on every caller to check the combination.
         if next.kill_switch {
             next.direct_fallback = false;
+            // REL-W-05: on Windows, proxy mode without the system proxy
+            // leaves every proxy-aware app direct — persist a coherent
+            // kill-switch configuration instead of a hollow one.
+            #[cfg(target_os = "windows")]
+            if !next.tun_mode {
+                next.set_system_proxy = true;
+            }
         }
         next.doh_endpoint = clean_host(next.doh_endpoint);
         next.bypass_domains = clean_bypass_domains(&next.bypass_domains);
@@ -439,6 +446,23 @@ mod tests {
             reloaded.get().bypass_processes,
             vec!["C:\\Apps\\RustDesk\\rustdesk.exe".to_string()]
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn kill_switch_forces_system_proxy_in_windows_proxy_mode() {
+        // REL-W-05: kill + proxy mode + system proxy off is hollow for
+        // proxy-aware apps; the saved config must cohere.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::with_path(dir.path().join("settings.json"));
+        let settings = Settings {
+            kill_switch: true,
+            tun_mode: false,
+            set_system_proxy: false,
+            ..Settings::default()
+        };
+        store.save(settings).unwrap();
+        assert!(store.get().set_system_proxy);
     }
 
     #[test]

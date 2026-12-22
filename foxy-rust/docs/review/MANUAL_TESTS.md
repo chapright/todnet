@@ -136,6 +136,16 @@ unlock. Repeat in FA.
 2. Fresh install (no consent): tile tap shows the system VPN consent
    dialog; granting it connects (or the next tap does), no 6 s silent fail.
 3. Locked device: tile tap prompts unlock, then toggles.
+
+## REL-W-05 — kill switch must fail closed (proxy mode)
+
+1. Windows VM: make the Internet Settings registry key read-only for the
+   user, proxy mode + kill switch: expect `Error`+blocked, **not**
+   Connected with an error string.
+2. Settings coherence: kill switch on + proxy mode persists
+   `setSystemProxy=true` (Windows).
+3. Android device: proxy mode + kill switch on → connect refused with the
+   "requires All-apps (TUN) mode" message.
 On the user's machine: verbose-log timestamps across two connects (normal +
 blocked-reconnect) — warm step must no longer serialise the normal path.
 

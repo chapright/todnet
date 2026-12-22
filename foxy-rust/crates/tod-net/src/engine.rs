@@ -1126,6 +1126,17 @@ impl Engine {
             );
             cfg.direct_fallback = false;
         }
+        // REL-W-05/SEC-A-02: on Android, local proxy mode routes nothing
+        // system-wide (loopback listeners only), so a kill switch there
+        // would be a lie. Refuse the combination outright; TUN mode's
+        // VpnService routes are what the kill switch can actually block.
+        #[cfg(target_os = "android")]
+        if cfg.kill_switch && !cfg.tun_mode {
+            return Err(
+                "kill switch requires All-apps (TUN) mode on Android; local proxy mode cannot block other apps' traffic"
+                    .to_string(),
+            );
+        }
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let (gen, was_blocked) = {
             // The generation and status are changed together. Otherwise a
@@ -1768,42 +1779,55 @@ impl Engine {
         // the generation lock while applying it so a concurrent disconnect
         // cannot restore the old proxy and then have this stale attempt
         // enable it again afterwards.
-        if !cfg.tun_mode && cfg.set_system_proxy && cfg!(target_os = "windows") {
-            let generation = self.generation.lock();
-            if *generation != gen {
-                return Ok(());
-            }
-            let http_port = self
-                .status
-                .lock()
-                .http_addr
-                .clone()
-                .and_then(|a| a.rsplit(':').next().map(|p| p.to_string()))
-                .and_then(|p| p.parse::<u16>().ok())
-                .unwrap_or(cfg.http_port);
-            if let Err(e) =
-                self.sysproxy
-                    .lock()
-                    .apply_with_bypass("127.0.0.1", http_port, &cfg.bypass_domains)
-            {
-                tod_core::log::warn_at(
-                    tod_core::log::Layer::Platform,
-                    format!("setting system proxy failed: {e}"),
-                );
-                // With the kill switch on, a failed system-proxy apply means
-                // proxy-aware apps bypass the tunnel entirely while the UI
-                // reports Connected. Surface that instead of hiding it in
-                // the log (mirrors TUN mode's resolver-leak hard refusal).
+        let mut proxy_apply_error: Option<String> = None;
+        if !cfg.tun_mode && cfg!(target_os = "windows") {
+            if !cfg.set_system_proxy {
+                // REL-W-05: kill switch in Windows proxy mode without the
+                // system proxy is hollow for every proxy-aware app.
                 if cfg.kill_switch {
-                    self.update_status(|st| {
-                        st.error = Some(
-                            "the system proxy could not be set; apps using it are not protected by the kill switch"
-                                .to_string(),
-                        );
-                    });
+                    proxy_apply_error = Some(
+                        "kill switch requires the system proxy in proxy mode".to_string(),
+                    );
                 }
             } else {
-                self.set_proxy_owned(true);
+                let generation = self.generation.lock();
+                if *generation != gen {
+                    return Ok(());
+                }
+                let http_port = self
+                    .status
+                    .lock()
+                    .http_addr
+                    .clone()
+                    .and_then(|a| a.rsplit(':').next().map(|p| p.to_string()))
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .unwrap_or(cfg.http_port);
+                match self
+                    .sysproxy
+                    .lock()
+                    .apply_with_bypass("127.0.0.1", http_port, &cfg.bypass_domains)
+                {
+                    Ok(()) => self.set_proxy_owned(true),
+                    Err(e) => proxy_apply_error = Some(e.to_string()),
+                }
+            }
+        }
+        if let Some(e) = proxy_apply_error {
+            tod_core::log::error_at(
+                tod_core::log::Layer::Platform,
+                format!("setting system proxy failed: {e}"),
+            );
+            // REL-W-05: with the kill switch on, a failed (or disabled)
+            // system-proxy apply must fail the connect closed — Error +
+            // blocked, listeners stopped — never Connected with an error
+            // string while proxy-aware apps leak direct (mirrors TUN
+            // mode's hard refusals). Without the kill switch this stays a
+            // logged warning and the local proxies still serve manually
+            // configured apps.
+            if cfg.kill_switch {
+                let message = "the system proxy could not be set; traffic is blocked (kill switch)";
+                self.teardown_after_edge_failure(gen, &session, message).await;
+                return Err(message.to_string());
             }
         }
 
