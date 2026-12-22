@@ -192,6 +192,13 @@ Instrumented slow TUN start: cancel mid-start lands promptly; immediate
 reconnect afterwards publishes cleanly (no new-generation listener
 closures in the log).
 
+## REL-W-10 — renewal/rebuild Guardian failures
+
+Fake-Guardian harness (or exhausted test account): quota/429 at renewal
+honours Retry-After (log shows the delay), expiry surfaces the real
+reason in status; rebuild fails fast on quota/token instead of cycling
+edges for 60 s, and the teardown message names the Guardian reason.
+
 ## REL-W-05 — kill switch must fail closed (proxy mode)
 
 1. Windows VM: make the Internet Settings registry key read-only for the

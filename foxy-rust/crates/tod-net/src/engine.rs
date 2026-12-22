@@ -779,6 +779,10 @@ pub struct Engine {
     /// Connect again (REL-W-02). Cleared only by an explicit disconnect
     /// or a fresh user connect attempt.
     intended_config: Mutex<Option<ConnectConfig>>,
+    /// REL-W-10: last terminal Guardian pass failure (quota/token/
+    /// rate-limit) from a rebuild dial — fails the rebuild fast instead
+    /// of cycling edges, and becomes the teardown status message.
+    last_guardian_error: Mutex<Option<String>>,
     /// REL-W-12: live kill-switch preference pushed from settings while a
     /// session is up; teardown decisions consult it over the connect-time
     /// snapshot so enabling the kill switch mid-session actually blocks.
@@ -1096,6 +1100,7 @@ impl Engine {
             sysproxy: Mutex::new(crate::sysproxy::SystemProxy::new()),
             last_config: Mutex::new(None),
             intended_config: Mutex::new(None),
+            last_guardian_error: Mutex::new(None),
             live_kill_switch: Mutex::new(None),
             intended_retry_running: AtomicBool::new(false),
             next_rebuild_location: Mutex::new(None),
@@ -2266,7 +2271,14 @@ impl Engine {
             return;
         }
 
-        self.teardown_after_edge_failure(gen, &session, "the VPN edge connection closed")
+        // REL-W-10: surface the real Guardian reason (quota/rate-limit/
+        // token) when the rebuild died on one, not a generic edge text.
+        let failure_message = self
+            .last_guardian_error
+            .lock()
+            .take()
+            .unwrap_or_else(|| "the VPN edge connection closed".to_string());
+        self.teardown_after_edge_failure(gen, &session, &failure_message)
             .await;
     }
 
@@ -2415,6 +2427,9 @@ impl Engine {
                 pass.expires_at() > chrono::Utc::now() + chrono::Duration::seconds(20)
             });
 
+        // REL-W-10: stale terminal failures from an earlier episode must
+        // not fail this rebuild fast.
+        self.last_guardian_error.lock().take();
         // REL-W-01: a rebuild that needs a fresh pass must fetch it from
         // Guardian while the old session is dead — and in Windows TUN mode
         // that fetch would be captured by the (still installed) adapter's
@@ -2540,6 +2555,7 @@ impl Engine {
                     // Keep the retained intended config in step with the
                     // persisted live location (rotation may have changed it).
                     *self.intended_config.lock() = self.last_config.lock().clone();
+                    self.last_guardian_error.lock().take();
                     #[cfg(target_os = "android")]
                     write_intended_marker(cfg.kill_switch);
                     let effective_left =
@@ -2601,6 +2617,18 @@ impl Engine {
                             "session={gen} upstream replacement attempt={attempt} failed: {error}"
                         ),
                     );
+                    // REL-W-10: a terminal Guardian failure (quota/token/
+                    // rate-limit) will not heal by cycling edges — fail
+                    // fast with that reason instead of burning the budget.
+                    if self.last_guardian_error.lock().is_some() {
+                        tod_core::log::error_at(
+                            tod_core::log::Layer::Session,
+                            format!(
+                                "session={gen} upstream replacement stopping on a Guardian pass failure instead of cycling edges"
+                            ),
+                        );
+                        break;
+                    }
                     attempts_on_location += 1;
                     let next = if attempts_on_location >= 2 {
                         fallbacks.pop_front()
@@ -2656,7 +2684,7 @@ impl Engine {
         if needs_refresh {
             match tokio::time::timeout(
                 Duration::from_secs(15),
-                fetch_pass_with_retry(&cfg.auth.access_token),
+                fetch_pass_with_retry_detailed(&cfg.auth.access_token),
             )
             .await
             {
@@ -2666,10 +2694,18 @@ impl Engine {
                     }
                     *pass = Some(fresh);
                 }
-                Ok(Err(error)) => tod_core::log::warn_at(
-                    tod_core::log::Layer::Session,
-                    format!("proxy pass refresh failed: {error}"),
-                ),
+                Ok(Err(error)) => {
+                    tod_core::log::warn_at(
+                        tod_core::log::Layer::Session,
+                        format!("proxy pass refresh failed: {}", error.message),
+                    );
+                    // REL-W-10: remember terminal Guardian failures so the
+                    // rebuild fails fast with the real reason instead of
+                    // cycling edges on a quota/token problem.
+                    if error.terminal {
+                        *self.last_guardian_error.lock() = Some(error.message);
+                    }
+                }
                 Err(_) => tod_core::log::warn_at(
                     tod_core::log::Layer::Session,
                     "proxy pass refresh timed out".to_string(),
@@ -2677,11 +2713,24 @@ impl Engine {
             }
         }
 
-        let active = pass
-            .as_ref()
-            .ok_or_else(|| "no proxy pass available".to_string())?;
+        let active = match pass.as_ref() {
+            Some(active) => active,
+            None => {
+                return Err(self
+                    .last_guardian_error
+                    .lock()
+                    .clone()
+                    .unwrap_or_else(|| "no proxy pass available".to_string()));
+            }
+        };
         if active.expires_at() <= chrono::Utc::now() {
-            return Err("the proxy pass expired before the edge could be reached".to_string());
+            return Err(self
+                .last_guardian_error
+                .lock()
+                .clone()
+                .unwrap_or_else(|| {
+                    "the proxy pass expired before the edge could be reached".to_string()
+                }));
         }
         // Reuse pinned IPs for this edge host (rotation target first, then
         // the active edge's last resolved IPs) so a TUN rebuild does not
@@ -2768,6 +2817,7 @@ impl Engine {
             // (`proxyPassRenewLead`), then retry every 30 s until it works.
             let mut renew_at = next_renewal_at(expires, chrono::Utc::now());
             let mut expiry_warned = false;
+            let mut last_renewal_error: Option<String> = None;
             loop {
                 if *engine.generation.lock() != gen {
                     break;
@@ -2791,6 +2841,15 @@ impl Engine {
                 // access token, not the expired proxy pass. Fetching a fresh
                 // pass on wake keeps the session alive without waiting for a
                 // 401 from the edge.
+                // REL-W-10: offline gate — do not burn Guardian attempts
+                // (and deepen a rate limit) while the OS reports no
+                // network; the fetch resumes when availability returns.
+                while !engine.network_available.load(Ordering::Relaxed) {
+                    if *engine.generation.lock() != gen {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
                 let late_secs = (chrono::Utc::now() - expires).num_seconds();
                 if late_secs > 0 {
                     tod_core::log::info_at(
@@ -2823,7 +2882,7 @@ impl Engine {
                 };
                 match tokio::time::timeout(
                     Duration::from_secs(15),
-                    fetch_pass_with_retry(&access_token),
+                    fetch_pass_with_retry_detailed(&access_token),
                 )
                 .await
                 {
@@ -2881,14 +2940,32 @@ impl Engine {
                         // Guardian for a pass with the tunnel already dead.
                         expires = fresh.expires_at();
                         renew_at = next_renewal_at(expires, chrono::Utc::now());
+                        if expiry_warned {
+                            // REL-W-10: the pass is valid again — lift the
+                            // expiry surfacing published below.
+                            engine.update_status_if_gen(gen, |status| {
+                                status.error = None;
+                            });
+                            last_renewal_error = None;
+                        }
                         expiry_warned = false;
                     }
                     Ok(Err(error)) => {
+                        // REL-W-10: honour Retry-After (capped) instead of
+                        // retrying every 30 s into a rate limit.
+                        let delay = renewal_retry_delay(error.retry_after);
                         tod_core::log::warn_at(
                             tod_core::log::Layer::Session,
-                            format!("session={gen} proxy pass renewal failed: {error}"),
+                            format!(
+                                "session={gen} proxy pass renewal failed: {}; retrying in {}s",
+                                error.message,
+                                delay.as_secs()
+                            ),
                         );
-                        renew_at = chrono::Utc::now() + chrono::Duration::seconds(30);
+                        last_renewal_error = Some(error.message);
+                        renew_at = chrono::Utc::now()
+                            + chrono::Duration::from_std(delay)
+                                .unwrap_or_else(|_| chrono::Duration::seconds(30));
                     }
                     Err(_) => {
                         tod_core::log::warn_at(
@@ -2906,6 +2983,15 @@ impl Engine {
                             "session={gen} proxy pass expired without a successful renewal; the edge will refuse new flows until one lands"
                         ),
                     );
+                    // REL-W-10: surface the real reason (quota/rate-limit/
+                    // token) in status instead of log-only, so the UI's
+                    // degraded path shows it while still Connected.
+                    let message = last_renewal_error.clone().unwrap_or_else(|| {
+                        "proxy pass expired without a successful renewal".to_string()
+                    });
+                    engine.update_status_if_gen(gen, |status| {
+                        status.error = Some(message);
+                    });
                 }
             }
         });
@@ -3493,7 +3579,53 @@ fn quota_hint_current(saved_at: Option<&str>, reset: &str) -> bool {
     saved.timestamp() >= reset_at.timestamp()
 }
 
+/// REL-W-10: a Guardian pass failure with its classification kept —
+/// terminal kinds (quota/token/rate-limit/malformed) make edge cycling
+/// futile, and Retry-After must be honoured by the renewal loop.
+#[derive(Debug)]
+struct PassFailure {
+    message: String,
+    retry_after: Option<u64>,
+    terminal: bool,
+}
+
+fn pass_failure(e: tod_auth::guardian::GuardianError) -> PassFailure {
+    let retry_after = match &e {
+        tod_auth::guardian::GuardianError::RateLimited(r) => *r,
+        _ => None,
+    };
+    let terminal = matches!(
+        e,
+        tod_auth::guardian::GuardianError::QuotaExceeded(_)
+            | tod_auth::guardian::GuardianError::RateLimited(_)
+            | tod_auth::guardian::GuardianError::TokenInvalid(..)
+            | tod_auth::guardian::GuardianError::Json(_)
+            | tod_auth::guardian::GuardianError::Base64(_)
+    );
+    PassFailure {
+        message: map_guardian_err(e),
+        retry_after,
+        terminal,
+    }
+}
+
+/// Renewal retry delay: honour Retry-After, clamped to [30s, 3600s].
+fn renewal_retry_delay(retry_after: Option<u64>) -> Duration {
+    match retry_after {
+        Some(secs) => Duration::from_secs(secs.clamp(30, 3600)),
+        None => Duration::from_secs(30),
+    }
+}
+
 async fn fetch_pass_with_retry(access: &str) -> Result<tod_auth::ProxyPassInfo, String> {
+    fetch_pass_with_retry_detailed(access)
+        .await
+        .map_err(|f| f.message)
+}
+
+async fn fetch_pass_with_retry_detailed(
+    access: &str,
+) -> Result<tod_auth::ProxyPassInfo, PassFailure> {
     let mut activated = false;
     let mut transient_retries = 0u32;
     loop {
@@ -3525,7 +3657,7 @@ async fn fetch_pass_with_retry(access: &str) -> Result<tod_auth::ProxyPassInfo, 
                     tokio::time::sleep(backoff).await;
                     continue;
                 }
-                return Err(map_guardian_err(e));
+                return Err(pass_failure(e));
             }
         }
     }
@@ -3971,6 +4103,35 @@ mod tests {
         assert!(engine.socks.lock().is_some(), "stale teardown closed new slots");
         engine.teardown_listeners(5).await;
         assert!(engine.socks.lock().is_none(), "owner teardown did not close");
+    }
+
+    #[test]
+    fn guardian_failures_classify_terminal_and_retry_after() {
+        // REL-W-10: quota/token/rate-limit pass failures are terminal for
+        // edge cycling; Retry-After is honoured (capped) by renewal.
+        let quota = pass_failure(tod_auth::guardian::GuardianError::QuotaExceeded(
+            "x".to_string(),
+        ));
+        assert!(quota.terminal);
+        assert!(quota.message.contains("allowance"));
+        let limited = pass_failure(tod_auth::guardian::GuardianError::RateLimited(Some(120)));
+        assert!(limited.terminal);
+        assert_eq!(limited.retry_after, Some(120));
+        let http500 = pass_failure(tod_auth::guardian::GuardianError::Http {
+            status: 500,
+            body: String::new(),
+        });
+        assert!(!http500.terminal);
+        assert_eq!(
+            renewal_retry_delay(Some(120)),
+            Duration::from_secs(120)
+        );
+        assert_eq!(renewal_retry_delay(None), Duration::from_secs(30));
+        assert_eq!(
+            renewal_retry_delay(Some(999_999)),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(renewal_retry_delay(Some(0)), Duration::from_secs(30));
     }
 
     #[test]
