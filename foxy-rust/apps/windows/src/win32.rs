@@ -1165,10 +1165,21 @@ fn execute_window_command(
 }
 
 /// Persisted window geometry (physical pixels) from the previous run.
-fn load_window_geometry() -> Option<(i32, i32, u32, u32)> {
-    let path = tod_core::appdir::path("window-geometry.json");
-    let data = std::fs::read_to_string(path).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&data).ok()?;
+/// PLT-W-12: `pos` is None when the saved center is no longer on any
+/// monitor's work area; size/maximized still apply (the caller then gets
+/// the OS/builder default position at the saved size).
+struct SavedGeometry {
+    pos: Option<(i32, i32)>,
+    w: u32,
+    h: u32,
+    maximized: bool,
+}
+
+/// Parse the geometry file contents (pure; OS work-area checks live in
+/// `load_window_geometry`). The `maximized` flag defaults to false so
+/// files written by older builds still load.
+fn parse_window_geometry(data: &str) -> Option<(i32, i32, u32, u32, bool)> {
+    let value: serde_json::Value = serde_json::from_str(data).ok()?;
     let x = value.get("x")?.as_i64()? as i32;
     let y = value.get("y")?.as_i64()? as i32;
     let w = value.get("w")?.as_u64()? as u32;
@@ -1176,10 +1187,16 @@ fn load_window_geometry() -> Option<(i32, i32, u32, u32)> {
     if w < 480 || h < 360 || w > 16384 || h > 16384 {
         return None;
     }
-    // Discard the position when its center is no longer on any monitor
-    // (e.g. the display it was on got unplugged); the size still applies
-    // via the caller's fallback positioning when we return None here only
-    // for wildly off-screen centers.
+    let maximized = value.get("maximized").and_then(|v| v.as_bool()).unwrap_or(false);
+    Some((x, y, w, h, maximized))
+}
+
+fn load_window_geometry() -> Option<SavedGeometry> {
+    let path = tod_core::appdir::path("window-geometry.json");
+    let data = std::fs::read_to_string(path).ok()?;
+    let (x, y, w, h, maximized) = parse_window_geometry(&data)?;
+    // Drop only the position when its center is no longer on any monitor
+    // (e.g. the display it was on got unplugged); the size still applies.
     let center = windows::Win32::Foundation::POINT {
         x: x + (w as i32) / 2,
         y: y + (h as i32) / 2,
@@ -1187,22 +1204,24 @@ fn load_window_geometry() -> Option<(i32, i32, u32, u32)> {
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
-    unsafe {
+    let on_work_area = unsafe {
         let monitor = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if GetMonitorInfoW(monitor, &mut info).as_bool()
-            && (center.x < info.rcWork.left
-                || center.x >= info.rcWork.right
-                || center.y < info.rcWork.top
-                || center.y >= info.rcWork.bottom)
-        {
-            return None;
-        }
-    }
-    Some((x, y, w, h))
+        !GetMonitorInfoW(monitor, &mut info).as_bool()
+            || (center.x >= info.rcWork.left
+                && center.x < info.rcWork.right
+                && center.y >= info.rcWork.top
+                && center.y < info.rcWork.bottom)
+    };
+    Some(SavedGeometry {
+        pos: if on_work_area { Some((x, y)) } else { None },
+        w,
+        h,
+        maximized,
+    })
 }
 
 /// Throttled geometry save for drag-resize/drag-move event streams.
@@ -1213,26 +1232,48 @@ fn persist_throttled(window: &tao::window::Window, last: &mut std::time::Instant
     }
 }
 
-/// Write the current normal (non-maximized) geometry for the next launch.
+/// Write the current geometry for the next launch. PLT-W-12: the maximized
+/// state is persisted too (with the last normal rect preserved), and a
+/// minimized window saves nothing — its rect is the minimized thumbnail's,
+/// which used to clobber the real geometry on minimize-then-close.
 fn persist_window_geometry(window: &tao::window::Window) {
-    let maximized = unsafe {
-        windows::Win32::UI::WindowsAndMessaging::IsZoomed(windows::Win32::Foundation::HWND(
-            window.hwnd() as *mut _,
-        ))
-        .as_bool()
+    let hwnd = windows::Win32::Foundation::HWND(window.hwnd() as *mut _);
+    let iconic = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool()
     };
-    if maximized {
+    if iconic {
         return;
     }
-    let Ok(pos) = window.outer_position() else {
-        return;
+    let maximized = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd).as_bool()
     };
-    let size = window.inner_size();
+    let path = tod_core::appdir::path("window-geometry.json");
+    let (x, y, w, h) = if maximized {
+        // Keep the last normal rect so un-maximizing after a relaunch
+        // lands where the user left it; fall back to the current rect only
+        // when no previous geometry exists.
+        match std::fs::read_to_string(&path).ok().and_then(|d| parse_window_geometry(&d)) {
+            Some((x, y, w, h, _)) => (x, y, w, h),
+            None => {
+                let Ok(pos) = window.outer_position() else {
+                    return;
+                };
+                let size = window.inner_size();
+                (pos.x, pos.y, size.width, size.height)
+            }
+        }
+    } else {
+        let Ok(pos) = window.outer_position() else {
+            return;
+        };
+        let size = window.inner_size();
+        (pos.x, pos.y, size.width, size.height)
+    };
     let data = serde_json::json!({
-        "x": pos.x, "y": pos.y, "w": size.width, "h": size.height
+        "x": x, "y": y, "w": w, "h": h, "maximized": maximized
     });
     if let Ok(bytes) = serde_json::to_vec(&data) {
-        let _ = tod_core::atomic::write(&tod_core::appdir::path("window-geometry.json"), &bytes);
+        let _ = tod_core::atomic::write(&path, &bytes);
     }
 }
 
@@ -1285,12 +1326,17 @@ pub fn run_window(
         // painted (`Reveal`), or by one of its fallbacks. `start_hidden`
         // (tray start / start minimized) keeps it hidden until asked for.
         .with_visible(false);
-    // Restore the previous window geometry (physical pixels), position only
-    // when its center still lands on a connected monitor.
-    if let Some((x, y, w, h)) = load_window_geometry() {
+    // Restore the previous window geometry (physical pixels). PLT-W-12:
+    // size and maximized always apply; position only when its center still
+    // lands on a connected monitor's work area.
+    if let Some(geom) = load_window_geometry() {
         window_builder = window_builder
-            .with_position(tao::dpi::PhysicalPosition::new(x, y))
-            .with_inner_size(tao::dpi::PhysicalSize::new(w, h));
+            .with_inner_size(tao::dpi::PhysicalSize::new(geom.w, geom.h))
+            .with_maximized(geom.maximized);
+        if let Some((x, y)) = geom.pos {
+            window_builder =
+                window_builder.with_position(tao::dpi::PhysicalPosition::new(x, y));
+        }
     }
     let window = window_builder.build(&event_loop).map_err(|e| {
         tod_core::log::error_at(
@@ -1752,6 +1798,25 @@ pub fn system_uses_dark_theme() -> bool {
 #[cfg(test)]
 mod tests {
     use super::parse_build_number;
+
+    #[test]
+    fn parse_window_geometry_handles_maximized_and_legacy_files() {
+        // PLT-W-12: legacy files (no maximized key) default to false; the
+        // flag round-trips; implausible sizes and garbage are rejected.
+        use super::parse_window_geometry;
+        assert_eq!(
+            parse_window_geometry(r#"{"x":10,"y":20,"w":1000,"h":720}"#),
+            Some((10, 20, 1000, 720, false))
+        );
+        assert_eq!(
+            parse_window_geometry(r#"{"x":-5,"y":20,"w":1000,"h":720,"maximized":true}"#),
+            Some((-5, 20, 1000, 720, true))
+        );
+        assert_eq!(parse_window_geometry(r#"{"x":0,"y":0,"w":100,"h":720}"#), None);
+        assert_eq!(parse_window_geometry(r#"{"x":0,"y":0,"w":1000,"h":99999}"#), None);
+        assert_eq!(parse_window_geometry("not json"), None);
+        assert_eq!(parse_window_geometry(r#"{"x":0,"y":0}"#), None);
+    }
 
     #[test]
     fn elevated_instance_wait_covers_bounded_quit_teardown() {

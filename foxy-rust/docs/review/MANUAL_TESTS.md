@@ -484,3 +484,9 @@ blocked-reconnect) — warm step must no longer serialise the normal path.
 
 1. Capture the tray icon at 100% and 200% scaling for: Disconnected, Connecting, Connected, Error, Kill-switch Blocked.
 2. Expect: cold fox (off), bright + amber ellipsis badge, bright plain, cold + red X badge, bright + red ! badge respectively.
+
+## PLT-W-12 - Window geometry across restarts/monitors (Windows VM)
+
+1. Maximize -> quit -> relaunch: expect maximized start; un-maximize lands on the pre-maximize rect.
+2. Save geometry on secondary monitor, disconnect it, relaunch: expect saved size with default (centred) position, not 1000x720.
+3. Minimize -> quit: geometry unchanged next launch.
