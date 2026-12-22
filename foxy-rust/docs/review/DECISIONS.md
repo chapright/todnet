@@ -5,6 +5,16 @@ design change, irreversible) are **not** done; they are recorded here with
 options and a recommendation, and the checklist finding is marked
 NEEDS-DECISION (or DONE-NEEDS-DEVICE-TEST with the residual noted here).
 
+## CQ-A-01 — panic=abort kept deliberately (documented at Cargo.toml)
+
+Cheap parts done: panic hook first in nativeStart, poison-tolerant log
+lock, hook recovers poison. **Not done (decision):** unwind profile +
+`catch_unwind` wrapper at every JNI entry (grows the .so, must clear
+pending Java exceptions per entry — CQ-A-08 touches this area).
+Recommendation: keep abort while the JNI panic surface stays audited
+near-zero (documented at `Cargo.toml` `[profile.release]`); revisit if a
+JNI-entry panic is ever observed in the field.
+
 ## SEC-W-01 residual — split elevated IPC from the HTTP API
 
 - **Done anyway:** the token is no longer disclosed over HTTP (boot-header

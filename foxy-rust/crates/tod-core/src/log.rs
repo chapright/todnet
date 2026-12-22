@@ -91,6 +91,13 @@ struct State {
     file_error: Option<String>,
 }
 
+/// CQ-A-01/CQ-W-03: poison-tolerant lock. A panic while holding the log
+/// mutex must not make every later log call panic again (fatal under
+/// panic="abort"); recover the guard and keep logging.
+fn lock_state() -> std::sync::MutexGuard<'static, State> {
+    state().lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn state() -> &'static Mutex<State> {
     static S: OnceLock<Mutex<State>> = OnceLock::new();
     S.get_or_init(|| {
@@ -125,7 +132,7 @@ pub fn next_flow_id() -> u64 {
 /// explain the crash.
 pub fn enable_file_logging(path: &str) -> std::io::Result<()> {
     {
-        let mut s = state().lock().unwrap();
+        let mut s = lock_state();
         s.file = None;
         s.file_path = path.to_string();
         s.file_error = None;
@@ -136,7 +143,7 @@ pub fn enable_file_logging(path: &str) -> std::io::Result<()> {
     if let Some(dir) = std::path::Path::new(path).parent() {
         if let Err(e) = std::fs::create_dir_all(dir) {
             let error = format!("creating {}: {e}", dir.display());
-            state().lock().unwrap().file_error = Some(error.clone());
+            lock_state().file_error = Some(error.clone());
             return Err(std::io::Error::new(e.kind(), error));
         }
     }
@@ -144,11 +151,11 @@ pub fn enable_file_logging(path: &str) -> std::io::Result<()> {
         Ok(file) => file,
         Err(e) => {
             let error = format!("opening {path}: {e}");
-            state().lock().unwrap().file_error = Some(error.clone());
+            lock_state().file_error = Some(error.clone());
             return Err(std::io::Error::new(e.kind(), error));
         }
     };
-    let mut s = state().lock().unwrap();
+    let mut s = lock_state();
     s.file = Some(f);
     s.file_error = rotation_error;
     Ok(())
@@ -156,7 +163,7 @@ pub fn enable_file_logging(path: &str) -> std::io::Result<()> {
 
 /// Stop persisting new records. The path remains available for diagnostics.
 pub fn disable_file_logging() {
-    let mut s = state().lock().unwrap();
+    let mut s = lock_state();
     s.file = None;
     s.file_error = None;
 }
@@ -173,17 +180,17 @@ pub fn set_file_logging(enabled: bool, path: &str) -> std::io::Result<()> {
 
 /// The configured file path, whether logging is currently enabled or not.
 pub fn file_path() -> String {
-    state().lock().unwrap().file_path.clone()
+    lock_state().file_path.clone()
 }
 
 /// Whether records are currently being persisted.
 pub fn file_enabled() -> bool {
-    state().lock().unwrap().file.is_some()
+    lock_state().file.is_some()
 }
 
 /// The last file-write/open error, if any.
 pub fn file_error() -> Option<String> {
-    state().lock().unwrap().file_error.clone()
+    lock_state().file_error.clone()
 }
 
 fn open_log_file(path: &str) -> std::io::Result<std::fs::File> {
@@ -229,7 +236,7 @@ static VERBOSE_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 pub fn set_verbose(v: bool) {
     VERBOSE_FAST.store(v, std::sync::atomic::Ordering::Relaxed);
-    state().lock().unwrap().verbose = v;
+    lock_state().verbose = v;
 }
 
 pub fn is_verbose() -> bool {
@@ -237,7 +244,7 @@ pub fn is_verbose() -> bool {
 }
 
 pub fn add_sink(f: std::sync::Arc<dyn Fn(LogEntry) + Send + Sync>) {
-    state().lock().unwrap().sinks.push(f);
+    lock_state().sinks.push(f);
 }
 
 /// Record an event and attach its protocol-layer tag.
@@ -290,7 +297,14 @@ pub fn install_panic_hook() {
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_else(|| "unknown location".to_string());
         let line = format!("panic at {location}: {message}");
-        if let Ok(mut s) = state().try_lock() {
+        // Non-blocking, but poison-tolerant: a panic that poisoned the
+        // lock is exactly the one whose record must not be lost.
+        let locked = match state().try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        if let Some(mut s) = locked {
             s.seq += 1;
             let seq = s.seq;
             let entry = LogEntry {
@@ -325,7 +339,7 @@ fn push(level: Level, message: String) {
         level,
         message,
     };
-    let mut s = state().lock().unwrap();
+    let mut s = lock_state();
     // Verbose gate: DEBUG only when verbose, exactly like Go.
     if level == Level::DEBUG && !s.verbose {
         return;
@@ -406,7 +420,7 @@ pub fn debug(msg: String) {
 
 /// Records since `since` seq (0 = all). Matches `/api/logs?since=`.
 pub fn since(since: i64) -> Vec<LogRecord> {
-    let s = state().lock().unwrap();
+    let s = lock_state();
     s.ring
         .iter()
         .filter(|r| r.seq > since)
@@ -450,7 +464,7 @@ fn throttled_at_level(layer: Layer, level: Level, key: &str, msg: String) {
             order: std::collections::VecDeque::new(),
         })
     });
-    let mut m = map.lock().unwrap();
+    let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
     if let Some(t) = m.last.get(key) {
         if now.duration_since(*t) < std::time::Duration::from_secs(60) {
@@ -490,6 +504,24 @@ mod tests {
         let contents = std::fs::read_to_string(&path).unwrap();
         assert!(contents.contains("[SEC] file logging probe"));
         assert!(contents.ends_with("file logging probe\n"));
+    }
+
+    #[test]
+    fn logging_survives_a_poisoned_state_lock() {
+        // CQ-A-01/CQ-W-03: a panic while holding the log lock poisons the
+        // std mutex; later log calls must recover, not panic again.
+        let _guard = TEST_LOCK.lock().unwrap();
+        let panicked = std::panic::catch_unwind(|| {
+            let _s = lock_state();
+            panic!("poison the log lock");
+        });
+        assert!(panicked.is_err());
+        info("after poison".to_string());
+        assert!(since(0)
+            .iter()
+            .any(|r| r.entry.message.contains("after poison")));
+        // Throttle map is poison-tolerant too.
+        throttled_info_at(Layer::Platform, "probe", "after poison throttle".to_string());
     }
 
     #[test]

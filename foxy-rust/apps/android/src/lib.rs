@@ -458,6 +458,11 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
 ) -> jni::sys::jint {
     use tod_core::log::Layer;
 
+    // CQ-A-01: diagnostics first — with panic="abort" a panic anywhere in
+    // startup (context init, disk loads) must leave a log line, so the
+    // hook goes before every other fallible step, not midway through.
+    tod_core::log::install_panic_hook();
+
     let _lifecycle = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     // Idempotent: an activity recreation must not spawn a second runtime
     // and orphan the first (its server would keep the old port bound).
@@ -528,10 +533,7 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
         }
     }
 
-    // First, before anything that can fail: with panic="abort" a panic in
-    // settings/store setup would otherwise kill the activity with no
-    // diagnostic anywhere.
-    tod_core::log::install_panic_hook();
+    // (panic hook already installed at entry — CQ-A-01.)
 
     // Store settings/accounts under the app's private files dir, not the
     // cache (which the system may evict).

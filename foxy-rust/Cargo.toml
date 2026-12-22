@@ -61,4 +61,11 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+# CQ-A-01 deliberate trade-off: panic=abort (smaller binary, no unwind
+# tables in the .so) means any panic in a JNI entry or spawned task kills
+# the process — on Android that also drops the TUN fd. Mitigations that
+# keep this safe: the panic hook is installed at nativeStart entry, the
+# log mutex is poison-tolerant, and JNI-entry panic surface is audited
+# near-zero (no production unwrap/expect on those paths). Revisit
+# unwind+catch_unwind wrappers if that audit ever changes.
 panic = "abort"
