@@ -270,6 +270,7 @@ body:not(.native-shell) .topbar { padding-inline: 12px; }
 .brand {
   display: inline-flex;
   align-items: center;
+  min-width: 0;
   gap: 8px;
   padding: 4px 8px;
   border: 0;
@@ -296,6 +297,7 @@ body:not(.native-shell) .topbar { padding-inline: 12px; }
 .tabs {
   display: inline-flex;
   align-items: center;
+  min-width: 0;
   gap: 2px;
   max-height: 100%;
   padding: 3px;
@@ -352,6 +354,7 @@ body:not(.native-shell) .topbar { padding-inline: 12px; }
   margin-inline-start: auto;
   display: flex;
   align-items: center;
+  min-width: 0;
   gap: 6px;
   height: 100%;
 }
@@ -371,6 +374,8 @@ body:not(.native-shell) .topbar { padding-inline: 12px; }
 
 .acct-pill {
   max-width: 190px;
+  min-width: 0;
+  flex: 0 1 auto;
   height: 26px;
   padding-inline: 10px;
   border: 1px solid var(--border);
@@ -392,6 +397,7 @@ body:not(.native-shell) .topbar { padding-inline: 12px; }
 .win-controls {
   display: none;
   align-items: stretch;
+  flex: 0 0 auto;
   height: 100%;
   margin-inline-start: 4px;
 }
@@ -1132,6 +1138,17 @@ body.is-android .win-only-block {
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+
+/* UX-W-19: narrow desktop band (601–860px, incl. the 760px minimum window
+   size): icon-only tabs so the topbar fits with margin in EN and FA at
+   larger text sizes — window controls are the worst elements to clip. */
+@media (max-width: 860px) and (min-width: 601px) {
+  .tab-icon { display: block; }
+  .tab-label { display: none; }
+  .tab { padding-inline: 8px; }
+  #cmdBtn { padding-inline: 5px; }
+  .acct-pill { max-width: 140px; }
 }
 
 @media (max-width: 600px) {

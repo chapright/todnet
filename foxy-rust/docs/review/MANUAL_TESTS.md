@@ -557,3 +557,7 @@ build-release.ps1 now prints Artifact sizes for all three on every run.
 ## UX-A-15 - Cold-start splash (Android device)
 
 1. Cold start x5 (am start -W + screencap timing): first frame shows fox mark on themed background, no blank flash, no sign-in gate flash.
+
+## UX-W-19 - Minimum window topbar (Windows VM)
+
+1. Resize to 760x560 in EN and FA at 100% and 150% text scaling: tab icons (no labels) in the 601-860 band, account pill ellipsises, Min/Max/Close always fully reachable.

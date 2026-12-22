@@ -539,6 +539,16 @@ test('cold-start theme shows the branded splash, not a blank screen (UX-A-15)', 
   assert.match(splashNight, /#0e0e11/);
 });
 
+test('narrow desktop widths reflow the topbar instead of clipping controls (UX-W-19)', () => {
+  const css = source('app.css');
+  assert.match(css, /@media \(max-width: 860px\) and \(min-width: 601px\)/);
+  assert.match(css, /\.tab-label \{ display: none; \}/);
+  assert.match(css, /\.tab-icon \{ display: block; \}/);
+  assert.match(css, /\.acct-pill \{\s*\n\s*max-width: 190px;\s*\n\s*min-width: 0;\s*\n\s*flex: 0 1 auto;/);
+  assert.match(css, /\.win-controls \{[^}]*flex: 0 0 auto;/s);
+  assert.match(css, /\.brand \{\s*\n\s*display: inline-flex;\s*\n\s*align-items: center;\s*\n\s*min-width: 0;/);
+});
+
 test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {
   const { endpoints } = await import('../js/api.js');
   // A coded error message must be replaced by its localised text; the
