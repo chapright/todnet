@@ -73,11 +73,12 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Single instance: mutex + focus existing (Windows). An elevated
-    // restart waits up to 8s for the previous process to release the lock,
-    // like the Go build.
+    // restart waits for the previous process to release the lock; the wait
+    // (REL-W-19) comfortably exceeds the old copy's bounded disconnect
+    // teardown so slow/AV-loaded machines cannot bounce this copy off.
     #[cfg(windows)]
     let _guard = match win32::acquire_single_instance_wait(if wait_prev {
-        std::time::Duration::from_secs(8)
+        win32::ELEVATED_INSTANCE_WAIT
     } else {
         std::time::Duration::ZERO
     }) {

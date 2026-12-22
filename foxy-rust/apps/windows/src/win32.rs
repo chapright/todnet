@@ -315,6 +315,17 @@ impl Drop for InstanceGuard {
     }
 }
 
+/// REL-W-19: how long an elevated `-wait-instance` copy waits for the
+/// single-instance mutex. This wait is the handover rendezvous: the new
+/// copy cannot publish its port/token files until it holds the mutex, so
+/// the old copy cannot poll for a port-file owner change before exiting —
+/// it must simply quit promptly (bounded disconnect, 8 s in `request_quit`)
+/// and release the mutex. The wait therefore has to exceed that teardown
+/// plus process-exit and slow-start (AV) margin; the previous fixed 2 s
+/// sleep in the old copy plus an 8 s wait here could miss each other on a
+/// slow machine and bounce the elevated copy off the mutex.
+pub const ELEVATED_INSTANCE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Wait for the lock, which an elevated restart needs: the old process is
 /// still tearing itself down when the new one starts. Mirrors Go's
 /// `AcquireSingleInstanceWait`.
@@ -1519,13 +1530,19 @@ pub fn run_window(
                 // Elevated already: the caller checks that first, so reaching
                 // here means raise-and-restart, like the Go build.
                 relaunch_elevated("-wait-instance -connect-tun")?;
-                // Give the elevated copy a moment to claim the single-instance
-                // lock before we drop it and the tunnel.
+                // REL-W-19: hand over immediately instead of after a fixed
+                // 2 s sleep. The elevated copy is already waiting on the
+                // single-instance mutex (ELEVATED_INSTANCE_WAIT, well beyond
+                // our bounded disconnect teardown); sleeping here only made
+                // the two budgets race each other on slow machines.
+                tod_core::log::info_at(
+                    tod_core::log::Layer::Platform,
+                    "elevated copy launched; handing over the single-instance lock now",
+                );
                 let engine = engine.clone();
                 let rt2 = rt.clone();
                 let own_addr = own_addr.clone();
                 rt.spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     request_quit(&engine, &rt2, &own_addr);
                 });
                 Ok(())
@@ -1735,6 +1752,20 @@ pub fn system_uses_dark_theme() -> bool {
 #[cfg(test)]
 mod tests {
     use super::parse_build_number;
+
+    #[test]
+    fn elevated_instance_wait_covers_bounded_quit_teardown() {
+        // REL-W-19: the elevated copy's mutex wait must exceed the old
+        // copy's worst-case handover: its 8 s bounded disconnect in
+        // request_quit plus process exit, with margin for slow starts.
+        // (The old code slept a fixed 2 s, then quit (≤8 s), against an
+        // 8 s wait — the budgets could miss each other entirely.)
+        assert!(
+            super::ELEVATED_INSTANCE_WAIT > std::time::Duration::from_secs(8) * 2,
+            "elevated wait {:?} must comfortably exceed the 8s quit teardown",
+            super::ELEVATED_INSTANCE_WAIT
+        );
+    }
 
     #[test]
     fn parse_build_number_handles_reg_sz_nul() {

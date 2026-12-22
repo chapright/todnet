@@ -464,3 +464,8 @@ blocked-reconnect) — warm step must no longer serialise the normal path.
 1. In a VM appdir, write a corrupt `killswitch-restore.json`, launch: file must remain and an error must be logged (not silently deleted).
 2. With a valid snapshot for a nonexistent interface, launch: restore fails, file kept, error logged; next launch retries.
 3. Normal path: kill-switch block -> disconnect restores routes and removes the snapshot.
+
+## REL-W-19 - Elevation handover on slow machine (Windows VM)
+
+1. In a VM with AV scanning active (or throttled CPU), trigger TUN connect from the unelevated GUI: expect exactly one elevated instance afterwards, tunnel up, no manual relaunch.
+2. Cancel the UAC prompt: old copy stays running unelevated (existing error path), no handover.
