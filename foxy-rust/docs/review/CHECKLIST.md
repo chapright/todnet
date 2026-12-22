@@ -43,7 +43,7 @@ Statuses: TODO / DONE / DONE-NEEDS-DEVICE-TEST / NOT-REPRODUCED / BLOCKED / NEED
 | 2 | UX-W-01 ⬆FIRST | Critical | Both | Silent broken tunnel: `st.error` invisible while Connected; Windows forwarder death unnotified; Android shade says "connected" for every state | TODO | | |
 | 3 | REL-A-01 | High | A | Intended-connected not persisted: process death / system Always-on start never reconnects; revoke can false-publish blocked | TODO | | |
 | 4 | REL-A-02 | High | A | QS tile cold-start cannot connect (never starts service/requests consent), silent 6 s failure; tile state mapping wrong | TODO | | |
-| 5 | REL-W-01 ⬆FIRST | High | Both | Guardian pass fetch through dead TUN in rebuild/renewal (Windows pins only initial blocked connect; Android variant if self-exclusion fails) | TODO | | |
+| 5 | REL-W-01 ⬆FIRST | High | Both | Guardian pass fetch through dead TUN in rebuild/renewal (Windows pins only initial blocked connect; Android variant if self-exclusion fails) | DONE-NEEDS-DEVICE-TEST | fix(REL-W-01): pin control plane across rebuild/renewal; Android fail-closed self-exclusion | 92 Rust tests pass (new has_blocked_tun predicate); windows release + android cargo check pass; Java edit reviewed (standalone javac needs generated R, pre-existing); VM rebuild test in MANUAL_TESTS |
 | 6 | REL-W-02 ⬆FIRST | High | W | `network_available` never set on Windows; >60 s outage/captive portal burns rebuild budget, no auto-retry | TODO | | |
 | 7 | REL-W-05 | High | Both | Kill-switch fail-open in proxy mode (apply failure stays Connected; Android proxy mode protects/routes nothing) | TODO | | |
 | 8 | REL-W-12 | High | Both | Settings snapshot at connect; kill-switch/bypass/etc. inert until reconnect while UI says "Saved" | TODO | | |

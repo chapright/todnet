@@ -149,9 +149,12 @@ public class TodnetVpnService extends VpnService {
             builder.addDisallowedApplication(getPackageName());
         } catch (Exception e) {
             // Without self-exclusion our own edge/control traffic loops into
-            // the TUN and the tunnel blackholes; surface this loudly.
+            // the TUN and the tunnel blackholes (REL-W-01 Android shape):
+            // fail closed instead of establishing a tunnel that can never
+            // carry its own control plane.
             android.util.Log.e("TodnetVpn",
-                    "addDisallowedApplication(self) failed; tunnel may not work", e);
+                    "addDisallowedApplication(self) failed; refusing to establish tunnel", e);
+            return -1;
         }
         tunnel = builder.establish();
         if (tunnel == null) {

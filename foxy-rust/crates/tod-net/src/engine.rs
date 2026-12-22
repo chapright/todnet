@@ -887,6 +887,13 @@ impl Engine {
         self.process_bypass.rebuild(paths);
     }
 
+    /// True while a kill-switch-blocked TUN/rules are held up: control-plane
+    /// fetches would be routed into the draining adapter unless pinned to
+    /// the physical gateway first (REL-W-01).
+    pub fn has_blocked_tun(&self) -> bool {
+        self.blocked_tun.lock().is_some() || !self.blocked_routes.lock().is_empty()
+    }
+
     pub fn status(&self) -> Status {
         let (active, total, up, down) = self.stats.snapshot();
         let mut st = self.status.lock().clone();
@@ -1644,7 +1651,7 @@ impl Engine {
         *self.last_pass.lock() = Some(pass.clone());
         self.rapid_deaths.store(0, Ordering::Relaxed);
         self.watch_session(gen, session.clone());
-        self.spawn_pass_renewal(gen, pass.clone(), cfg.auth.access_token.clone());
+        self.spawn_pass_renewal(gen, pass.clone(), cfg.auth.access_token.clone(), cfg.tun_mode);
 
         // System proxy (proxy mode only; TUN captures at L3 instead). Keep
         // the generation lock while applying it so a concurrent disconnect
@@ -2037,6 +2044,21 @@ impl Engine {
                 pass.expires_at() > chrono::Utc::now() + chrono::Duration::seconds(20)
             });
 
+        // REL-W-01: a rebuild that needs a fresh pass must fetch it from
+        // Guardian while the old session is dead — and in Windows TUN mode
+        // that fetch would be captured by the (still installed) adapter's
+        // default route into a forwarder with no live session, deadlocking
+        // the rebuild until manual reconnect. Pin the control-plane hosts
+        // to the physical gateway for the whole rebuild (warmed cache from
+        // connect time makes this work while DNS is captured). The guard
+        // drops on every return path below.
+        #[cfg(target_os = "windows")]
+        let _control_pins = if cfg.tun_mode {
+            pin_control_plane_hosts().await
+        } else {
+            HostPins::empty()
+        };
+
         let mut budget_end = std::time::Instant::now() + REBUILD_BUDGET;
         let mut delay = REBUILD_FIRST_DELAY;
         let mut attempt = 0u32;
@@ -2158,7 +2180,7 @@ impl Engine {
                     // Renew the pass before it runs out so the next
                     // replacement never has to depend on Guardian at the
                     // worst possible moment.
-                    self.spawn_pass_renewal(gen, pass, cfg.auth.access_token.clone());
+                    self.spawn_pass_renewal(gen, pass, cfg.auth.access_token.clone(), cfg.tun_mode);
                     // The exit address can change with a new upstream.
                     self.spawn_exit_verification(gen, cfg.verify_exit);
                     return true;
@@ -2326,7 +2348,10 @@ impl Engine {
         gen: u64,
         pass: tod_auth::ProxyPassInfo,
         access_token: String,
+        tun_mode: bool,
     ) {
+        #[cfg(not(target_os = "windows"))]
+        let _ = tun_mode;
         let engine = self.clone();
         let handle = tokio::spawn(async move {
             let mut expires = pass.expires_at();
@@ -2366,6 +2391,27 @@ impl Engine {
                         ),
                     );
                 }
+                // REL-W-01: while the live session is dead (its rebuild is
+                // running, or the edge closed it), a Guardian fetch in
+                // Windows TUN mode would be captured by the dead tunnel.
+                // Pin control-plane hosts to the physical gateway for this
+                // fetch only; a healthy live session keeps the private
+                // in-tunnel path. Dropped at the end of this iteration.
+                #[cfg(target_os = "windows")]
+                let _control_pins = if tun_mode {
+                    let session_live = engine
+                        .session
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|session| session.is_alive());
+                    if session_live {
+                        HostPins::empty()
+                    } else {
+                        pin_control_plane_hosts().await
+                    }
+                } else {
+                    HostPins::empty()
+                };
                 match tokio::time::timeout(
                     Duration::from_secs(15),
                     fetch_pass_with_retry(&access_token),
@@ -2706,7 +2752,14 @@ impl Default for Engine {
 /// kill-switch-blocked adapter holds (and drains) the default route.
 /// Removed on drop, i.e. when the connect attempt finishes either way.
 #[cfg(target_os = "windows")]
-struct HostPins(Vec<crate::tun::netcfg::Route>);
+pub struct HostPins(Vec<crate::tun::netcfg::Route>);
+
+#[cfg(target_os = "windows")]
+impl HostPins {
+    pub fn empty() -> Self {
+        HostPins(Vec::new())
+    }
+}
 
 #[cfg(target_os = "windows")]
 impl Drop for HostPins {
@@ -2796,8 +2849,14 @@ async fn warm_control_plane_cache() {
     }
 }
 
+/// Pin Guardian/FxA/server-list hosts to the physical gateway (Windows).
+/// The returned guard removes the routes on drop. Used by the engine for
+/// blocked reconnects, rebuilds and dead-session renewals, and by the
+/// API layer to pin *before* an FxA refresh when a blocked TUN is up
+/// (REL-W-01): without pins a fetch whose subject is the dead tunnel
+/// itself can never succeed.
 #[cfg(target_os = "windows")]
-async fn pin_control_plane_hosts() -> HostPins {
+pub async fn pin_control_plane_hosts() -> HostPins {
     use std::net::IpAddr;
 
     let mut pins = Vec::new();
@@ -3294,6 +3353,15 @@ mod tests {
         assert_eq!(err, "already connecting");
         assert!(engine.dialer.blocked.load(Ordering::Relaxed));
         assert!(engine.status().blocked);
+    }
+
+    #[test]
+    fn blocked_tun_predicate_is_false_for_a_fresh_engine() {
+        // REL-W-01: connect_impl pins control-plane hosts before the FxA
+        // refresh only when this predicate holds; a fresh engine must not
+        // pin (and must not pay route churn on every normal connect).
+        let engine = Engine::new();
+        assert!(!engine.has_blocked_tun());
     }
 
     #[test]

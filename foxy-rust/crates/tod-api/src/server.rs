@@ -1262,6 +1262,17 @@ async fn connect_impl(s: Arc<AppState>, req: ConnectReq) -> Result<(), (StatusCo
         let inner = s.inner.lock();
         (inner.email.clone(), inner.login_generation)
     };
+    // REL-W-01: a reconnect from the kill-switch-blocked state must pin
+    // control-plane hosts *before* the FxA refresh below — the refresh is
+    // a network fetch too, and with the blocked adapter holding the
+    // default route it would otherwise be captured by the draining TUN
+    // and the connect would never reach the engine's own pinning.
+    #[cfg(target_os = "windows")]
+    let _control_pins = if s.engine.has_blocked_tun() {
+        tod_net::engine::pin_control_plane_hosts().await
+    } else {
+        tod_net::engine::HostPins::empty()
+    };
     let auth = match ensure_valid_auth(&s, "").await {
         Some(a) => a,
         None => return Err((StatusCode::UNAUTHORIZED, "not signed in".to_string())),
