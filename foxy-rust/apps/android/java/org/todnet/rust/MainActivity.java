@@ -216,13 +216,14 @@ public class MainActivity extends Activity {
         // if the first bind is slow.
         new Thread(() -> {
             final int port = nativeStart();
+            // CQ-A-07: read the token on the worker too (no JNI lock on UI).
+            final String token = port > 0 ? nativeApiToken() : null;
             runOnUiThread(() -> {
                 if (isFinishing() || webView == null) {
                     return;
                 }
                 if (port > 0) {
                     serverPort = port;
-                    String token = nativeApiToken();
                     java.util.Map<String, String> headers = new java.util.HashMap<>();
                     if (token != null && !token.isEmpty()) {
                         headers.put("X-Todnet-Boot", token);
@@ -463,8 +464,12 @@ public class MainActivity extends Activity {
         if (view != null) {
             view.destroy();
         }
-        // Ask the engine synchronously whether it owns a live, connecting,
-        // or kill-switch-blocked tunnel; never rely on a stale poller flag.
+        // Ask the engine whether it owns a live, connecting, or
+        // kill-switch-blocked tunnel; never rely on a stale poller flag.
+        // CQ-A-07: accepted sub-ms JNI hold on main here — nativeStart's
+        // heavy boot now runs on worker threads, so this only takes the
+        // ENGINE mutex and clones a small status (teardown needs the answer
+        // synchronously to decide whether to stop the foreground service).
         if (isFinishing() && !nativeShouldKeepAlive()) {
             stopService(new Intent(this, TodnetVpnService.class));
             new Thread(() -> nativeStop()).start();

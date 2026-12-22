@@ -61,6 +61,8 @@ public class TodnetVpnService extends VpnService {
     private volatile boolean networkValidated;
 
     private native void nativeRegisterService();
+    private Thread bootThread;
+
     private native int nativeEnsureStarted();
     private native void nativeUnregisterService();
     private native void nativeTunnelRevoked();
@@ -266,7 +268,10 @@ public class TodnetVpnService extends VpnService {
     private static final String SECRET_KEY_ALIAS = "todnet_secrets_v1";
     private static final int SECRET_IV_LEN = 12;
 
-    private static SecretKey secretKey() throws Exception {
+    // CQ-A-07: synchronized — two Rust worker threads can call encrypt/
+    // decrypt concurrently on first use and would otherwise race the
+    // generate-if-absent branch (one key invalidating the other's cipher).
+    private static synchronized SecretKey secretKey() throws Exception {
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
         ks.load(null);
         if (!ks.containsAlias(SECRET_KEY_ALIAS)) {
@@ -581,35 +586,47 @@ public class TodnetVpnService extends VpnService {
         }
         if (!tunnelActive && (intent == null
                 || !ACTION_STOP_FOREGROUND.equals(intent.getAction()))) {
-            int port = -1;
-            try {
-                port = nativeEnsureStarted();
-            } catch (Exception e) {
-                android.util.Log.e("TodnetVpn", "headless boot threw", e);
-            }
-            if (port <= 0) {
-                // CQ-A-05: a failed boot must not leave a promoted zombie.
-                android.util.Log.e("TodnetVpn",
-                        "headless boot failed (nativeEnsureStarted=" + port + ")");
-                if (systemStart && !tunnelActive) {
-                    demoteForeground();
-                }
-            } else if (systemStart && !tunnelActive) {
-                // If the boot never establishes (signed out / consent /
-                // failure), demote so the system surfaces its own
-                // Always-on notification instead of a zombie service.
-                // establishTunnel promotes with the real state on success.
-                new Thread(() -> {
+            // CQ-A-07: never run nativeStart's full boot (disk loads,
+            // Keystore decrypts, loopback bind) on the service main thread;
+            // promotion above already met the platform deadline.
+            final boolean sys = systemStart;
+            if (bootThread == null || !bootThread.isAlive()) {
+                Thread t = new Thread(() -> {
+                    int port = -1;
                     try {
-                        Thread.sleep(20000);
-                    } catch (InterruptedException e) {
-                        android.util.Log.d("TodnetVpn", "Always-on demote timer interrupted");
+                        port = nativeEnsureStarted();
+                    } catch (Exception e) {
+                        android.util.Log.e("TodnetVpn", "headless boot threw", e);
+                    }
+                    if (port <= 0) {
+                        // CQ-A-05: a failed boot must not leave a promoted zombie.
+                        android.util.Log.e("TodnetVpn",
+                                "headless boot failed (nativeEnsureStarted=" + port + ")");
+                        if (sys && !tunnelActive) {
+                            demoteForeground();
+                        }
                         return;
                     }
-                    if (!tunnelActive) {
-                        demoteForeground();
+                    if (sys && !tunnelActive) {
+                        // If the boot never establishes (signed out / consent /
+                        // failure), demote so the system surfaces its own
+                        // Always-on notification instead of a zombie service.
+                        // establishTunnel promotes with the real state on success.
+                        try {
+                            Thread.sleep(20000);
+                        } catch (InterruptedException e) {
+                            android.util.Log.d("TodnetVpn",
+                                    "Always-on demote timer interrupted");
+                            return;
+                        }
+                        if (!tunnelActive) {
+                            demoteForeground();
+                        }
                     }
-                }).start();
+                }, "todnet-boot");
+                t.setDaemon(true);
+                bootThread = t;
+                t.start();
             }
         }
         if (intent != null && ACTION_STOP_FOREGROUND.equals(intent.getAction())) {
@@ -636,13 +653,30 @@ public class TodnetVpnService extends VpnService {
         stopSelf();
     }
 
+    /** CQ-A-07: interrupt + bounded join so a destroyed service never
+     *  lingers holding an implicit `this` (HTTP reads have 3 s timeouts;
+     *  the daemon thread exits on its own if the join times out). */
+    private static void joinBounded(Thread t) {
+        if (t == null) {
+            return;
+        }
+        t.interrupt();
+        try {
+            t.join(1000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     @Override
     public void onDestroy() {
         statusPolling = false;
-        if (statusThread != null) {
-            statusThread.interrupt();
-            statusThread = null;
-        }
+        Thread poll = statusThread;
+        statusThread = null;
+        joinBounded(poll);
+        Thread boot = bootThread;
+        bootThread = null;
+        joinBounded(boot);
         if (networkCallback != null) {
             try {
                 android.net.ConnectivityManager cm =

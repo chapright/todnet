@@ -212,6 +212,18 @@ Set `TODNET_GUARDIAN_URL=http://127.0.0.1:<capture-port>`, elevate,
 connect: capture server receives **no** Bearer token (real Guardian
 used). Unelevated, the loopback override is honoured as before.
 
+## CQ-A-07 — Android service threading (Android device)
+
+1. Enable Always-on, reboot with storage loaded/slow boot: status bar VPN
+   key appears promptly (synchronous promotion) and logcat shows no ANR /
+   `Broadcast of Intent` timeout; `adb logcat | findstr TodnetVpn` logs
+   `headless boot` outcome from the `todnet-boot` worker.
+2. Connect → disconnect → swipe the app away: `adb shell ps -T -p <pid>`
+   shows no lingering `todnet-poll` / `todnet-boot` threads after the
+   service is destroyed.
+3. First-run login on a fresh install while connecting immediately: no
+   Keystore key-invalidation errors in logcat (synchronised `secretKey`).
+
 ## CQ-A-05 — JNI outcome surfacing (Android device)
 
 1. Force-stop the app while signed out, then tap the Quick Settings tile:

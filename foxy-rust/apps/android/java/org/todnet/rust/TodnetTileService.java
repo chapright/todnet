@@ -84,6 +84,9 @@ public class TodnetTileService extends TileService {
     public void onStartListening() {
         super.onStartListening();
         tileActionError = false;
+        // CQ-A-07: accepted sub-ms JNI hold on the main thread — the
+        // nativeStart boot no longer runs inline in the service, so this
+        // only takes the ENGINE mutex and a small status clone.
         updateTile();
     }
 
