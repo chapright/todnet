@@ -31,3 +31,15 @@ fix pass; these are for the user's device(s).
 3. Android: same idea is not applicable unless self-exclusion fails; see
    REL-A-05 part in the area report — on device, break `protect()` via a
    debug build if feasible, else skip (code-reviewed only).
+
+## REL-W-02 — offline/roaming recovery (Windows)
+
+1. Connect (TUN and proxy mode), then disable Wi-Fi/Ethernet for 70 s
+   (> 60 s rebuild budget), then re-enable. Expect: **no** manual reconnect —
+   either the rebuild paused offline and resumed, or the intended-config
+   auto-retry reconnected; log shows availability transitions / auto-retry.
+2. Captive portal: join a portal AP, let the session fail/teardown, complete
+   portal auth in the browser. Expect auto-retry within ~10-30 s of the
+   network becoming usable, without pressing Connect.
+3. Explicit disconnect stays disconnected: disconnect, toggle network,
+   confirm no auto-reconnect happens.

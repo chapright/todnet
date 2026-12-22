@@ -660,6 +660,14 @@ pub struct Engine {
     /// sessions after a few minutes, so the engine has to be able to open a
     /// replacement without asking the user to connect again.
     last_config: Mutex<Option<ConnectConfig>>,
+    /// The config of the last *successful* connect, retained across an
+    /// edge-failure teardown (which clears `last_config`) so a network
+    /// return / retry loop can re-connect without the user pressing
+    /// Connect again (REL-W-02). Cleared only by an explicit disconnect
+    /// or a fresh user connect attempt.
+    intended_config: Mutex<Option<ConnectConfig>>,
+    /// Single-flight guard for the intended-config retry loop.
+    intended_retry_running: AtomicBool,
     /// Edge to use for the next rebuild, set by egress-timeout rotation.
     next_rebuild_location: Mutex<Option<Location>>,
     /// IPs resolved for the pending rotation target while the old session
@@ -733,17 +741,21 @@ impl Engine {
     /// re-pin TUN routes through the current physical gateway and force a
     /// liveness probe. Debounced inside (DHCP can burst several events).
     #[cfg(target_os = "windows")]
-    fn on_network_changed(&self) {
+    fn on_network_changed(self: &Arc<Self>) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static LAST_CHANGE_MS: AtomicU64 = AtomicU64::new(0);
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let last = LAST_CHANGE_MS.swap(now_ms, Ordering::Relaxed);
+        // Debounce without stamping suppressed events (REL-W-02): swapping
+        // the timestamp before returning let a steady event stream push
+        // the *final* change past the debounce forever.
+        let last = LAST_CHANGE_MS.load(Ordering::Relaxed);
         if now_ms.saturating_sub(last) < 1000 {
             return;
         }
+        LAST_CHANGE_MS.store(now_ms, Ordering::Relaxed);
         tod_core::log::info_at(
             tod_core::log::Layer::Network,
             "OS network changed; refreshing TUN routes and probing the edge session",
@@ -751,7 +763,20 @@ impl Engine {
         if let Some(tun) = self.tun.lock().as_ref() {
             tun.refresh_physical_routes();
         }
-        self.request_probe();
+        // REL-W-02: Windows never set this flag (Android-only before), so
+        // rebuilds burned their budget against a dead network. Derive it
+        // from the raw physical default route: no gateway ⇒ unavailable
+        // (rebuilds pause), gateway back ⇒ available (they resume).
+        let available = crate::tun::netcfg::has_physical_default_route(
+            crate::tun::netcfg::ADAPTER_NAME,
+        );
+        self.set_network_available(available);
+        if available {
+            self.request_probe();
+            // A network return after a teardown also gets an immediate
+            // intended-config retry instead of waiting for the loop tick.
+            self.maybe_spawn_intended_retry();
+        }
     }
 
     /// Rotate the live session onto a different edge after repeated
@@ -869,6 +894,8 @@ impl Engine {
             proxy_owned: Mutex::new(false),
             sysproxy: Mutex::new(crate::sysproxy::SystemProxy::new()),
             last_config: Mutex::new(None),
+            intended_config: Mutex::new(None),
+            intended_retry_running: AtomicBool::new(false),
             next_rebuild_location: Mutex::new(None),
             next_rebuild_ips: Mutex::new(None),
             last_edge_ips: Mutex::new(None),
@@ -1073,6 +1100,9 @@ impl Engine {
         self.process_bypass.rebuild(&cfg.bypass_processes);
         self.dialer.set_direct_fallback(cfg.direct_fallback);
         *self.last_config.lock() = None;
+        // A fresh user attempt supersedes any retained intended config;
+        // success below re-retains it.
+        *self.intended_config.lock() = None;
         *self.last_pass.lock() = None;
         self.stop_pass_renewal();
         self.rapid_deaths.store(0, Ordering::Relaxed);
@@ -1648,6 +1678,10 @@ impl Engine {
         // Remember the configuration so a closed upstream session can be
         // replaced without asking the user to connect again.
         *self.last_config.lock() = Some(cfg.clone());
+        // Retain as the intended config for auto-retry after an
+        // edge-failure teardown (REL-W-02); cleared on disconnect or a
+        // fresh user connect.
+        *self.intended_config.lock() = Some(cfg.clone());
         *self.last_pass.lock() = Some(pass.clone());
         self.rapid_deaths.store(0, Ordering::Relaxed);
         self.watch_session(gen, session.clone());
@@ -1990,6 +2024,9 @@ impl Engine {
         self.stop_pass_renewal();
         self.stats.reset();
         *self.quota_anchor.lock() = None;
+        // REL-W-02: the intended config survives this teardown; let the
+        // bounded retry loop bring the tunnel back when the network does.
+        self.maybe_spawn_intended_retry();
     }
 
     /// Replace the upstream edge connection for a live `gen`, keeping the
@@ -2071,6 +2108,19 @@ impl Engine {
                 if *self.generation.lock() != gen {
                     return false;
                 }
+                // Backstop (REL-W-02): re-derive availability from the raw
+                // physical route in case the OS watcher missed the change
+                // that brought the network back.
+                #[cfg(target_os = "windows")]
+                {
+                    let available = crate::tun::netcfg::has_physical_default_route(
+                        crate::tun::netcfg::ADAPTER_NAME,
+                    );
+                    self.network_available.store(available, Ordering::Relaxed);
+                    if available {
+                        break;
+                    }
+                }
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 budget_end += Duration::from_millis(250);
             }
@@ -2138,6 +2188,9 @@ impl Engine {
                             }
                         }
                     }
+                    // Keep the retained intended config in step with the
+                    // persisted live location (rotation may have changed it).
+                    *self.intended_config.lock() = self.last_config.lock().clone();
                     let effective_left =
                         self.anchor_quota(tod_core::parse_quota(&pass.quota_left), None);
                     let applied = self.update_status_if_gen(gen, |status| {
@@ -2546,6 +2599,9 @@ impl Engine {
         self.sysproxy.lock().restore();
         self.set_proxy_owned(false);
         self.last_config.lock().take();
+        // Explicit disconnect is the user saying "stay disconnected":
+        // drop the retained intended config so no auto-retry resurrects it.
+        self.intended_config.lock().take();
         self.last_pass.lock().take();
         self.next_rebuild_location.lock().take();
         self.next_rebuild_ips.lock().take();
@@ -2580,6 +2636,75 @@ impl Engine {
         }
     }
 
+    /// Bounded auto-retry of the retained intended config after an
+    /// edge-failure teardown (REL-W-02): while the engine sits in `Error`
+    /// with an intended config, re-connect when the network is (back)
+    /// available — this is what lets a >60 s outage or a captive portal
+    /// auth complete without the user noticing and pressing Connect.
+    /// Single-flight; stops on disconnect (intended cleared), on leaving
+    /// `Error`, on success, or after ~10 minutes of attempts.
+    fn maybe_spawn_intended_retry(self: &Arc<Self>) {
+        if self.intended_config.lock().is_none() {
+            return;
+        }
+        if self.intended_retry_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                let Some(cfg) = engine.intended_config.lock().clone() else {
+                    break;
+                };
+                if engine.status().state != ConnState::Error {
+                    break;
+                }
+                if started.elapsed() > Duration::from_secs(600) {
+                    tod_core::log::warn_at(
+                        tod_core::log::Layer::Session,
+                        "intended-config auto-retry gave up after ~10 minutes; staying in Error until the user reconnects",
+                    );
+                    break;
+                }
+                #[cfg(target_os = "windows")]
+                engine.network_available.store(
+                    crate::tun::netcfg::has_physical_default_route(
+                        crate::tun::netcfg::ADAPTER_NAME,
+                    ),
+                    Ordering::Relaxed,
+                );
+                if !engine.network_available.load(Ordering::Relaxed) {
+                    continue;
+                }
+                tod_core::log::info_at(
+                    tod_core::log::Layer::Session,
+                    "network is available again; auto-retrying the intended connection",
+                );
+                let attempt_cfg = cfg.clone();
+                match engine.connect(attempt_cfg).await {
+                    Ok(()) => break,
+                    Err(e) => {
+                        // connect() clears the intended config up front;
+                        // restore it for the next round unless the user
+                        // disconnected meanwhile (state left Error).
+                        if engine.status().state == ConnState::Error
+                            && engine.intended_config.lock().is_none()
+                        {
+                            *engine.intended_config.lock() = Some(cfg);
+                        }
+                        tod_core::log::warn_at(
+                            tod_core::log::Layer::Session,
+                            format!("intended-config auto-retry failed: {e}"),
+                        );
+                    }
+                }
+            }
+            engine.intended_retry_running.store(false, Ordering::SeqCst);
+        });
+    }
+
     pub fn request_probe(&self) {
         if let Some(session) = self.session.lock().as_ref() {
             session.request_forced_liveness_probe();
@@ -2595,7 +2720,7 @@ impl Engine {
     /// Called when the OS revokes or closes the TUN interface (e.g. Android
     /// `VpnService.onRevoke` or TUN reader EOF). Transitions the engine out
     /// of `Connected` so the UI and notification never lie about protection.
-    pub async fn tunnel_lost(&self, reason: &str) {
+    pub async fn tunnel_lost(self: &Arc<Self>, reason: &str) {
         self.tunnel_lost_inner(reason, false).await;
     }
 
@@ -2603,11 +2728,11 @@ impl Engine {
     /// `VpnService.onRevoke`). Unlike a self-initiated kill-switch block,
     /// there is no adapter left to drain packets in, so claiming
     /// `blocked = true` would lie: traffic flows on the physical network.
-    pub async fn tunnel_revoked_by_os(&self, reason: &str) {
+    pub async fn tunnel_revoked_by_os(self: &Arc<Self>, reason: &str) {
         self.tunnel_lost_inner(reason, true).await;
     }
 
-    async fn tunnel_lost_inner(&self, reason: &str, revoked_by_os: bool) {
+    async fn tunnel_lost_inner(self: &Arc<Self>, reason: &str, revoked_by_os: bool) {
         let gen = {
             let mut generation = self.generation.lock();
             *generation += 1;
@@ -2661,6 +2786,13 @@ impl Engine {
             tod_core::log::Layer::Platform,
             format!("tunnel lost (kill_switch={kill_switch}): {reason}"),
         );
+        // Windows: a lost TUN (e.g. forwarder death) keeps its intended
+        // config eligible for the bounded auto-retry loop. Android's
+        // revoke path is governed by the service lifecycle instead.
+        #[cfg(target_os = "windows")]
+        if !revoked_by_os {
+            self.maybe_spawn_intended_retry();
+        }
     }
 
     async fn teardown_listeners(&self) {

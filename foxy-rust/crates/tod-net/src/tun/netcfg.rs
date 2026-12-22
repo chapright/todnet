@@ -661,6 +661,27 @@ pub fn physical_gateway(exclude: &str) -> Result<(Ipv4Addr, u32), String> {
     }
 }
 
+/// Whether one adapter counts as a live physical default-network carrier
+/// for availability derivation (REL-W-02): up, has an IPv4 gateway, not
+/// loopback, and not the excluded (tunnel) adapter.
+fn adapter_counts_as_physical(a: &AdapterInfo, exclude: &str) -> bool {
+    const IF_TYPE_LOOPBACK: u32 = 24;
+    a.name != exclude && a.up && a.gateway.is_some() && a.if_type != IF_TYPE_LOOPBACK
+}
+
+/// Raw (uncached) check for a physical default route. Deliberately does
+/// not use the `physical_gateway` cache fallback: availability must go
+/// *false* when the last physical interface drops, which a cached
+/// gateway would mask forever.
+pub fn has_physical_default_route(exclude: &str) -> bool {
+    match list_adapters() {
+        Ok(adapters) => adapters
+            .iter()
+            .any(|a| adapter_counts_as_physical(a, exclude)),
+        Err(_) => false,
+    }
+}
+
 /// Finds one adapter by its friendly name.
 pub fn find_interface(name: &str) -> Option<AdapterInfo> {
     list_adapters()
@@ -1534,6 +1555,38 @@ mod tests {
         for a in &adapters {
             assert!(!a.name.is_empty());
         }
+    }
+
+    #[test]
+    fn physical_availability_predicate_excludes_tunnel_loopback_down_and_gatewayless() {
+        // REL-W-02: availability must go false when only the tunnel adapter
+        // or a gateway-less interface remains — never derive it from the
+        // cached last gateway.
+        let mk = |name: &str, up: bool, if_type: u32, gateway: Option<Ipv4Addr>| AdapterInfo {
+            name: name.to_string(),
+            if_index: 1,
+            metric: 1,
+            up,
+            if_type,
+            gateway,
+            ipv4_addrs: Vec::new(),
+            dns: Vec::new(),
+        };
+        let gw = Some(Ipv4Addr::new(192, 168, 1, 1));
+        assert!(!adapter_counts_as_physical(
+            &mk(ADAPTER_NAME, true, 131, gw),
+            ADAPTER_NAME
+        ));
+        assert!(!adapter_counts_as_physical(&mk("Loopback", true, 24, gw), ADAPTER_NAME));
+        assert!(!adapter_counts_as_physical(&mk("Wi-Fi", false, 71, gw), ADAPTER_NAME));
+        assert!(!adapter_counts_as_physical(
+            &mk("Wi-Fi", true, 71, None),
+            ADAPTER_NAME
+        ));
+        assert!(adapter_counts_as_physical(
+            &mk("Wi-Fi", true, 71, gw),
+            ADAPTER_NAME
+        ));
     }
 
     #[test]
