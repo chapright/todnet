@@ -81,16 +81,34 @@ fn cached_method_id(
     sig: &str,
     slot: &std::sync::Mutex<Option<jni::objects::JMethodID>>,
 ) -> Option<jni::objects::JMethodID> {
-    if let Ok(guard) = slot.lock() {
-        if let Some(id) = *guard {
-            return Some(id);
+    if let Some(id) = *slot.lock().unwrap_or_else(|e| e.into_inner()) {
+        return Some(id);
+    }
+    // CQ-A-08: every JNI failure clears its pending exception before
+    // returning to Rust (a pooled worker thread must never carry one).
+    let class = match env.get_object_class(obj) {
+        Ok(c) => c,
+        Err(e) => {
+            clear_jni_exception(env, "cached_method_id get_object_class");
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
+                format!("android get_object_class failed for {name}: {e}"),
+            );
+            return None;
         }
-    }
-    let class = env.get_object_class(obj).ok()?;
-    let id = env.get_method_id(class, name, sig).ok()?;
-    if let Ok(mut guard) = slot.lock() {
-        *guard = Some(id);
-    }
+    };
+    let id = match env.get_method_id(class, name, sig) {
+        Ok(id) => id,
+        Err(e) => {
+            clear_jni_exception(env, "cached_method_id get_method_id");
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
+                format!("android get_method_id failed for {name} {sig}: {e}"),
+            );
+            return None;
+        }
+    };
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
     Some(id)
 }
 
@@ -180,47 +198,54 @@ fn call_service_establish() -> Option<std::os::unix::io::RawFd> {
 fn call_service_secret(encrypt: bool, data: &[u8]) -> Option<Vec<u8>> {
     with_service_env(|env| {
         let guard = SERVICE.lock().unwrap_or_else(|e| e.into_inner());
-        let input = env.new_byte_array(data.len() as i32).ok()?;
-        // SAFETY: jbyte is i8; same length, same bytes.
-        let data_i8 = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const i8, data.len()) };
-        env.set_byte_array_region(&input, 0, data_i8).ok()?;
-        let result = match guard.as_ref() {
-            Some(service) => {
-                let name = if encrypt { "secretEncrypt" } else { "secretDecrypt" };
-                env.call_method(
+        let what = if encrypt { "secretEncrypt" } else { "secretDecrypt" };
+        // CQ-A-08: isolate the fallible JNI sequence; on any failure clear
+        // the pending Java exception before this pooled Rust thread returns.
+        let result = (|| -> Option<Vec<u8>> {
+            let input = env.new_byte_array(data.len() as i32).ok()?;
+            // SAFETY: jbyte is i8; same length, same bytes.
+            let data_i8 =
+                unsafe { std::slice::from_raw_parts(data.as_ptr() as *const i8, data.len()) };
+            env.set_byte_array_region(&input, 0, data_i8).ok()?;
+            let result = match guard.as_ref() {
+                Some(service) => env.call_method(
                     service.as_obj(),
-                    name,
+                    what,
                     "([B)[B",
                     &[jni::objects::JValue::Object(&input)],
-                )
-            }
-            None => {
-                let name = if encrypt {
-                    "secretEncryptStatic"
-                } else {
-                    "secretDecryptStatic"
-                };
-                env.call_static_method(
+                ),
+                None => env.call_static_method(
                     "org/todnet/rust/TodnetVpnService",
-                    name,
+                    format!("{what}Static"),
                     "([B)[B",
                     &[jni::objects::JValue::Object(&input)],
-                )
+                ),
+            };
+            let result = result.ok()?.l().ok()?;
+            if result.is_null() {
+                return None;
             }
-        };
-        let result = result.ok()?.l().ok()?;
-        if result.is_null() {
-            return None;
+            let array = jni::objects::JByteArray::from(result);
+            let len = env.get_array_length(&array).ok()? as usize;
+            let mut out_i8 = vec![0i8; len];
+            env.get_byte_array_region(&array, 0, &mut out_i8).ok()?;
+            // SAFETY: jbyte is i8; same length, same bytes.
+            let out = unsafe {
+                std::slice::from_raw_parts(out_i8.as_ptr() as *const u8, out_i8.len()).to_vec()
+            };
+            Some(out)
+        })();
+        if result.is_none() {
+            let had_exception = env.exception_check().unwrap_or(false);
+            clear_jni_exception(env, what);
+            if !had_exception {
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Platform,
+                    format!("android {what} returned no result"),
+                );
+            }
         }
-        let array = jni::objects::JByteArray::from(result);
-        let len = env.get_array_length(&array).ok()? as usize;
-        let mut out_i8 = vec![0i8; len];
-        env.get_byte_array_region(&array, 0, &mut out_i8).ok()?;
-        // SAFETY: jbyte is i8; same length, same bytes.
-        let out = unsafe {
-            std::slice::from_raw_parts(out_i8.as_ptr() as *const u8, out_i8.len()).to_vec()
-        };
-        Some(out)
+        result
     })
 }
 
@@ -266,15 +291,31 @@ fn call_service_connecting() {
 /// Called from `TodnetVpnService.onCreate` — no tunnel is established by
 /// registering; that happens only on a TUN connect.
 #[cfg(target_os = "android")]
-fn register_service(env: &jni::JNIEnv, this: &jni::objects::JObject) {
-    if let Ok(vm) = env.get_java_vm() {
-        VM_PTR.store(
+fn register_service(env: &mut jni::JNIEnv, this: &jni::objects::JObject) {
+    match env.get_java_vm() {
+        Ok(vm) => VM_PTR.store(
             vm.get_java_vm_pointer(),
             std::sync::atomic::Ordering::SeqCst,
-        );
+        ),
+        Err(e) => {
+            clear_jni_exception(env, "register_service get_java_vm");
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
+                format!("android register_service get_java_vm failed: {e}"),
+            );
+        }
     }
-    if let Ok(global) = env.new_global_ref(this) {
-        *SERVICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(global);
+    match env.new_global_ref(this) {
+        Ok(global) => {
+            *SERVICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(global);
+        }
+        Err(e) => {
+            clear_jni_exception(env, "register_service new_global_ref");
+            tod_core::log::error_at(
+                tod_core::log::Layer::Platform,
+                format!("android could not register VpnService instance: {e}"),
+            );
+        }
     }
     tod_net::process_bypass::set_protect_hook(Some(Arc::new(call_service_protect)));
     tod_net::tun::set_tun_establish_hook(Some(Arc::new(call_service_establish)));
@@ -289,10 +330,10 @@ fn register_service(env: &jni::JNIEnv, this: &jni::objects::JObject) {
 #[cfg(target_os = "android")]
 #[no_mangle]
 pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeRegisterService(
-    env: jni::JNIEnv,
+    mut env: jni::JNIEnv,
     this: jni::objects::JObject,
 ) {
-    register_service(&env, &this);
+    register_service(&mut env, &this);
 }
 
 #[cfg(target_os = "android")]
@@ -386,12 +427,20 @@ fn api_token_string() -> String {
 #[cfg(target_os = "android")]
 #[no_mangle]
 pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeApiToken(
-    env: jni::JNIEnv,
+    mut env: jni::JNIEnv,
     _this: jni::objects::JObject,
 ) -> jni::sys::jstring {
-    env.new_string(api_token_string())
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    match env.new_string(api_token_string()) {
+        Ok(s) => s.into_raw(),
+        Err(e) => {
+            clear_jni_exception(&mut env, "nativeApiToken");
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
+                format!("android nativeApiToken failed: {e}"),
+            );
+            std::ptr::null_mut()
+        }
+    }
 }
 
 /// Same token for TodnetVpnService's own status poller (service-owned
@@ -399,12 +448,20 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeApiToken(
 #[cfg(target_os = "android")]
 #[no_mangle]
 pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeApiToken(
-    env: jni::JNIEnv,
+    mut env: jni::JNIEnv,
     _this: jni::objects::JObject,
 ) -> jni::sys::jstring {
-    env.new_string(api_token_string())
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    match env.new_string(api_token_string()) {
+        Ok(s) => s.into_raw(),
+        Err(e) => {
+            clear_jni_exception(&mut env, "nativeApiToken");
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
+                format!("android nativeApiToken failed: {e}"),
+            );
+            std::ptr::null_mut()
+        }
+    }
 }
 
 /// REL-A-06: current control-server port WITHOUT booting (-1 when the
@@ -429,7 +486,7 @@ pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeCurrentPort(
 #[cfg(target_os = "android")]
 #[no_mangle]
 pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeBypassPackages(
-    env: jni::JNIEnv,
+    mut env: jni::JNIEnv,
     _this: jni::objects::JObject,
 ) -> jni::sys::jstring {
     let state = APP_STATE
@@ -439,9 +496,17 @@ pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeBypassPackage
     let joined = state
         .map(|s| s.settings.get().bypass_processes.join(";"))
         .unwrap_or_default();
-    env.new_string(joined)
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    match env.new_string(joined) {
+        Ok(s) => s.into_raw(),
+        Err(e) => {
+            clear_jni_exception(&mut env, "nativeBypassPackages");
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
+                format!("android nativeBypassPackages failed: {e}"),
+            );
+            std::ptr::null_mut()
+        }
+    }
 }
 
 /// Quick Settings tile: boot the runtime+engine headlessly (same
@@ -605,11 +670,18 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
     }
     // Cache the VM now so later Rust threads can attach for JNI callbacks
     // (protect/establish) even before the service registers its hooks.
-    if let Ok(vm) = env.get_java_vm() {
-        VM_PTR.store(
+    match env.get_java_vm() {
+        Ok(vm) => VM_PTR.store(
             vm.get_java_vm_pointer(),
             std::sync::atomic::Ordering::SeqCst,
-        );
+        ),
+        Err(e) => {
+            clear_jni_exception(&mut env, "get_java_vm");
+            tod_core::log::warn_at(
+                Layer::Platform,
+                format!("android could not cache JavaVM: {e}"),
+            );
+        }
     }
     // ndk-context globals for tod-api's open-url helper (external links).
     // CQ-A-03: promote ApplicationContext (process-lifetime safe) into
@@ -648,6 +720,7 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
                         }
                     }
                     Err(e) => {
+                        clear_jni_exception(&mut env, "new_global_ref application context");
                         tod_core::log::error_at(
                             Layer::Platform,
                             format!("could not promote application context for open-url: {e}"),
@@ -670,9 +743,20 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
     // (panic hook already installed at entry — CQ-A-01.)
 
     // Store settings/accounts under the app's private files dir, not the
-    // cache (which the system may evict).
-    if let Some(dir) = app_files_dir(&mut env, &this) {
-        tod_core::appdir::set_dir(dir);
+    // cache (which the system may evict). CQ-A-08: fail the boot loudly
+    // instead of silently falling back to temp_dir()/todnet (ephemeral
+    // storage would look like "sign-in lost every restart").
+    match app_files_dir(&mut env, &this) {
+        Ok(dir) => tod_core::appdir::set_dir(dir),
+        Err(e) => {
+            clear_jni_exception(&mut env, "app_files_dir");
+            tod_core::log::error_at(
+                Layer::Platform,
+                format!("could not resolve persistent app files dir: {e}"),
+            );
+            eprintln!("could not resolve persistent app files dir: {e}");
+            return -1;
+        }
     }
 
     // Cap worker threads: the default spawns one per core (8+ on phones)
@@ -874,24 +958,37 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStop(
 fn app_files_dir(
     env: &mut jni::JNIEnv,
     activity: &jni::objects::JObject,
-) -> Option<std::path::PathBuf> {
+) -> Result<std::path::PathBuf, String> {
     use jni::objects::JString;
 
     let files = env
         .call_method(activity, "getFilesDir", "()Ljava/io/File;", &[])
-        .ok()?
+        .map_err(|e| format!("getFilesDir failed: {e}"))?
         .l()
-        .ok()?;
+        .map_err(|e| format!("getFilesDir wrong return type: {e}"))?;
+    if files.is_null() {
+        return Err("getFilesDir returned null".to_string());
+    }
     let path = env
         .call_method(&files, "getAbsolutePath", "()Ljava/lang/String;", &[])
-        .ok()?
+        .map_err(|e| format!("getAbsolutePath failed: {e}"))?
         .l()
-        .ok()?;
+        .map_err(|e| format!("getAbsolutePath wrong return type: {e}"))?;
+    if path.is_null() {
+        return Err("getAbsolutePath returned null".to_string());
+    }
     let path = JString::from(path);
-    let s: String = env.get_string(&path).ok()?.into();
+    let s: String = env
+        .get_string(&path)
+        .map_err(|e| format!("reading files dir string failed: {e}"))?
+        .into();
+    if s.is_empty() {
+        return Err("files dir path is empty".to_string());
+    }
     let dir = std::path::PathBuf::from(s).join("todnet");
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir)
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("create_dir_all({}): {e}", dir.display()))?;
+    Ok(dir)
 }
 
 #[cfg(not(target_os = "android"))]

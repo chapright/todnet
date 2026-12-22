@@ -1627,6 +1627,18 @@ pub unsafe fn init_android_context(vm: *mut std::ffi::c_void, activity: *mut std
     });
 }
 
+/// CQ-A-08: clear + log a pending Java exception left by a failed JNI call.
+#[cfg(target_os = "android")]
+fn clear_open_url_jni_exception(env: &mut jni::JNIEnv, ctx: &str) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+        tod_core::log::warn_at(
+            tod_core::log::Layer::Platform,
+            format!("android JNI exception cleared during open-url ({ctx})"),
+        );
+    }
+}
+
 /// Open `url` with the system browser from the running activity.
 #[cfg(target_os = "android")]
 fn jni_open_url(url: &str) -> Result<(), String> {
@@ -1641,44 +1653,53 @@ fn jni_open_url(url: &str) -> Result<(), String> {
     let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.map_err(|e| e.to_string())?;
     let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
 
-    let url_j = env.new_string(url).map_err(|e| e.to_string())?;
-    let uri = env
-        .call_static_method(
-            "android/net/Uri",
-            "parse",
-            "(Ljava/lang/String;)Landroid/net/Uri;",
-            &[(&url_j).into()],
+    // CQ-A-08: isolate the fallible JNI sequence and clear any pending Java
+    // exception before returning to the Tokio worker (never let it leak
+    // into the next protect/secret call on the same pooled thread).
+    let result = (|| -> Result<(), String> {
+        let url_j = env.new_string(url).map_err(|e| e.to_string())?;
+        let uri = env
+            .call_static_method(
+                "android/net/Uri",
+                "parse",
+                "(Ljava/lang/String;)Landroid/net/Uri;",
+                &[(&url_j).into()],
+            )
+            .and_then(|v| v.l())
+            .map_err(|e| e.to_string())?;
+        let action = env
+            .new_string("android.intent.action.VIEW")
+            .map_err(|e| e.to_string())?;
+        let intent = env
+            .new_object(
+                "android/content/Intent",
+                "(Ljava/lang/String;Landroid/net/Uri;)V",
+                &[(&action).into(), (&uri).into()],
+            )
+            .map_err(|e| e.to_string())?;
+        env.call_method(
+            &intent,
+            "addFlags",
+            "(I)Landroid/content/Intent;",
+            &[JValue::Int(0x1000_0000)],
         )
-        .and_then(|v| v.l())
         .map_err(|e| e.to_string())?;
-    let action = env
-        .new_string("android.intent.action.VIEW")
-        .map_err(|e| e.to_string())?;
-    let intent = env
-        .new_object(
-            "android/content/Intent",
-            "(Ljava/lang/String;Landroid/net/Uri;)V",
-            &[(&action).into(), (&uri).into()],
-        )
-        .map_err(|e| e.to_string())?;
-    env.call_method(
-        &intent,
-        "addFlags",
-        "(I)Landroid/content/Intent;",
-        &[JValue::Int(0x1000_0000)],
-    )
-    .map_err(|e| e.to_string())?;
 
-    // `ndk_context` holds the Activity global ref for the running app.
-    let activity = unsafe { JObject::from_raw(ctx.context() as jni::sys::jobject) };
-    env.call_method(
-        &activity,
-        "startActivity",
-        "(Landroid/content/Intent;)V",
-        &[(&intent).into()],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+        // `ndk_context` holds the Activity global ref for the running app.
+        let activity = unsafe { JObject::from_raw(ctx.context() as jni::sys::jobject) };
+        env.call_method(
+            &activity,
+            "startActivity",
+            "(Landroid/content/Intent;)V",
+            &[(&intent).into()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if result.is_err() {
+        clear_open_url_jni_exception(&mut env, "open-url");
+    }
+    result
 }
 
 async fn handle_settings_get(State(s): State<Arc<AppState>>) -> Response {

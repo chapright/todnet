@@ -212,6 +212,18 @@ Set `TODNET_GUARDIAN_URL=http://127.0.0.1:<capture-port>`, elevate,
 connect: capture server receives **no** Bearer token (real Guardian
 used). Unelevated, the loopback override is honoured as before.
 
+## CQ-A-08 — JNI pending-exception hygiene (Android debug build)
+
+1. Fault-inject an exception in `secretEncrypt` (debug hook): logcat shows
+   one `android JNI exception cleared during secretEncrypt` line, and the
+   next protect/secret calls on the same worker still succeed (no cascading
+   protect failures / crash).
+2. Simulate a missing files dir (rename/block `getFilesDir` in a debug
+   build): boot fails with `could not resolve persistent app files dir`
+   and the "could not start" screen — never silent temp-dir fallback.
+3. Tap an external link after a failed open-url attempt: one cleared
+   exception log, subsequent links still open.
+
 ## CQ-A-07 — Android service threading (Android device)
 
 1. Enable Always-on, reboot with storage loaded/slow boot: status bar VPN
