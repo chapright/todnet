@@ -93,6 +93,11 @@ Locations view still populates/refreshes and the session clock ticks.
 VM with artificially slow teardown (e.g. delayed route removal): Quit the
 app; confirm DNS/proxy are sane **without** relaunching Todnet
 (`route print`, system proxy settings, NRPT policy all restored).
+
+## REL-W-17 — stale exit fields during rebuild
+
+Kill a live session and poll `/api/state` through the rebuild: exit
+IP/country/latency/error must be empty until the new probe lands.
 On the user's machine: verbose-log timestamps across two connects (normal +
 blocked-reconnect) — warm step must no longer serialise the normal path.
 

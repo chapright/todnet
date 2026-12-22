@@ -715,6 +715,17 @@ const REBUILD_FIRST_DELAY: Duration = Duration::from_millis(1200);
 /// Upper bound for the exponential retry backoff.
 const REBUILD_MAX_DELAY: Duration = Duration::from_secs(8);
 
+/// REL-W-17: drop the previous session's verified exit identity whenever a
+/// session dies or a replacement publishes — until the new exit probe
+/// lands, the old IP/country/latency must not be shown (or copied) as if
+/// it belonged to the new upstream.
+fn clear_stale_exit_fields(status: &mut tod_core::Status) {
+    status.exit_ip = None;
+    status.exit_country = None;
+    status.exit_latency_ms = None;
+    status.exit_error = None;
+}
+
 /// A replacement session that dies within this window counts as a rapid
 /// death; after [`MAX_RAPID_DEATHS`] the engine stops reconnecting.
 const RAPID_DEATH_WINDOW: Duration = Duration::from_secs(15);
@@ -1609,6 +1620,7 @@ impl Engine {
                 } else {
                     "proxy".to_string()
                 });
+                clear_stale_exit_fields(&mut status);
                 status.verifying = cfg.verify_exit;
                 true
             }
@@ -1921,6 +1933,7 @@ impl Engine {
         self.update_status_if_gen(gen, |status| {
             status.state = ConnState::Connecting;
             status.error = None;
+            clear_stale_exit_fields(status);
         });
         // Release the dead socket before dialing so the edge (or a local
         // resolver proxy) does not see two live connections for this client.
@@ -2218,6 +2231,7 @@ impl Engine {
                         status.state = ConnState::Connected;
                         status.location = Some(location.clone());
                         status.error = None;
+                        clear_stale_exit_fields(status);
                         status.expires_at = Some(pass.expires_at().to_rfc3339());
                         status.quota_max = Some(tod_core::parse_quota(&pass.quota_max));
                         status.quota_left = Some(effective_left);
@@ -3536,6 +3550,24 @@ mod tests {
         drop(guard);
         task.await.unwrap();
         assert_eq!(engine.status().state, ConnState::Disconnected);
+    }
+
+    #[test]
+    fn clear_stale_exit_fields_drops_previous_exit_identity() {
+        // REL-W-17: after clearing, nothing of the old upstream's verified
+        // exit (IP/country/latency/error) may remain publishable.
+        let mut status = tod_core::Status {
+            exit_ip: Some("203.0.113.7".to_string()),
+            exit_country: Some("DE".to_string()),
+            exit_latency_ms: Some(321),
+            exit_error: Some("stale".to_string()),
+            ..Default::default()
+        };
+        clear_stale_exit_fields(&mut status);
+        assert!(status.exit_ip.is_none());
+        assert!(status.exit_country.is_none());
+        assert!(status.exit_latency_ms.is_none());
+        assert!(status.exit_error.is_none());
     }
 
     #[test]
