@@ -40,8 +40,19 @@ static PORT: std::sync::Mutex<Option<i32>> = std::sync::Mutex::new(None);
 static TILE_ERROR: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 #[cfg(target_os = "android")]
 const TILE_ERROR_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+/// CQ-A-14(b): the service GlobalRef sits behind an Arc so call sites can
+/// clone it under the lock and drop the lock BEFORE the (potentially slow,
+/// binder-backed) Java call — a stalled protect() must not block
+/// register/unregister on the service main thread.
 #[cfg(target_os = "android")]
-static SERVICE: std::sync::Mutex<Option<jni::objects::GlobalRef>> = std::sync::Mutex::new(None);
+static SERVICE: std::sync::Mutex<Option<Arc<jni::objects::GlobalRef>>> =
+    std::sync::Mutex::new(None);
+
+/// Clone the registered service ref (lock released on return).
+#[cfg(target_os = "android")]
+fn service_ref() -> Option<Arc<jni::objects::GlobalRef>> {
+    SERVICE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 #[cfg(target_os = "android")]
 static APP_CONTEXT_REF: std::sync::Mutex<Option<jni::objects::GlobalRef>> =
     std::sync::Mutex::new(None);
@@ -73,6 +84,8 @@ fn clear_jni_exception(env: &mut jni::JNIEnv, ctx: &str) {
 
 /// Resolve (once) and cache a JNI method ID for the service object.
 /// Method IDs are stable for the class's lifetime in this process.
+/// CQ-A-14(a): slot locks recover via into_inner(), so a poisoned slot
+/// keeps serving its cached ID instead of silently re-resolving forever.
 #[cfg(target_os = "android")]
 fn cached_method_id(
     env: &mut jni::JNIEnv,
@@ -118,8 +131,7 @@ fn call_service_protect(fd: std::os::unix::io::RawFd) -> bool {
     static PROTECT_METHOD: std::sync::Mutex<Option<jni::objects::JMethodID>> =
         std::sync::Mutex::new(None);
     with_service_env(|env| {
-        let guard = SERVICE.lock().unwrap_or_else(|e| e.into_inner());
-        let service = guard.as_ref()?;
+        let service = service_ref()?;
         let method_id = cached_method_id(
             env,
             service.as_obj(),
@@ -157,8 +169,7 @@ fn call_service_establish() -> Option<std::os::unix::io::RawFd> {
     static ESTABLISH_METHOD: std::sync::Mutex<Option<jni::objects::JMethodID>> =
         std::sync::Mutex::new(None);
     with_service_env(|env| {
-        let guard = SERVICE.lock().unwrap_or_else(|e| e.into_inner());
-        let service = guard.as_ref()?;
+        let service = service_ref()?;
         let method_id = cached_method_id(
             env,
             service.as_obj(),
@@ -197,7 +208,7 @@ fn call_service_establish() -> Option<std::os::unix::io::RawFd> {
 #[cfg(target_os = "android")]
 fn call_service_secret(encrypt: bool, data: &[u8]) -> Option<Vec<u8>> {
     with_service_env(|env| {
-        let guard = SERVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let service = service_ref();
         let what = if encrypt { "secretEncrypt" } else { "secretDecrypt" };
         // CQ-A-08: isolate the fallible JNI sequence; on any failure clear
         // the pending Java exception before this pooled Rust thread returns.
@@ -207,7 +218,7 @@ fn call_service_secret(encrypt: bool, data: &[u8]) -> Option<Vec<u8>> {
             let data_i8 =
                 unsafe { std::slice::from_raw_parts(data.as_ptr() as *const i8, data.len()) };
             env.set_byte_array_region(&input, 0, data_i8).ok()?;
-            let result = match guard.as_ref() {
+            let result = match service.as_ref() {
                 Some(service) => env.call_method(
                     service.as_obj(),
                     what,
@@ -254,8 +265,7 @@ fn call_service_secret(encrypt: bool, data: &[u8]) -> Option<Vec<u8>> {
 #[cfg(target_os = "android")]
 fn call_service_tunnel_closed() {
     with_service_env(|env| {
-        let guard = SERVICE.lock().unwrap_or_else(|e| e.into_inner());
-        let service = guard.as_ref()?;
+        let service = service_ref()?;
         let result = env.call_method(service.as_obj(), "onTunnelClosed", "()V", &[]);
         if let Err(e) = result {
             clear_jni_exception(env, "onTunnelClosed");
@@ -273,8 +283,7 @@ fn call_service_tunnel_closed() {
 #[cfg(target_os = "android")]
 fn call_service_connecting() {
     with_service_env(|env| {
-        let guard = SERVICE.lock().unwrap_or_else(|e| e.into_inner());
-        let service = guard.as_ref()?;
+        let service = service_ref()?;
         let result = env.call_method(service.as_obj(), "promoteConnecting", "()V", &[]);
         if let Err(e) = result {
             clear_jni_exception(env, "promoteConnecting");
@@ -307,7 +316,7 @@ fn register_service(env: &mut jni::JNIEnv, this: &jni::objects::JObject) {
     }
     match env.new_global_ref(this) {
         Ok(global) => {
-            *SERVICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(global);
+            *SERVICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(global));
         }
         Err(e) => {
             clear_jni_exception(env, "register_service new_global_ref");

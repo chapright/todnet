@@ -549,6 +549,18 @@ test('narrow desktop widths reflow the topbar instead of clipping controls (UX-W
   assert.match(css, /\.brand \{\s*\n\s*display: inline-flex;\s*\n\s*align-items: center;\s*\n\s*min-width: 0;/);
 });
 
+test('service GlobalRef is cloned out from under the lock before JNI calls (CQ-A-14)', () => {
+  const lib = readFileSync(
+    resolve(uiRoot, '../apps/android/src/lib.rs'),
+    'utf8',
+  );
+  assert.match(lib, /static SERVICE: std::sync::Mutex<Option<Arc<jni::objects::GlobalRef>>>/);
+  assert.match(lib, /fn service_ref\(\)/);
+  assert.match(lib, /let service = service_ref\(\)\?;/);
+  assert.match(lib, /Some\(Arc::new\(global\)\)/);
+  assert.doesNotMatch(lib, /let guard = SERVICE\.lock\(\)\.unwrap_or_else\(\|e\| e\.into_inner\(\)\);\s*\n\s*let service = guard\.as_ref\(\)\?;/);
+});
+
 test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {
   const { endpoints } = await import('../js/api.js');
   // A coded error message must be replaced by its localised text; the

@@ -49,6 +49,11 @@ public class TodnetVpnService extends VpnService {
     public static final String ACTION_STOP_FOREGROUND = "org.todnet.rust.STOP_FOREGROUND";
 
     private ParcelFileDescriptor tunnel;
+    // CQ-A-14(d): these flags are mutated from main/poller/JNI threads with
+    // volatility as the only happens-before. Benign for booleans: the worst
+    // case is a duplicated promoteForeground post (itself change-gated
+    // under notifLock) or a one-poll-stale status read, never corruption.
+    // underlyingNetwork follows the same rule (callback write, JNI read).
     private volatile boolean isForeground = false;
     private volatile boolean tunnelActive = false;
     private volatile boolean statusPolling = true;

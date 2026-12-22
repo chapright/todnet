@@ -561,3 +561,7 @@ build-release.ps1 now prints Artifact sizes for all three on every run.
 ## UX-W-19 - Minimum window topbar (Windows VM)
 
 1. Resize to 760x560 in EN and FA at 100% and 150% text scaling: tab icons (no labels) in the 601-860 band, account pill ellipsises, Min/Max/Close always fully reachable.
+
+## CQ-A-14 - Tile toggle latency regression check (Android device)
+
+1. Toggle from QS tile with tunnel up/down: latency unchanged, no ANR; protect() path exercised via connect/bypass dials.

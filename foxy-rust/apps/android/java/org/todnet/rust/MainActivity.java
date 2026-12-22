@@ -67,7 +67,12 @@ public class MainActivity extends Activity {
     private OnBackInvokedCallback backCallback;
 
     /** Small bridge exposed to the embedded WebView UI for Android-only
-     *  coordination (system bar icon contrast, on-demand VPN permission). */
+     *  coordination (system bar icon contrast, on-demand VPN permission).
+     *  CQ-A-14(e): deliberately a non-static inner class — its lifetime is
+     *  exactly the WebView's (attached only on the trusted origin per
+     *  SEC-A-10, WebView destroyed in onDestroy). Do NOT retain the WebView
+     *  beyond the Activity or this becomes a leak; a static+WeakReference
+     *  rewrite is only warranted if that ever changes. */
     public class TodnetBridge {
         @JavascriptInterface
         public void setLightSystemBars(boolean light) {

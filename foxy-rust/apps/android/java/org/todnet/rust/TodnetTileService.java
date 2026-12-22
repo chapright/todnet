@@ -102,6 +102,8 @@ public class TodnetTileService extends TileService {
 
     private void toggleFromTile() {
         new Thread(() -> {
+            // CQ-A-14(c): one-shot Handler per tap (no field, no leak path);
+            // the posted lambda null-checks getQsTile() for the destroyed case.
             Handler main = new Handler(Looper.getMainLooper());
             tileActionError = false;
             try {
