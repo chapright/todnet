@@ -891,6 +891,46 @@ const REBUILD_FIRST_DELAY: Duration = Duration::from_millis(1200);
 /// Upper bound for the exponential retry backoff.
 const REBUILD_MAX_DELAY: Duration = Duration::from_secs(8);
 
+/// REL-W-15: rebuild sleeps are waited in slices so a disconnect (generation
+/// bump) or the budget deadline is noticed within this interval instead of
+/// after an up-to-8 s uninterruptible sleep.
+const REBUILD_SLEEP_SLICE: Duration = Duration::from_millis(250);
+
+/// REL-W-15: do not start a dial (or keep dialling) with less than this much
+/// rebuild budget left — a pass refresh / TLS dial capped to a few ms cannot
+/// succeed and only prolongs the `Connecting` state.
+const REBUILD_MIN_ATTEMPT_REMAINING: Duration = Duration::from_millis(500);
+
+/// REL-W-15: ±20% jitter on a rebuild backoff delay so many clients retrying
+/// a sick edge do not do so in lockstep. Deterministic for a given seed
+/// (splitmix64 over attempt + wall-clock nanos), which keeps it testable.
+fn jittered_rebuild_delay(base: Duration, seed: u64) -> Duration {
+    let mut x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    // Map into [80%, 120%] of the base (in whole milliseconds).
+    let base_ms = base.as_millis() as u64;
+    if base_ms == 0 {
+        return Duration::ZERO;
+    }
+    let permille = 800 + (x % 401) as u128; // 800..=1200
+    let ms = (base_ms as u128 * permille) / 1000;
+    Duration::from_millis(ms as u64)
+}
+
+/// REL-W-15: cap one attempt phase (pass refresh, edge dial) to whatever
+/// rebuild budget remains, so a single attempt cannot overrun the budget by
+/// its full phase timeout (previously up to ~35 s past 60 s).
+fn cap_phase_timeout(cap: Duration, remaining: Duration) -> Duration {
+    cap.min(remaining)
+}
+
+/// REL-W-15: how much rebuild budget is left (zero once the deadline passed).
+fn rebuild_remaining(deadline: std::time::Instant) -> Duration {
+    deadline.saturating_duration_since(std::time::Instant::now())
+}
+
 /// REL-W-17: drop the previous session's verified exit identity whenever a
 /// session dies or a replacement publishes — until the new exit probe
 /// lands, the old IP/country/latency must not be shown (or copied) as if
@@ -2634,12 +2674,48 @@ impl Engine {
             // The edge needs a moment before it accepts a replacement; a
             // dial fired the instant the old socket died is answered with an
             // immediate TLS EOF. Back off exponentially inside the budget.
-            tokio::time::sleep(delay).await;
+            // REL-W-15: jitter the delay ±20% (lockstep retries against a sick
+            // edge), wait it in slices checking the generation + deadline
+            // (cancel-selective), and cap it to the remaining budget so the
+            // sleep itself can never overrun.
+            if rebuild_remaining(budget_end) < REBUILD_MIN_ATTEMPT_REMAINING {
+                break;
+            }
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0)
+                ^ (attempt as u64).wrapping_mul(0x9e37_79b9);
+            let sleep_for = jittered_rebuild_delay(delay, seed)
+                .min(rebuild_remaining(budget_end));
+            let sleep_started = std::time::Instant::now();
+            while sleep_started.elapsed() < sleep_for {
+                if *self.generation.lock() != gen {
+                    return false;
+                }
+                if rebuild_remaining(budget_end) < REBUILD_MIN_ATTEMPT_REMAINING {
+                    break;
+                }
+                let slice = REBUILD_SLEEP_SLICE
+                    .min(sleep_for.saturating_sub(sleep_started.elapsed()))
+                    .min(rebuild_remaining(budget_end));
+                if slice.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(slice).await;
+            }
             if *self.generation.lock() != gen {
                 return false;
             }
+            // Check the deadline before dialling (REL-W-15): the previous
+            // loop only checked after each attempt, so one 15 s refresh +
+            // 20 s dial could overrun the 60 s budget by ~35 s. Each phase
+            // inside dial_edge is now capped to the remaining budget too.
+            if rebuild_remaining(budget_end) < REBUILD_MIN_ATTEMPT_REMAINING {
+                break;
+            }
             attempt += 1;
-            match self.dial_edge(gen, &cfg, &location, &mut pass).await {
+            match self.dial_edge(gen, &cfg, &location, &mut pass, budget_end).await {
                 Ok(session) => {
                     let session = Arc::new(session);
                     // Publish the replacement under the generation lock: a
@@ -2792,8 +2868,7 @@ impl Engine {
                     }
                 }
             }
-            let now = std::time::Instant::now();
-            if now + delay >= budget_end {
+            if rebuild_remaining(budget_end) < REBUILD_MIN_ATTEMPT_REMAINING {
                 break;
             }
             delay = (delay * 2).min(REBUILD_MAX_DELAY);
@@ -2816,7 +2891,14 @@ impl Engine {
         cfg: &ConnectConfig,
         location: &Location,
         pass: &mut Option<tod_auth::ProxyPassInfo>,
+        deadline: std::time::Instant,
     ) -> Result<MasqueSession, String> {
+        // REL-W-15: every phase of this attempt is capped to the remaining
+        // rebuild budget, so the attempt ends by `deadline` (+ epsilon)
+        // instead of overrunning it by a full refresh+dial timeout.
+        if rebuild_remaining(deadline) < REBUILD_MIN_ATTEMPT_REMAINING {
+            return Err("rebuild budget exhausted before dialling".to_string());
+        }
         // Refresh while there is still a comfortable margin, so a slow
         // control plane never leaves a dial with an expired token.
         let needs_refresh = pass.as_ref().is_none_or(|pass| {
@@ -2827,7 +2909,7 @@ impl Engine {
         });
         if needs_refresh {
             match tokio::time::timeout(
-                Duration::from_secs(15),
+                cap_phase_timeout(Duration::from_secs(15), rebuild_remaining(deadline)),
                 fetch_pass_with_retry_detailed(&cfg.auth.access_token),
             )
             .await
@@ -2912,20 +2994,34 @@ impl Engine {
                 let (host, port) = split_host_port(&location.host);
                 crate::masque::EdgeAddr { host, port, ips }
             }
-            None => match crate::masque::normalize_proxy_url(&location.host).await {
-                Ok(resolved) => {
+            None => match tokio::time::timeout(
+                rebuild_remaining(deadline),
+                crate::masque::normalize_proxy_url(&location.host),
+            )
+            .await
+            {
+                Ok(Ok(resolved)) => {
                     if !resolved.ips.is_empty() && *self.generation.lock() == gen {
                         *self.last_edge_ips.lock() =
                             Some((location.host.clone(), resolved.ips.clone()));
                     }
                     resolved
                 }
-                Err(e) => match fallback_ips {
+                Ok(Err(e)) => match fallback_ips {
                     Some(ips) if !ips.is_empty() => {
                         let (host, port) = split_host_port(&location.host);
                         crate::masque::EdgeAddr { host, port, ips }
                     }
                     _ => return Err(format!("invalid edge address: {e}")),
+                },
+                // REL-W-15: normalize had its own 5 s lookup cap; the outer
+                // timeout bounds it by whatever budget remains.
+                Err(_) => match fallback_ips {
+                    Some(ips) if !ips.is_empty() => {
+                        let (host, port) = split_host_port(&location.host);
+                        crate::masque::EdgeAddr { host, port, ips }
+                    }
+                    _ => return Err("rebuild budget exhausted while resolving the edge".to_string()),
                 },
             },
         };
@@ -2938,9 +3034,14 @@ impl Engine {
             edge.ips = sinkhole_compatible_edge_ips(edge.ips, self.tun_sinkhole_active());
             edge
         };
+        let dial_timeout =
+            cap_phase_timeout(Duration::from_secs(20), rebuild_remaining(deadline));
+        if dial_timeout < REBUILD_MIN_ATTEMPT_REMAINING {
+            return Err("rebuild budget exhausted before dialling".to_string());
+        }
         match tokio::time::timeout(
-            Duration::from_secs(20),
-            dial_h2(&edge, &active.raw_token, Duration::from_secs(20)),
+            dial_timeout,
+            dial_h2(&edge, &active.raw_token, dial_timeout),
         )
         .await
         {
@@ -4164,6 +4265,47 @@ mod tests {
         assert_eq!(
             sinkhole_compatible_edge_ips(vec![v6], true),
             vec![v6]
+        );
+    }
+
+    #[test]
+    fn rebuild_jitter_stays_within_twenty_percent() {
+        // REL-W-15: jittered backoff must stay within ±20% of nominal and
+        // vary by seed (no lockstep retries), while remaining deterministic.
+        let base = Duration::from_millis(1200);
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..200u64 {
+            let d = jittered_rebuild_delay(base, seed.wrapping_mul(2654435761));
+            assert!(
+                d >= Duration::from_millis(960) && d <= Duration::from_millis(1440),
+                "jitter out of ±20% band: {d:?} (seed {seed})"
+            );
+            assert_eq!(d, jittered_rebuild_delay(base, seed.wrapping_mul(2654435761)));
+            seen.insert(d);
+        }
+        assert!(seen.len() > 50, "jitter barely varies: {} distinct", seen.len());
+        assert_eq!(jittered_rebuild_delay(Duration::ZERO, 7), Duration::ZERO);
+    }
+
+    #[test]
+    fn rebuild_phase_timeouts_cap_to_remaining_budget() {
+        // REL-W-15: a phase never gets more time than the budget left.
+        assert_eq!(
+            cap_phase_timeout(Duration::from_secs(20), Duration::from_secs(60)),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            cap_phase_timeout(Duration::from_secs(20), Duration::from_secs(3)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            cap_phase_timeout(Duration::from_secs(15), Duration::ZERO),
+            Duration::ZERO
+        );
+        // A deadline in the past has no remaining budget.
+        assert_eq!(
+            rebuild_remaining(std::time::Instant::now() - Duration::from_secs(1)),
+            Duration::ZERO
         );
     }
 
