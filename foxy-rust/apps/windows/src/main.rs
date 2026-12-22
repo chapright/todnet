@@ -243,6 +243,28 @@ fn configure_logging(settings: &Store, verbose: bool) {
 }
 
 async fn run_headless(verbose: bool) -> anyhow::Result<()> {
+    // REL-W-04: claim the single-instance mutex (zero-wait) BEFORE any
+    // recovery below. A second headless copy must refuse to start while a
+    // GUI (or another headless) instance owns the machine — its recovery
+    // would otherwise strip the live tunnel's NRPT/sinkhole/routes and
+    // restore the system proxy under it, silently reopening direct paths.
+    #[cfg(windows)]
+    let _guard = match win32::acquire_single_instance_wait(std::time::Duration::ZERO) {
+        Some(g) => g,
+        None => {
+            tod_core::log::error_at(
+                tod_core::log::Layer::Platform,
+                "another Todnet instance is running; refusing headless startup \
+                 (it would strip the live tunnel's protections during recovery)",
+            );
+            win32::message_box(
+                "Todnet is already running. A second headless copy was refused so it \
+                 cannot strip the running tunnel's protections.",
+                "Todnet",
+            );
+            return Ok(());
+        }
+    };
     let settings = match Store::new() {
         Ok(s) => Arc::new(s),
         Err(e) => {

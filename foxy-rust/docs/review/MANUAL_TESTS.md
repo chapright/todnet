@@ -44,6 +44,13 @@ fix pass; these are for the user's device(s).
 3. Explicit disconnect stays disconnected: disconnect, toggle network,
    confirm no auto-reconnect happens.
 
+## REL-W-04 — second headless copy must refuse
+
+1. GUI in TUN + kill-switch blocked state; launch `Todnet.exe --headless`.
+   Expect: refusal message/log, process exits, `route print -6` / NRPT
+   (`netsh namespace show policy`) unchanged.
+2. Two headless copies: the second refuses the same way.
+
 ## UX-W-01 / REL-W-03 — silent breakage must look broken
 
 1. Windows TUN: connect, then kill the forwarder's stack path via a debug
