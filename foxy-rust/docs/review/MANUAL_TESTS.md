@@ -127,6 +127,15 @@ unlock. Repeat in FA.
 3. Explicit disconnect stays disconnected across reboot/restart.
 4. Kill-switch on + connected, revoke via system Settings/another VPN ×5:
    final state always Error, `blocked=false`, tile inactive.
+
+## REL-A-02 — QS tile cold start (Android device)
+
+1. Force-stop the app; pull down QS, tap tile with auto-connect OFF and
+   consent already granted: tunnel comes up without opening MainActivity;
+   tile shows Connecting→Protected.
+2. Fresh install (no consent): tile tap shows the system VPN consent
+   dialog; granting it connects (or the next tap does), no 6 s silent fail.
+3. Locked device: tile tap prompts unlock, then toggles.
 On the user's machine: verbose-log timestamps across two connects (normal +
 blocked-reconnect) — warm step must no longer serialise the normal path.
 

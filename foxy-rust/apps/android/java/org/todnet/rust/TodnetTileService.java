@@ -1,5 +1,8 @@
 package org.todnet.rust;
 
+import android.content.Intent;
+import android.net.VpnService;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.service.quicksettings.Tile;
@@ -10,6 +13,12 @@ import android.service.quicksettings.TileService;
  * Booting the Rust runtime happens lazily on tap (nativeEnsureStarted is
  * the same idempotent path Always-On VPN uses); simply listening for tile
  * state never starts the engine.
+ *
+ * REL-A-02: a cold-process tap must (1) check VPN consent and launch the
+ * consent dialog instead of dialling blind, and (2) start
+ * TodnetVpnService first so its protect/establish hooks exist before the
+ * dial — previously a cold tile tap waited out the 6 s hook deadline and
+ * failed silently.
  */
 public class TodnetTileService extends TileService {
     static {
@@ -35,9 +44,16 @@ public class TodnetTileService extends TileService {
         } catch (Exception e) {
             state = 0;
         }
-        tile.setState(state == 2 || state == 3 ? Tile.STATE_ACTIVE
-                : state == 1 ? Tile.STATE_UNAVAILABLE : Tile.STATE_INACTIVE);
+        tile.setState(state == 1 || state == 2 || state == 3
+                ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
         tile.setLabel(getString(R.string.app_name));
+        if (Build.VERSION.SDK_INT >= 29) {
+            // Honest sub-state instead of greying out while connecting.
+            tile.setSubtitle(state == 0 ? "" : getString(
+                    state == 3 ? R.string.notif_text_blocked
+                            : state == 2 ? R.string.notif_text_protected
+                            : R.string.notif_text_connecting));
+        }
         tile.updateTile();
     }
 
@@ -50,17 +66,68 @@ public class TodnetTileService extends TileService {
     @Override
     public void onClick() {
         super.onClick();
-        // Boot + toggle off the QS main thread, then refresh the tile.
+        if (isLocked()) {
+            unlockAndRun(this::toggleFromTile);
+        } else {
+            toggleFromTile();
+        }
+    }
+
+    private void toggleFromTile() {
         new Thread(() -> {
+            Handler main = new Handler(Looper.getMainLooper());
             try {
-                if (nativeConnectionState() == 0) {
+                int state = nativeConnectionState();
+                boolean tunnelBusy = state == 1 || state == 2 || state == 3;
+                if (!tunnelBusy) {
+                    Intent consent = VpnService.prepare(this);
+                    if (consent != null) {
+                        // No consent yet: surface the system VPN dialog
+                        // (via the tile) instead of dialling into a missing
+                        // service and failing silently after 6 s.
+                        consent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        main.post(() -> {
+                            try {
+                                if (Build.VERSION.SDK_INT >= 29) {
+                                    startActivityAndCollapse(consent);
+                                } else {
+                                    startActivity(consent);
+                                }
+                            } catch (Exception e) {
+                                android.util.Log.e("TodnetTile",
+                                        "consent launch failed", e);
+                                try {
+                                    startActivity(new Intent(this,
+                                            MainActivity.class)
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        });
+                        main.post(this::updateTile);
+                        return;
+                    }
+                    // Consent granted: bring the VPN service up FIRST so
+                    // its protect/establish hooks exist before dialling.
+                    try {
+                        startService(new Intent(this, TodnetVpnService.class));
+                    } catch (Exception e) {
+                        android.util.Log.e("TodnetTile",
+                                "starting TodnetVpnService failed", e);
+                    }
+                }
+                if (state == 0) {
                     nativeEnsureStarted();
                 }
                 nativeToggleConnection();
             } catch (Exception e) {
                 android.util.Log.e("TodnetTile", "toggle failed", e);
             }
-            new Handler(Looper.getMainLooper()).post(this::updateTile);
+            main.post(this::updateTile);
+            // Second refresh once the async toggle has had time to publish
+            // Connecting/Connected, so the tile does not stick on the
+            // pre-tap state until the panel is reopened.
+            main.postDelayed(this::updateTile, 2000);
         }).start();
     }
 }
