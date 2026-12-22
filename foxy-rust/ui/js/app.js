@@ -1834,6 +1834,7 @@ function updateTopbar() {
     const dir = document.documentElement.dir === 'rtl' ? -1 : 1;
     indicator.style.transform = `translateX(${dir * activeIdx * 100}%)`;
   }
+  const signedIn = !!(state.user && state.user.signedIn);
   const tabs = document.querySelectorAll('#navTabs .tab');
   for (const b of tabs) {
     const label = b.querySelector('.tab-label');
@@ -1842,6 +1843,12 @@ function updateTopbar() {
     b.classList.toggle('is-active', isActive);
     if (isActive) b.setAttribute('aria-current', 'page');
     else b.removeAttribute('aria-current');
+    // UX-W-15: protected tabs are visibly locked while signed out (a click
+    // explains itself via navigate() instead of silently bouncing).
+    const locked = !signedIn && (b.dataset.view === 'settings' || b.dataset.view === 'logs');
+    b.classList.toggle('is-locked', locked);
+    if (locked) b.setAttribute('aria-disabled', 'true');
+    else b.removeAttribute('aria-disabled');
   }
   const nav = document.getElementById('navTabs');
   if (nav) nav.setAttribute('aria-label', t('win.views'));
@@ -1853,7 +1860,6 @@ function updateTopbar() {
   if (dot) dot.dataset.tone = (state.status && state.status.blocked) ? 'warn' : (s === 'connected' ? 'ok' : (s === 'connecting' || s === 'disconnecting' ? 'busy' : (s === 'error' ? 'error' : 'idle')));
 
   const acct = document.getElementById('acctBtn');
-  const signedIn = !!(state.user && state.user.signedIn);
   // With bottom navigation on phone widths there is room for a truncated
   // email address in the top bar (full menu stays on tap).
   const narrow = window.innerWidth < 360;
@@ -1941,6 +1947,11 @@ function showView(name) {
 }
 
 function navigate(name) {
+  // UX-W-15: a gated attempt explains itself instead of silently bouncing
+  // back to the VPN view (the gate itself still applies).
+  if (views[name] && gateView(name) !== name) {
+    toast(t('nav.signinRequired'));
+  }
   const next = gateView(views[name] ? name : 'vpn');
   // Push a history entry (not replaceState) so Back/Forward move between
   // views; the hashchange handler below applies the change.

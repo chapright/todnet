@@ -280,6 +280,14 @@ test('flag animation is capped and shade cache keys are integers (RES-W-01)', ()
   assert.doesNotMatch(css, /body\.flag-active \.card,[\s\S]*?backdrop-filter:/);
 });
 
+test('signed-out protected tabs are locked and explain themselves (UX-W-15)', () => {
+  const app = source('js/app.js');
+  assert.match(app, /b\.classList\.toggle\('is-locked', locked\)/);
+  assert.match(app, /gateView\(name\) !== name\) \{\s*toast\(t\('nav\.signinRequired'\)\)/);
+  const i18n = source('js/i18n.js');
+  assert.equal(i18n.split("'nav.signinRequired'").length - 1, 2); // en + fa
+});
+
 test('Android mode dialog does not offer Restart as Admin', () => {
   const app = source('js/app.js');
   assert.match(app, /function openTunDialog\(\)[\s\S]*state\.platform === 'android'/);

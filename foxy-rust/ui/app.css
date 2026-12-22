@@ -331,6 +331,8 @@ body:not(.native-shell) .topbar { padding-inline: 12px; }
   .tab:hover { color: var(--text); }
 }
 .tab.is-active { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, .18); }
+/* UX-W-15: protected tabs read as locked while signed out. */
+.tab.is-locked { opacity: .45; }
 .tabs-indicator {
   display: none;
   position: absolute;

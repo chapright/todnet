@@ -109,6 +109,12 @@ clicks: tooltip must revert to the state text on its own.
 Connect to a non-domestic exit, lock the phone: lockscreen must show only
 the generic public version (no country/state specifics); unlocked shade
 still shows the full state text.
+
+## UX-W-15 — signed-out tabs
+
+Signed out: Settings/Logs tabs look locked (dimmed); clicking either shows
+"Sign in to open Settings or Logs" and stays on VPN. After sign-in the tabs
+unlock. Repeat in FA.
 On the user's machine: verbose-log timestamps across two connects (normal +
 blocked-reconnect) — warm step must no longer serialise the normal path.
 
