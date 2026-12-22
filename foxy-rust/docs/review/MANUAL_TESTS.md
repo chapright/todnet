@@ -479,3 +479,8 @@ blocked-reconnect) — warm step must no longer serialise the normal path.
 
 1. Settings -> Network -> Private DNS = provider hostname (strict); connect tunnel; browse + DNS-leak test; note whether queries exit via provider, via Todnet DoH relay, or fail. Repeat with Private DNS off. Record result here before considering any 853 handling.
 2. Settings screen should show the Private DNS hint row only when the mode is on.
+
+## PLT-W-08 - Tray icon per state (Windows VM screenshot matrix)
+
+1. Capture the tray icon at 100% and 200% scaling for: Disconnected, Connecting, Connected, Error, Kill-switch Blocked.
+2. Expect: cold fox (off), bright + amber ellipsis badge, bright plain, cold + red X badge, bright + red ! badge respectively.

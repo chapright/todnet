@@ -31,6 +31,25 @@ fn notice_expired(until: Option<std::time::Instant>, now: std::time::Instant) ->
     until.is_some_and(|deadline| deadline <= now)
 }
 
+/// PLT-W-08: tray art per state (was binary: bright only for Connected).
+/// Blocked — arguably the most "protected" state — no longer reuses the
+/// disconnected art; Connecting and Error are distinct at a glance too.
+fn tray_art_for(
+    state: tod_core::ConnState,
+    blocked: bool,
+) -> crate::icons::TrayArtKind {
+    use crate::icons::TrayArtKind;
+    if blocked {
+        return TrayArtKind::Blocked;
+    }
+    match state {
+        tod_core::ConnState::Connected => TrayArtKind::On,
+        tod_core::ConnState::Connecting => TrayArtKind::Connecting,
+        tod_core::ConnState::Error => TrayArtKind::Error,
+        tod_core::ConnState::Disconnected | tod_core::ConnState::Disconnecting => TrayArtKind::Off,
+    }
+}
+
 /// Small-icon size in physical pixels for the current system DPI
 /// (SM_CXSMICON via GetSystemMetricsForDpi), falling back to 32px.
 fn tray_icon_size() -> u32 {
@@ -137,15 +156,7 @@ pub fn create_tray(engine: &Arc<Engine>, _url: &str, fa: bool) -> anyhow::Result
     let show_id = show.id().clone();
     let toggle_id = toggle.id().clone();
     let quit_id = quit.id().clone();
-    let connected = st.state == tod_core::ConnState::Connected;
-    let icon = crate::icons::tray_icon(
-        if connected {
-            crate::icons::APP_ICON
-        } else {
-            crate::icons::TRAY_OFF_ICON
-        },
-        tray_icon_size(),
-    );
+    let icon = crate::icons::tray_icon_art(tray_art_for(st.state, st.blocked), tray_icon_size());
 
     let tray = TrayIconBuilder::new()
         .with_tooltip(tooltip)
@@ -262,13 +273,8 @@ pub fn poll_events(
     let cur = (st.state, st.blocked);
     if cur != tray.last_state {
         tray.last_state = cur;
-        let connected = st.state == tod_core::ConnState::Connected;
-        let _ = tray._tray.set_icon(Some(crate::icons::tray_icon(
-            if connected {
-                crate::icons::APP_ICON
-            } else {
-                crate::icons::TRAY_OFF_ICON
-            },
+        let _ = tray._tray.set_icon(Some(crate::icons::tray_icon_art(
+            tray_art_for(st.state, st.blocked),
             tray_icon_size(),
         )));
         let (label, tooltip) = tray_label_and_tip_for(st.state, st.blocked, fa);
@@ -289,13 +295,8 @@ pub fn poll_events(
 /// PLT-W-09: re-assert icon + tooltip after Explorer restarts
 /// ("TaskbarCreated") — the old icon vanished with the old shell.
 pub fn reassert(tray: &Tray, fa: bool) {
-    let connected = tray.last_state.0 == tod_core::ConnState::Connected;
-    let _ = tray._tray.set_icon(Some(crate::icons::tray_icon(
-        if connected {
-            crate::icons::APP_ICON
-        } else {
-            crate::icons::TRAY_OFF_ICON
-        },
+    let _ = tray._tray.set_icon(Some(crate::icons::tray_icon_art(
+        tray_art_for(tray.last_state.0, tray.last_state.1),
         tray_icon_size(),
     )));
     let (_, tooltip) = tray_label_and_tip_for(tray.last_state.0, tray.last_state.1, fa);
@@ -329,9 +330,24 @@ pub fn notify(tray: &Tray, title: &str, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        notice_expired, tray_failure_text, tray_label_and_tip_for,
+        notice_expired, tray_art_for, tray_failure_text, tray_label_and_tip_for,
     };
     use tod_core::ConnState;
+
+    #[test]
+    fn tray_art_per_state_is_not_binary() {
+        // PLT-W-08: blocked/connecting/error must not reuse disconnected art.
+        use crate::icons::TrayArtKind;
+        assert_eq!(tray_art_for(ConnState::Connected, false), TrayArtKind::On);
+        assert_eq!(tray_art_for(ConnState::Disconnected, false), TrayArtKind::Off);
+        assert_eq!(tray_art_for(ConnState::Disconnecting, false), TrayArtKind::Off);
+        assert_eq!(tray_art_for(ConnState::Connecting, false), TrayArtKind::Connecting);
+        assert_eq!(tray_art_for(ConnState::Error, false), TrayArtKind::Error);
+        // Blocked wins over every state, incl. Connected/Error.
+        assert_eq!(tray_art_for(ConnState::Connected, true), TrayArtKind::Blocked);
+        assert_eq!(tray_art_for(ConnState::Disconnected, true), TrayArtKind::Blocked);
+        assert_eq!(tray_art_for(ConnState::Error, true), TrayArtKind::Blocked);
+    }
 
     #[test]
     fn notice_expiry_predicate_boundaries() {
