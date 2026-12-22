@@ -185,7 +185,8 @@ public class MainActivity extends Activity {
                             && ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
                         try {
                             startActivity(new Intent(Intent.ACTION_VIEW, uri));
-                        } catch (Exception ignored) {
+                        } catch (Exception e) {
+                            android.util.Log.w("Todnet", "could not open external link", e);
                         }
                     }
                     return true;

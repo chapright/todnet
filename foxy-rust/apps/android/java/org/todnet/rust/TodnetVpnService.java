@@ -38,8 +38,9 @@ public class TodnetVpnService extends VpnService {
     static {
         try {
             System.loadLibrary("todnet_android");
-        } catch (UnsatisfiedLinkError ignored) {
+        } catch (UnsatisfiedLinkError e) {
             // MainActivity normally loads it first.
+            android.util.Log.w("TodnetVpn", "native library not loaded yet", e);
         }
     }
 
@@ -153,7 +154,8 @@ public class TodnetVpnService extends VpnService {
         if (tunnel != null) {
             try {
                 tunnel.close();
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                android.util.Log.w("TodnetVpn", "closing previous tunnel handle failed", e);
             }
             tunnel = null;
         }
@@ -172,7 +174,8 @@ public class TodnetVpnService extends VpnService {
                     this, 0, open,
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
             builder.setConfigureIntent(pi);
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            android.util.Log.w("TodnetVpn", "setConfigureIntent failed", e);
         }
         builder.addAddress("198.18.0.1", 32);
         builder.addAddress("fd00:198:18::1", 64);
@@ -311,6 +314,7 @@ public class TodnetVpnService extends VpnService {
      *  and drop the held TUN). Replaces the old MainActivity poller, which
      *  stopped updating altogether when the activity was destroyed. */
     private void pollStatusLoop() {
+        boolean pollErrorLogged = false;
         while (statusPolling) {
             // REL-A-06: never boot the runtime from the poller (that
             // resurrected a stopped engine every 5 s). Boot is owned by
@@ -389,14 +393,20 @@ public class TodnetVpnService extends VpnService {
                         } else {
                             demoteForeground();
                         }
+                        pollErrorLogged = false;
                     } finally {
                         if (conn != null) {
                             conn.disconnect();
                         }
                     }
                 }
-            } catch (Exception ignored) {
+            } catch (Exception e) {
                 // Poll again next round; notification keeps last state.
+                // Log the first failure of a streak only (avoids 5 s spam).
+                if (!pollErrorLogged) {
+                    pollErrorLogged = true;
+                    android.util.Log.w("TodnetVpn", "status poll failed", e);
+                }
             }
             try {
                 Thread.sleep(5000);
@@ -555,7 +565,9 @@ public class TodnetVpnService extends VpnService {
                 new Thread(() -> {
                     try {
                         Thread.sleep(20000);
-                    } catch (InterruptedException ignored) {
+                    } catch (InterruptedException e) {
+                        android.util.Log.d("TodnetVpn", "Always-on demote timer interrupted");
+                        return;
                     }
                     if (!tunnelActive) {
                         demoteForeground();
@@ -601,7 +613,8 @@ public class TodnetVpnService extends VpnService {
                 if (cm != null) {
                     cm.unregisterNetworkCallback(networkCallback);
                 }
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                android.util.Log.w("TodnetVpn", "unregisterNetworkCallback failed", e);
             }
             networkCallback = null;
         }
@@ -616,7 +629,8 @@ public class TodnetVpnService extends VpnService {
         if (tunnel != null) {
             try {
                 tunnel.close();
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                android.util.Log.w("TodnetVpn", "closing tunnel handle failed", e);
             }
             tunnel = null;
         }

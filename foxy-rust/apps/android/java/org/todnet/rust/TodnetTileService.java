@@ -31,8 +31,9 @@ public class TodnetTileService extends TileService {
     static {
         try {
             System.loadLibrary("todnet_android");
-        } catch (UnsatisfiedLinkError ignored) {
+        } catch (UnsatisfiedLinkError e) {
             // MainActivity normally loads it first.
+            android.util.Log.w("TodnetTile", "native library not loaded yet", e);
         }
     }
 
@@ -109,7 +110,9 @@ public class TodnetTileService extends TileService {
                                     startActivity(new Intent(this,
                                             MainActivity.class)
                                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-                                } catch (Exception ignored) {
+                                } catch (Exception e2) {
+                                    android.util.Log.e("TodnetTile",
+                                            "fallback launch of MainActivity failed", e2);
                                 }
                             }
                         });
