@@ -245,7 +245,7 @@ public class TodnetVpnService extends VpnService {
     private static final String SECRET_KEY_ALIAS = "todnet_secrets_v1";
     private static final int SECRET_IV_LEN = 12;
 
-    private SecretKey secretKey() throws Exception {
+    private static SecretKey secretKey() throws Exception {
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
         ks.load(null);
         if (!ks.containsAlias(SECRET_KEY_ALIAS)) {
@@ -264,6 +264,12 @@ public class TodnetVpnService extends VpnService {
 
     /** Called from Rust (via JNI): encrypt a secret blob. Null on failure. */
     public byte[] secretEncrypt(byte[] data) {
+        return secretEncryptStatic(data);
+    }
+
+    /** SEC-A-03: static form callable before any service instance exists
+     *  (Activity-first boot loads accounts before the service starts). */
+    public static byte[] secretEncryptStatic(byte[] data) {
         try {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, secretKey());
@@ -281,6 +287,10 @@ public class TodnetVpnService extends VpnService {
 
     /** Called from Rust (via JNI): decrypt a blob from secretEncrypt. */
     public byte[] secretDecrypt(byte[] data) {
+        return secretDecryptStatic(data);
+    }
+
+    public static byte[] secretDecryptStatic(byte[] data) {
         try {
             if (data.length <= SECRET_IV_LEN) {
                 return null;

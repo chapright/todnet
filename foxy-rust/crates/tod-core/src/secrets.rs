@@ -180,14 +180,26 @@ fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
         // CQ-A-02: with hooks registered, an encryption failure must fail
         // closed (the save errors and the caller surfaces it) — silently
         // writing plaintext made a failed encryption indistinguishable
-        // from a successful save. (Hooks-absent boot window: SEC-A-03.)
+        // from a successful save.
         crate::log::error_at(
             crate::log::Layer::Security,
             "Android Keystore encryption failed; refusing to save plaintext secrets",
         );
         return Err(anyhow::anyhow!("Android Keystore encryption failed"));
     }
-    Ok(data.to_vec())
+    // SEC-A-03: no hook registered (boot-ordering window) — fail closed
+    // too. The host registers hooks at nativeStart entry (with a static
+    // Java fallback), so absence here means crypto is genuinely
+    // unavailable; plaintext tokens must never be the silent outcome.
+    // (Legacy plaintext blobs already on disk still *load* via unprotect
+    // and are re-encrypted on the next successful save.)
+    crate::log::error_at(
+        crate::log::Layer::Security,
+        "Android Keystore hooks not registered; refusing to save plaintext secrets",
+    );
+    Err(anyhow::anyhow!(
+        "Android Keystore crypto not registered"
+    ))
 }
 
 #[cfg(target_os = "android")]

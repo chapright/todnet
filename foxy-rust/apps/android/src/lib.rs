@@ -164,31 +164,43 @@ fn call_service_establish() -> Option<std::os::unix::io::RawFd> {
 }
 
 /// Android Keystore encrypt/decrypt via TodnetVpnService Java methods
-/// (`([B)[B`). Returns None on any failure; callers fall back safely.
+/// (`([B)[B`). Returns None on any failure; `protect()` then fails
+/// closed. SEC-A-03: when no service instance exists yet (Activity-first
+/// boot), fall back to the static Java methods so accounts load/save
+/// with Keystore crypto from the very first boot.
 #[cfg(target_os = "android")]
 fn call_service_secret(encrypt: bool, data: &[u8]) -> Option<Vec<u8>> {
     with_service_env(|env| {
         let guard = SERVICE.lock().unwrap_or_else(|e| e.into_inner());
-        let service = guard.as_ref()?;
         let input = env.new_byte_array(data.len() as i32).ok()?;
         // SAFETY: jbyte is i8; same length, same bytes.
         let data_i8 = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const i8, data.len()) };
         env.set_byte_array_region(&input, 0, data_i8).ok()?;
-        let name = if encrypt {
-            "secretEncrypt"
-        } else {
-            "secretDecrypt"
+        let result = match guard.as_ref() {
+            Some(service) => {
+                let name = if encrypt { "secretEncrypt" } else { "secretDecrypt" };
+                env.call_method(
+                    service.as_obj(),
+                    name,
+                    "([B)[B",
+                    &[jni::objects::JValue::Object(&input)],
+                )
+            }
+            None => {
+                let name = if encrypt {
+                    "secretEncryptStatic"
+                } else {
+                    "secretDecryptStatic"
+                };
+                env.call_static_method(
+                    "org/todnet/rust/TodnetVpnService",
+                    name,
+                    "([B)[B",
+                    &[jni::objects::JValue::Object(&input)],
+                )
+            }
         };
-        let result = env
-            .call_method(
-                service.as_obj(),
-                name,
-                "([B)[B",
-                &[jni::objects::JValue::Object(&input)],
-            )
-            .ok()?
-            .l()
-            .ok()?;
+        let result = result.ok()?.l().ok()?;
         if result.is_null() {
             return None;
         }
@@ -542,6 +554,16 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
     // hook goes before every other fallible step, not midway through.
     tod_core::log::install_panic_hook();
 
+    // SEC-A-03: register Keystore crypto before any account load/save in
+    // this boot (the service instance may not exist yet on the
+    // Activity-first path; call_service_secret falls back to statics).
+    tod_core::secrets::set_android_crypto_hooks(Some(
+        tod_core::secrets::AndroidCryptoHooks {
+            encrypt: Arc::new(|data| call_service_secret(true, data)),
+            decrypt: Arc::new(|data| call_service_secret(false, data)),
+        },
+    ));
+
     let _lifecycle = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     // Idempotent: an activity recreation must not spawn a second runtime
     // and orphan the first (its server would keep the old port bound).
@@ -795,6 +817,8 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStop(
     tod_net::tun::set_tunnel_closed_hook(None);
     tod_net::tun::set_connecting_hook(None);
     tod_net::tun::clear_tun_fd();
+    // SEC-A-03: symmetric crypto-hook clear (re-registered at next boot).
+    tod_core::secrets::set_android_crypto_hooks(None);
     let engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let server = SERVER.lock().unwrap_or_else(|e| e.into_inner()).take();
     let rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).take();

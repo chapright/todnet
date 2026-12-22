@@ -233,6 +233,13 @@ Lock/unlock mid-session → probe on unlock (log). Kill Explorer
 (`taskkill /f /im explorer.exe`, relaunch) → tray icon re-appears without
 relaunching Todnet. Headless: suspend/resume → probe logged (REL-W-20).
 
+## SEC-A-03 — Keystore from first boot (Android device)
+
+Clean install → sign in (no VPN consent yet) → secret blob's first bytes
+are `KS1` (debug build / Device File Explorer; never print contents).
+Force-stop → relaunch via launcher *and* via QS tile → still signed in
+and able to connect. Legacy plaintext blobs re-encrypt on next save.
+
 ## PLT-W-07 — tray failure surfacing + FA tray (Windows VM)
 
 Unelevated, `tunMode=true`, window hidden to tray: tray Connect must show
