@@ -517,3 +517,11 @@ blocked-reconnect) — warm step must no longer serialise the normal path.
 
 1. Fresh VM install -> upgrade path -> check profile dirs: expect one active profile tree; if a legacy Roaming webview2 exists, startup log shows its size and freed cache bytes, legacy Default state intact.
 2. Measure with Get-ChildItem -Recurse before/after; disk cache bound 64 MiB via WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS.
+
+## RES-W-10 - Artifact sizes (release build)
+
+Measured 2026-12-22 on this host after a full tools/build-release.ps1 -AllowUnsigned run (ISCC compiles Todnet.iss clean; only the pre-existing HKCU/admin warning):
+- Todnet.exe: 9,669,632 bytes (9.22 MiB)
+- Todnet-1.3.17-windows-x64.zip: 4,810,840 bytes (4.59 MiB)
+- Todnet-1.3.17-setup.exe: 5,313,539 bytes (5.07 MiB)
+build-release.ps1 now prints Artifact sizes for all three on every run.

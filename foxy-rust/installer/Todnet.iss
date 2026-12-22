@@ -197,6 +197,7 @@ end;
 function InitializeSetup: Boolean;
 var
   InstalledVersion: String;
+  ErrorCode: Integer;
 begin
   Result := True;
   // PLT-W-16: warn before a silent downgrade overwrites a newer exe
@@ -205,7 +206,7 @@ begin
       'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupSetting("AppId")}_is1',
       'DisplayVersion', InstalledVersion) then
   begin
-    if CompareDottedVersion({#MyAppVersion}, InstalledVersion) < 0 then
+    if CompareDottedVersion('{#MyAppVersion}', InstalledVersion) < 0 then
     begin
       if MsgBox('A newer version of Todnet (' + InstalledVersion +
                 ') is already installed. This installer is version {#MyAppVersion}.' + #13#10 + #13#10 +
@@ -225,7 +226,7 @@ begin
               'Open the Microsoft WebView2 download page now?' + #13#10 +
               '(Install it, then run this installer again. If this computer is offline, copy the installer to a machine with network access.)',
               mbError, MB_YESNO) = IDYES then
-      ShellExec('open', 'https://developer.microsoft.com/microsoft-edge/webview2/', '', '', SW_SHOW, ewNoWait);
+      ShellExec('open', 'https://developer.microsoft.com/microsoft-edge/webview2/', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
     Result := False;
   end;
 end;

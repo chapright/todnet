@@ -157,4 +157,14 @@ $lines = foreach ($name in $ReleaseFiles) {
 # UTF-8 without a BOM: sha256sum -c must work on the first line too.
 [System.IO.File]::WriteAllLines($sumFile, $lines, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Wrote $sumFile" -ForegroundColor Green
+# RES-W-10: record artifact sizes so exe/zip/installer growth is auditable
+# in the release log instead of discovered by users' disks.
+Write-Host "Artifact sizes:" -ForegroundColor Cyan
+foreach ($name in $ReleaseFiles) {
+    $full = Join-Path $Dist $name
+    if (Test-Path $full) {
+        $len = (Get-Item $full).Length
+        Write-Host ("  {0}: {1} bytes ({2} MiB)" -f $name, $len, [math]::Round($len / 1MB, 2))
+    }
+}
 Write-Host "Done." -ForegroundColor Green
