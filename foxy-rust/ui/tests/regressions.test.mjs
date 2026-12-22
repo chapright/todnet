@@ -349,6 +349,23 @@ test('font-scale/locale changes do not recreate; WebView state survives (PLT-A-1
   assert.match(java, /restoredWebView && urlPort\(view\.getUrl\(\)\) == port/);
 });
 
+test('Android Private DNS mode is surfaced as a Settings hint (PLT-A-13)', () => {
+  const java = readFileSync(
+    resolve(uiRoot, '../apps/android/java/org/todnet/rust/MainActivity.java'),
+    'utf8',
+  );
+  assert.match(java, /public String privateDnsMode\(\)/);
+  assert.match(java, /"private_dns_mode"/);
+  assert.match(java, /return "strict"/);
+  assert.match(java, /Build\.VERSION\.SDK_INT < 28/);
+  const app = source('js/app.js');
+  assert.match(app, /privateDnsMode === 'strict'/);
+  assert.match(app, /privateDnsRow\.hidden = !isAndroid/);
+  const i18n = source('js/i18n.js');
+  assert.match(i18n, /'set\.privateDnsStrictSub'/);
+  assert.match(i18n, /'set\.privateDnsOppSub'/);
+});
+
 test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {
   const { endpoints } = await import('../js/api.js');
   // A coded error message must be replaced by its localised text; the

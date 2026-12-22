@@ -124,6 +124,35 @@ public class MainActivity extends Activity {
             });
         }
 
+        /** PLT-A-13: Android Private DNS (DoT) mode for the Settings hint:
+         *  "off" | "opportunistic" | "strict" | "unknown". Private DNS is
+         *  API 28+; the global setting is world-readable on stock builds
+         *  but OEMs vary, hence the unknown fallback. The mode is only
+         *  surfaced (documented in-app); the relay never special-cases 853. */
+        @JavascriptInterface
+        public String privateDnsMode() {
+            if (Build.VERSION.SDK_INT < 28) {
+                return "off";
+            }
+            try {
+                String mode = android.provider.Settings.Global.getString(
+                        getContentResolver(), "private_dns_mode");
+                if (mode == null || mode.equals("0")) {
+                    return "off";
+                }
+                if (mode.equals("1")) {
+                    return "opportunistic";
+                }
+                if (mode.equals("2")) {
+                    return "strict";
+                }
+                return "unknown";
+            } catch (Exception e) {
+                android.util.Log.w("Todnet", "could not read Private DNS mode", e);
+                return "unknown";
+            }
+        }
+
         @JavascriptInterface
         public void haptic() {
             runOnUiThread(() -> {

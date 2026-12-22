@@ -1579,6 +1579,21 @@ function buildSettingsView() {
     size: 'sm',
     onClick: () => { if (window.TodnetAndroid && window.TodnetAndroid.openBatterySettings) window.TodnetAndroid.openBatterySettings(); },
   }), el('div', { class: 'row-sub', text: t('set.batterySub') }));
+  // PLT-A-13: Android-only Private DNS (DoT) hint, shown only when the
+  // system setting is actually on. Strict mode's outcome is OEM-dependent
+  // (fail-closed vs fallback, resolver hostname resolution through the VPN
+  // DNS); this documents it in-app instead of special-casing port 853.
+  let privateDnsMode = 'unknown';
+  try {
+    if (window.TodnetAndroid && window.TodnetAndroid.privateDnsMode) {
+      privateDnsMode = String(window.TodnetAndroid.privateDnsMode() || 'unknown');
+    }
+  } catch { privateDnsMode = 'unknown'; }
+  const privateDnsSub = el('div', {
+    class: 'row-sub',
+    text: privateDnsMode === 'strict' ? t('set.privateDnsStrictSub') : t('set.privateDnsOppSub'),
+  });
+  const privateDnsRow = row(t('set.privateDns'), el('span', {}), privateDnsSub);
   // Bypass controls: desktop uses route pins / owner-PID matching; Android
   // uses pinned IPs (domains) and Builder package exclusion (apps) —
   // both apply at connect time (REL-A-08).
@@ -1628,6 +1643,7 @@ function buildSettingsView() {
       row(t('set.killSwitch'), killSwitch, el('div', { class: 'row-sub', text: t('set.killSwitchSub') })),
       row(t('set.directFallback'), directFallback, directSub),
       batteryRow,
+      privateDnsRow,
       el('div', { class: 'row-sep' }),
       sysProxyRow,
       startupRow,
@@ -1704,6 +1720,7 @@ function buildSettingsView() {
     pkgRow.hidden = !isAndroid;
     chooseAppsBtn.hidden = isAndroid;
     batteryRow.hidden = !isAndroid;
+    privateDnsRow.hidden = !isAndroid || (privateDnsMode !== 'strict' && privateDnsMode !== 'opportunistic');
     startup.setAttribute('aria-checked', String(!!cfg.launchAtStartup));
     minimized.setAttribute('aria-checked', String(!!cfg.startMinimized));
 

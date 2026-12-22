@@ -474,3 +474,8 @@ blocked-reconnect) — warm step must no longer serialise the normal path.
 
 1. Connect, then change system font size and app locale/RTL in Settings: tunnel stays up, UI does not reload (configChanges absorbs), text reflows.
 2. Force-stop relaunch + recreate (rotate is already handled): scroll position/history restored when the loopback server port is unchanged; fresh load otherwise.
+
+## PLT-A-13 - Private DNS strict/opportunistic on device (Android)
+
+1. Settings -> Network -> Private DNS = provider hostname (strict); connect tunnel; browse + DNS-leak test; note whether queries exit via provider, via Todnet DoH relay, or fail. Repeat with Private DNS off. Record result here before considering any 853 handling.
+2. Settings screen should show the Private DNS hint row only when the mode is on.
