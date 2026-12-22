@@ -181,6 +181,11 @@ pub struct AppState {
     /// the same snapshot silently clobbered each other's fields, and a
     /// rollback could restore a stale snapshot over a concurrent save.
     pub settings_lock: tokio::sync::Mutex<()>,
+    /// CQ-W-04: serializes account mutations that persist to disk. Held across
+    /// mutation -> snapshot -> blocking write so an older snapshot can never
+    /// overwrite a newer one, while `inner` is released before the disk flush
+    /// so `/api/state` readers never wait behind it.
+    pub accounts_lock: tokio::sync::Mutex<()>,
     /// Lightweight diagnostics counters for the rate-limited /api/metrics.
     pub metric_location_refresh: std::sync::atomic::AtomicU64,
     pub metric_probe_batches: std::sync::atomic::AtomicU64,
@@ -348,6 +353,7 @@ pub fn new_state(
         refresh_lock: tokio::sync::Mutex::new(()),
         probe_lock: tokio::sync::Mutex::new(()),
         settings_lock: tokio::sync::Mutex::new(()),
+        accounts_lock: tokio::sync::Mutex::new(()),
         metric_location_refresh: std::sync::atomic::AtomicU64::new(0),
         metric_probe_batches: std::sync::atomic::AtomicU64::new(0),
         metric_hook_timeouts: std::sync::atomic::AtomicU64::new(0),
@@ -494,6 +500,41 @@ fn account_save_err(what: &str, e: &anyhow::Error) -> Response {
     )
 }
 
+#[cfg(test)]
+type AccountsSaveHook = Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>;
+
+#[cfg(test)]
+static ACCOUNTS_SAVE_HOOK: Mutex<Option<AccountsSaveHook>> = Mutex::new(None);
+
+/// CQ-W-04: persist the *current* account store without holding `inner`
+/// across the synchronous file/secret writes and without blocking a Tokio
+/// worker. Callers must hold `accounts_lock`; re-snapshotting under that lock
+/// ensures a stale copy can never overwrite a concurrent update (e.g. the
+/// quota sync from `/api/state`).
+async fn persist_accounts(s: &AppState) -> anyhow::Result<()> {
+    let snapshot = { s.inner.lock().accounts.clone() };
+    #[cfg(test)]
+    let hook = ACCOUNTS_SAVE_HOOK.lock().clone();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            return hook();
+        }
+        snapshot.save()
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("account save task failed: {e}"))?
+}
+
+/// CQ-W-04: settings POSTs are already serialized by `settings_lock`; keep the
+/// write itself off the Tokio worker pool so an AV-scanned disk flush cannot
+/// stall other `/api/*` handlers.
+async fn persist_settings(store: Arc<Store>, next: Settings) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || store.save(next))
+        .await
+        .map_err(|e| anyhow::anyhow!("settings save task failed: {e}"))?
+}
+
 /// Record the control-plane boundary: method, path, status and latency.
 /// Request bodies and query strings are deliberately excluded because they
 /// can contain credentials or account identifiers.
@@ -579,17 +620,20 @@ async fn handle_state(
 ) -> Response {
     let status = s.engine.status();
     let settings = s.settings.get();
-    let (user, accounts_view, quota_snapshot) = {
+    let (user, accounts_view, quota_changed) = {
         let mut inner = s.inner.lock();
         // Keep the saved account in step with the pass the tunnel is using,
         // so the sidebar card, the account switcher and the Home tile all
         // show the same remaining allowance.
-        let snapshot = note_live_quota(&s, &mut inner, &status);
+        let changed = note_live_quota(&s, &mut inner, &status);
         let views = account_views(&inner.accounts, &status);
-        (inner.user.clone(), views, snapshot)
+        (inner.user.clone(), views, changed)
     };
-    if let Some(snapshot) = quota_snapshot {
-        if let Err(e) = snapshot.save() {
+    if quota_changed {
+        // CQ-W-04: serialize with other account saves and write on the
+        // blocking pool from a fresh snapshot (see persist_accounts).
+        let _accounts_guard = s.accounts_lock.lock().await;
+        if let Err(e) = persist_accounts(&s).await {
             tod_core::log::warn_at(
                 tod_core::log::Layer::Application,
                 format!("saving the observed allowance failed: {e}"),
@@ -638,31 +682,31 @@ async fn handle_state(
 /// carried (Guardian's per-pass remaining never moves), reconciled downward
 /// whenever Guardian reports less; the saved copy keeps the estimate honest
 /// after a disconnect and seeds the next session's anchor.
-/// Returns a snapshot to persist when the live quota changed. The caller
-/// saves it *after* dropping the state lock: `save()` does synchronous file
-/// IO (accounts JSON + per-account secret files) and must not run under
-/// `s.inner` on the 1 Hz `/api/state` poll path.
-fn note_live_quota(s: &AppState, inner: &mut ServerInner, status: &Status) -> Option<AccountStore> {
+/// Returns true when the live quota changed and the store should be
+/// persisted. The caller saves it *after* dropping the state lock: `save()`
+/// does synchronous file IO (accounts JSON + per-account secret files) and
+/// must not run under `s.inner` on the 1 Hz `/api/state` poll path (CQ-W-04).
+fn note_live_quota(s: &AppState, inner: &mut ServerInner, status: &Status) -> bool {
     if status.state != tod_core::ConnState::Connected {
-        return None;
+        return false;
     }
     let (Some(left), Some(max)) = (status.quota_left, status.quota_max) else {
-        return None;
+        return false;
     };
     if max <= 0 {
-        return None;
+        return false;
     }
     {
         let saved = s.quota_saved.lock();
         if saved.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60)) {
-            return None;
+            return false;
         }
     }
     let active = inner.accounts.active.clone();
     let changed = {
         let Some(account) = inner.accounts.find_mut(&active) else {
             // No account to update: do not consume the 60 s window.
-            return None;
+            return false;
         };
         if account.quota_left == left && account.quota_max == max {
             false
@@ -675,10 +719,8 @@ fn note_live_quota(s: &AppState, inner: &mut ServerInner, status: &Status) -> Op
     };
     if changed {
         *s.quota_saved.lock() = Some(std::time::Instant::now());
-        Some(inner.accounts.clone())
-    } else {
-        None
     }
+    changed
 }
 
 /// Build the account views the interface receives.
@@ -1012,7 +1054,6 @@ async fn finalize_login(
     } else {
         email.to_string()
     };
-    let mut inner = s.inner.lock();
     let now = Utc::now().to_rfc3339();
     let mut account = Account {
         email: email_resolved.clone(),
@@ -1033,37 +1074,44 @@ async fn finalize_login(
             email: Some(email_resolved.clone()),
         },
     };
-    // Preserve previously observed quota on re-login.
-    if let Some(existing) = inner.accounts.find_mut(&email_resolved) {
-        account.quota_left = existing.quota_left;
-        account.quota_max = existing.quota_max;
-        account.quota_at = existing.quota_at.clone();
-        account.subscribed = existing.subscribed;
-        account.max_bytes = existing.max_bytes;
-        account.uid = existing.uid;
-        account.added_at = existing.added_at.clone();
+    // CQ-W-04: serialize with other account saves, release `inner` before
+    // the blocking write, and keep the live identity coherent while saving.
+    let _accounts_guard = s.accounts_lock.lock().await;
+    {
+        let mut inner = s.inner.lock();
+        // Preserve previously observed quota on re-login.
+        if let Some(existing) = inner.accounts.find_mut(&email_resolved) {
+            account.quota_left = existing.quota_left;
+            account.quota_max = existing.quota_max;
+            account.quota_at = existing.quota_at.clone();
+            account.subscribed = existing.subscribed;
+            account.max_bytes = existing.max_bytes;
+            account.uid = existing.uid;
+            account.added_at = existing.added_at.clone();
+        }
+        inner.accounts.active = email_resolved.clone();
+        inner.accounts.signed_out = false;
+        inner.accounts.upsert(account.clone());
+        inner.auth = Some(auth_from_account(&account));
+        inner.email = email_resolved.clone();
+        inner.user = user_from_account(&account);
+        // This sign-in supersedes any older pending attempt still in flight.
+        inner.login_generation += 1;
     }
-    inner.accounts.active = email_resolved.clone();
-    inner.accounts.signed_out = false;
-    inner.accounts.upsert(account.clone());
     // CQ-W-01: do not report a successful sign-in whose tokens could not
     // be persisted — the next launch would silently sign the user out
     // with the (already rotated) saved refresh token dead.
-    if let Err(e) = inner.accounts.save() {
+    if let Err(e) = persist_accounts(s).await {
         return account_save_err("your sign-in", &e);
     }
-    inner.auth = Some(auth_from_account(&account));
-    inner.email = email_resolved.clone();
-    inner.user = user_from_account(&account);
-    // This sign-in supersedes any older pending attempt still in flight.
-    inner.login_generation += 1;
-    drop(inner);
+    drop(_accounts_guard);
     // Refresh entitlement + locations in background.
     let st = s.clone();
     let access_token = tok.access_token.clone();
     let email_resolved = email_resolved.clone();
     tokio::spawn(async move {
         if let Ok(ent) = guardian::fetch_entitlement(&access_token).await {
+            let _accounts_guard = st.accounts_lock.lock().await;
             {
                 let mut inner = st.inner.lock();
                 // Only stamp the live user view if this account is still
@@ -1079,7 +1127,12 @@ async fn finalize_login(
                     acc.uid = ent.uid;
                     acc.max_bytes = ent.max_bytes.parse().unwrap_or(0);
                 }
-                let _ = inner.accounts.save();
+            }
+            if let Err(e) = persist_accounts(&st).await {
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Application,
+                    format!("could not save entitlement refresh for {email_resolved}: {e}"),
+                );
             }
         }
         let _ = refresh_locations(&st, false).await;
@@ -1136,11 +1189,14 @@ fn logout_inner(inner: &mut ServerInner) {
 
 async fn handle_logout(State(s): State<Arc<AppState>>) -> Response {
     let _ = s.engine.disconnect().await;
-    let mut inner = s.inner.lock();
-    logout_inner(&mut inner);
+    let _accounts_guard = s.accounts_lock.lock().await;
+    {
+        let mut inner = s.inner.lock();
+        logout_inner(&mut inner);
+    }
     // A sign-out that could not be persisted must not report success: the
     // next launch would sign the account straight back in.
-    if let Err(e) = inner.accounts.save() {
+    if let Err(e) = persist_accounts(&s).await {
         return api_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("could not save the sign-out: {e}"),
@@ -1160,7 +1216,8 @@ async fn handle_switch_account(
     Json(req): Json<EmailReq>,
 ) -> Response {
     let email = req.email.trim().to_string();
-    {
+    let _accounts_guard = s.accounts_lock.lock().await;
+    let switched = {
         let mut inner = s.inner.lock();
         if inner.accounts.find_mut(&email).is_none() {
             return api_err(StatusCode::NOT_FOUND, "account not found");
@@ -1176,11 +1233,17 @@ async fn handle_switch_account(
             if let Some(m) = inner.accounts.find_mut(&email) {
                 m.last_used = Some(Utc::now().to_rfc3339());
             }
-            if let Err(e) = inner.accounts.save() {
-                return account_save_err("the account switch", &e);
-            }
+            true
+        } else {
+            false
+        }
+    };
+    if switched {
+        if let Err(e) = persist_accounts(&s).await {
+            return account_save_err("the account switch", &e);
         }
     }
+    drop(_accounts_guard);
     let _ = s.engine.disconnect().await;
     api_json(serde_json::json!({ "ok": true }))
 }
@@ -1191,22 +1254,23 @@ async fn handle_remove_account(
     Json(req): Json<EmailReq>,
 ) -> Response {
     let email = req.email.trim().to_string();
+    let _accounts_guard = s.accounts_lock.lock().await;
     // Keep the non-Send parking_lot guard strictly inside this block so the
     // async disconnect below can be Send (axum requires Send handlers).
     let was_active = {
         let mut inner = s.inner.lock();
-        let was_active = remove_account_inner(&mut inner, &email);
-        // Persist before deleting the encrypted secret: if the save fails
-        // (disk full, AV lock) the account and its secret must both survive
-        // so the next load cannot strand a ghost profile with no tokens.
-        if let Err(e) = inner.accounts.save() {
-            return api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("could not save the account removal: {e}"),
-            );
-        }
-        was_active
+        remove_account_inner(&mut inner, &email)
     };
+    // Persist before deleting the encrypted secret: if the save fails
+    // (disk full, AV lock) the account and its secret must both survive
+    // so the next load cannot strand a ghost profile with no tokens.
+    if let Err(e) = persist_accounts(&s).await {
+        return api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not save the account removal: {e}"),
+        );
+    }
+    drop(_accounts_guard);
     tod_core::accounts::AccountStore::forget_secret(&email);
     // Removing the signed-in account must tear down the tunnel, just like
     // switching accounts does; otherwise the deleted account's pass keeps
@@ -1238,13 +1302,30 @@ async fn handle_check_accounts(State(s): State<Arc<AppState>>) -> Response {
         };
         if let Some(tok) = token {
             if let Ok(ent) = guardian::fetch_entitlement(&tok).await {
-                let mut inner = s.inner.lock();
-                if let Some(a) = inner.accounts.find_mut(&acc.email) {
-                    a.subscribed = ent.subscribed;
-                    a.uid = ent.uid;
-                    a.max_bytes = ent.max_bytes.parse().unwrap_or(0);
+                let _accounts_guard = s.accounts_lock.lock().await;
+                let changed = {
+                    let mut inner = s.inner.lock();
+                    match inner.accounts.find_mut(&acc.email) {
+                        Some(a) => {
+                            a.subscribed = ent.subscribed;
+                            a.uid = ent.uid;
+                            a.max_bytes = ent.max_bytes.parse().unwrap_or(0);
+                            true
+                        }
+                        None => false,
+                    }
+                };
+                if changed {
+                    if let Err(e) = persist_accounts(&s).await {
+                        tod_core::log::warn_at(
+                            tod_core::log::Layer::Application,
+                            format!(
+                                "could not save refreshed entitlement for {}: {e}",
+                                acc.email
+                            ),
+                        );
+                    }
                 }
-                let _ = inner.accounts.save();
             }
         }
     }
@@ -1760,7 +1841,7 @@ async fn handle_settings_post(
 
     // Persist first: changing the registry before the file write succeeds
     // used to leave autostart on while the UI reported the change failed.
-    if let Err(e) = s.settings.save(next.clone()) {
+    if let Err(e) = persist_settings(s.settings.clone(), next.clone()).await {
         if file_changed {
             let path = tod_core::appdir::path("app.log");
             let _ = tod_core::log::set_file_logging(
@@ -1788,7 +1869,7 @@ async fn handle_settings_post(
                 tod_core::log::Layer::Platform,
                 format!("could not apply launch-at-startup={enabled}: {e}; rolling back"),
             );
-            let _ = s.settings.save(previous.clone());
+            let _ = persist_settings(s.settings.clone(), previous.clone()).await;
             if file_changed {
                 let path = tod_core::appdir::path("app.log");
                 let _ = tod_core::log::set_file_logging(
@@ -2708,28 +2789,31 @@ where
     let refresh_token = auth.refresh_token.clone();
     match refresh(refresh_token).await {
         Ok(tok) => {
-            let mut inner = s.inner.lock();
+            let _accounts_guard = s.accounts_lock.lock().await;
             // The account may have been removed (or signed out and the
             // store replaced) while the refresh was in flight. Returning
             // the pre-refresh auth here would hand the caller expired
             // credentials for an account that no longer exists.
-            let acc = inner.accounts.find_mut(&email)?;
-            tod_core::accounts::apply_token_fields(
-                acc,
-                &tok.access_token,
-                &tok.refresh_token,
-                &tok.scope,
-                tok.expires_in,
-            );
-            auth = auth_from_account(acc);
-            if inner.email.eq_ignore_ascii_case(&email) {
-                inner.auth = Some(auth.clone());
+            {
+                let mut inner = s.inner.lock();
+                let acc = inner.accounts.find_mut(&email)?;
+                tod_core::accounts::apply_token_fields(
+                    acc,
+                    &tok.access_token,
+                    &tok.refresh_token,
+                    &tok.scope,
+                    tok.expires_in,
+                );
+                auth = auth_from_account(acc);
+                if inner.email.eq_ignore_ascii_case(&email) {
+                    inner.auth = Some(auth.clone());
+                }
             }
             // CQ-W-01: the refresh token has already rotated server-side;
             // losing this save means the next launch cannot sign in. Keep
             // the (working) in-memory session, but surface the failure in
             // the log and the engine status instead of discarding it.
-            if let Err(e) = inner.accounts.save() {
+            if let Err(e) = persist_accounts(s).await {
                 tod_core::log::error_at(
                     tod_core::log::Layer::Security,
                     format!(
@@ -2958,6 +3042,7 @@ mod tests {
             refresh_lock: tokio::sync::Mutex::new(()),
             probe_lock: tokio::sync::Mutex::new(()),
             settings_lock: tokio::sync::Mutex::new(()),
+            accounts_lock: tokio::sync::Mutex::new(()),
             metric_location_refresh: std::sync::atomic::AtomicU64::new(0),
             metric_probe_batches: std::sync::atomic::AtomicU64::new(0),
             metric_hook_timeouts: std::sync::atomic::AtomicU64::new(0),
@@ -3039,6 +3124,89 @@ mod tests {
         apply_patch(&mut settings, &patch);
         assert_eq!(settings.socks_port, 1080);
         assert_eq!(settings.http_port, 8080);
+    }
+
+    #[tokio::test]
+    async fn state_poll_does_not_wait_for_slow_account_save() {
+        // CQ-W-04: while a slow accounts.json/DPAPI save is blocked, the
+        // 1 Hz `/api/state` poll must still acquire the state lock and answer.
+        let state = test_state(HostHooks::default());
+        let email = "slow-save@example.invalid";
+        {
+            let mut inner = state.inner.lock();
+            inner
+                .accounts
+                .accounts
+                .push(stored_account(email, 5, 100));
+            inner.accounts.active = email.to_string();
+        }
+        let gate = std::sync::Arc::new((
+            std::sync::Mutex::new(false),
+            std::sync::Condvar::new(),
+        ));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = std::sync::Mutex::new(Some(started_tx));
+        let gate_for_hook = gate.clone();
+        *ACCOUNTS_SAVE_HOOK.lock() = Some(std::sync::Arc::new(move || {
+            if let Some(tx) = started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let (lock, cv) = &*gate_for_hook;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv.wait(released).unwrap();
+            }
+            Ok(())
+        }));
+
+        let handler_state = state.clone();
+        let handler = tokio::spawn(async move {
+            handle_switch_account(
+                State(handler_state),
+                Json(EmailReq {
+                    email: "slow-save@example.invalid".to_string(),
+                }),
+            )
+            .await
+        });
+
+        let started = tokio::time::timeout(std::time::Duration::from_secs(5), started_rx)
+            .await
+            .is_ok();
+        let state_resp = if started {
+            let app = router(state.clone());
+            Some(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    app.oneshot(
+                        Request::builder()
+                            .uri("/api/state")
+                            .header(API_TOKEN_HEADER, "test-token")
+                            .body(Body::empty())
+                            .unwrap(),
+                    ),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+
+        // Release the blocked save before asserting so cleanup always runs.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        *ACCOUNTS_SAVE_HOOK.lock() = None;
+        let switched = handler.await.unwrap();
+
+        assert!(started, "account save never started");
+        assert_eq!(switched.status(), StatusCode::OK);
+        let state_resp = state_resp
+            .expect("started")
+            .expect("state poll timed out while account save was blocked");
+        assert_eq!(state_resp.unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]
