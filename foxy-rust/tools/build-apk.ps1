@@ -34,25 +34,48 @@ if (-not $KeyPass) { $KeyPass = $StorePass }
 $Root = Split-Path -Parent $PSScriptRoot | Join-Path -ChildPath "." | Resolve-Path
 Set-Location $Root
 
-# One source of truth, matching build-release.ps1.
+# One source of truth, matching build-release.ps1. Read the version only
+# from the [workspace.package] table (CQ-A-11e): a bare first-match regex
+# silently picks a dependency's version if the manifest ever reorders.
 $Cargo = Get-Content (Join-Path $Root "Cargo.toml") -Raw
-if (-not ($Cargo -match '(?m)^version\s*=\s*"([^"]+)"')) {
-    throw "Could not read the workspace version from Cargo.toml"
+$ManifestVersion = $null
+$InWorkspacePackage = $false
+foreach ($Line in ($Cargo -split "`r?`n")) {
+    if ($Line -match '^\s*\[(.+)\]\s*$') {
+        $InWorkspacePackage = ($Matches[1].Trim() -eq 'workspace.package')
+        continue
+    }
+    if ($InWorkspacePackage -and -not $ManifestVersion -and
+        $Line -match '^\s*version\s*=\s*"([^"]+)"') {
+        $ManifestVersion = $Matches[1]
+    }
 }
-$ManifestVersion = $Matches[1]
+if (-not $ManifestVersion) {
+    throw "Could not read the workspace version from Cargo.toml [workspace.package]"
+}
 if (-not $Version) { $Version = $ManifestVersion }
 if ($Version -ne $ManifestVersion) {
     throw "-Version $Version differs from Cargo.toml version $ManifestVersion. Update the manifest first."
 }
+# CQ-A-11a: exactly three numeric parts, or throw. The old Get-Part mapped
+# any non-numeric/missing part to 0, so 1.3.17-beta.1 derived versionCode
+# 10300 — colliding with 1.3.0 and downgrading vs 1.3.17 (Android refuses).
 $Parts = $Version.Split('.')
-function Get-Part([int]$Index) {
-    if ($Index -lt $Parts.Count -and $Parts[$Index] -match '^\d+$') { [int]$Parts[$Index] } else { 0 }
+if ($Parts.Count -ne 3) {
+    throw "version must be exactly major.minor.patch (three numeric parts); got '$Version'"
 }
+foreach ($Part in $Parts) {
+    if ($Part -notmatch '^\d+$') {
+        throw "version parts must be numeric for versionCode derivation; got '$Version'"
+    }
+}
+$Major = [long]$Parts[0]; $Minor = [long]$Parts[1]; $Patch = [long]$Parts[2]
 # 1.0.0 -> 10000, 1.2.7 -> 10207. Monotonic across minor/major bumps
 # (the old *1000/*10 form collided at 1.2.10 vs 1.3.0 and went backwards
 # at 1.10.0, which Android refuses as a downgrade).
-if ((Get-Part 1) -gt 99 -or (Get-Part 2) -gt 99) { throw "version parts must be <= 99 for versionCode derivation" }
-$VersionCode = (Get-Part 0) * 10000 + (Get-Part 1) * 100 + (Get-Part 2)
+if ($Minor -gt 99 -or $Patch -gt 99) { throw "version minor/patch parts must be <= 99 for versionCode derivation" }
+if ($Major -gt 210000) { throw "version major part too large for versionCode (aapt2 limit 2100000000)" }
+$VersionCode = [int]($Major * 10000 + $Minor * 100 + $Patch)
 
 $TargetConfig = @{
     "arm64-v8a"   = @{ Target = "aarch64-linux-android"; Clang = "aarch64-linux-android" }
@@ -63,10 +86,17 @@ if (-not $TargetConfig.ContainsKey($Abi)) { throw "unknown ABI $Abi" }
 $Target = $TargetConfig[$Abi].Target
 $ClangPrefix = $TargetConfig[$Abi].Clang
 
+function Sort-ByVersionDesc($Items) {
+    # CQ-A-11d: lexical sort puts "9.x" above "27.x"; sort dir names as
+    # [version] instead (non-version names sort as 0.0).
+    $Items | Sort-Object -Descending -Property {
+        try { [version]$_.Name } catch { [version]'0.0' }
+    }
+}
 $NdkCandidates = Get-ChildItem (Join-Path $env:ANDROID_HOME "ndk") -Directory -ErrorAction SilentlyContinue
-$Ndk = $NdkCandidates | Where-Object {
+$Ndk = Sort-ByVersionDesc ($NdkCandidates | Where-Object {
     Test-Path (Join-Path $_.FullName "toolchains\llvm\prebuilt\windows-x86_64\bin")
-} | Sort-Object Name -Descending | Select-Object -First 1
+}) | Select-Object -First 1
 if (-not $Ndk) { throw "No usable NDK found under $env:ANDROID_HOME\ndk" }
 $NdkHome = $Ndk.FullName
 
@@ -104,14 +134,17 @@ $SoSrc = Join-Path $Root "target\$Target\release\libtodnet_android.so"
 if (-not (Test-Path $SoSrc)) { throw "Missing $SoSrc" }
 
 $ReadElf = Join-Path $Toolchain "llvm-readelf.exe"
-if (Test-Path $ReadElf) {
-    $LoadLines = & $ReadElf -l $SoSrc | Select-String "^\s*LOAD\s"
-    foreach ($line in $LoadLines) {
-        if ($line.Line -match "0x([0-9a-fA-F]+)\s*$") {
-            $align = [Convert]::ToInt64($Matches[1], 16)
-            if ($align -lt 0x4000) {
-                throw "libtodnet_android.so has LOAD alignment 0x$($align.ToString('x')) < 0x4000 (not 16 KB page compatible)"
-            }
+if (-not (Test-Path $ReadElf)) {
+    # CQ-A-11b: never skip the 16 KB check silently — without readelf the
+    # guarantee would rest on zipalign alone.
+    throw "llvm-readelf.exe not found in $Toolchain; cannot verify 16 KB LOAD alignment"
+}
+$LoadLines = & $ReadElf -l $SoSrc | Select-String "^\s*LOAD\s"
+foreach ($line in $LoadLines) {
+    if ($line.Line -match "0x([0-9a-fA-F]+)\s*$") {
+        $align = [Convert]::ToInt64($Matches[1], 16)
+        if ($align -lt 0x4000) {
+            throw "libtodnet_android.so has LOAD alignment 0x$($align.ToString('x')) < 0x4000 (not 16 KB page compatible)"
         }
     }
 }
@@ -119,9 +152,8 @@ if (Test-Path $ReadElf) {
 $Dist = Join-Path $Root "dist"
 New-Item -ItemType Directory -Force -Path $Dist | Out-Null
 
-$BuildTools = Get-ChildItem (Join-Path $env:ANDROID_HOME "build-tools") -Directory -ErrorAction SilentlyContinue |
-    Where-Object { Test-Path (Join-Path $_.FullName "aapt2.exe") } |
-    Sort-Object Name -Descending | Select-Object -First 1
+$BuildTools = Sort-ByVersionDesc (Get-ChildItem (Join-Path $env:ANDROID_HOME "build-tools") -Directory -ErrorAction SilentlyContinue |
+    Where-Object { Test-Path (Join-Path $_.FullName "aapt2.exe") }) | Select-Object -First 1
 if (-not $BuildTools) { throw "No usable build-tools (aapt2.exe) under $env:ANDROID_HOME\build-tools" }
 $BT = $BuildTools.FullName
 $aapt2 = Join-Path $BT "aapt2.exe"
@@ -202,11 +234,12 @@ $ErrorActionPreference = "Continue"
 $ZipAlignHelp = (& $zipalign 2>&1 | Out-String)
 $ErrorActionPreference = $PrevEAP
 $UseP16 = $ZipAlignHelp -cmatch "\s-P\b"
-if ($UseP16) {
-    & $zipalign -P 16 -f 4 $Unsigned $Aligned
-} else {
-    & $zipalign -p -f 4 $Unsigned $Aligned
+if (-not $UseP16) {
+    # CQ-A-11c: falling back to -p (4 KB) would silently produce an APK
+    # that cannot load on 16 KB-page devices — the point of this build.
+    throw "zipalign in $BT lacks -P (16 KB page alignment); update Android build-tools instead of shipping a 4 KB-aligned APK"
 }
+& $zipalign -P 16 -f 4 $Unsigned $Aligned
 if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
 
 Write-Host "Signing with the release keystore..." -ForegroundColor Cyan
@@ -230,11 +263,7 @@ if (Test-Path "$Aligned.idsig") { Remove-Item "$Aligned.idsig" -Force }
 Write-Host "Verifying the APK..." -ForegroundColor Cyan
 & $apksigner verify --verbose $Apk
 if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed" }
-if ($UseP16) {
-    & $zipalign -c -P 16 4 $Apk
-} else {
-    & $zipalign -c -p 4 $Apk
-}
+& $zipalign -c -P 16 4 $Apk
 if ($LASTEXITCODE -ne 0) { throw "zipalign verification failed" }
 
 Remove-Item $Aligned -Force

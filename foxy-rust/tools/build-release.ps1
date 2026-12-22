@@ -25,10 +25,23 @@ Set-Location $Root
 # One source of truth: the workspace manifest. An explicit -Version that
 # disagrees with the binary's CARGO_PKG_VERSION is a release bug, not a rename.
 $Cargo = Get-Content (Join-Path $Root "Cargo.toml") -Raw
-if (-not ($Cargo -match '(?m)^version\s*=\s*"([^"]+)"')) {
-    throw "Could not read the workspace version from Cargo.toml"
+# CQ-A-11e/CQ-W-13: read the version only from [workspace.package], not the
+# first `version =` anywhere in the manifest.
+$ManifestVersion = $null
+$InWorkspacePackage = $false
+foreach ($Line in ($Cargo -split "`r?`n")) {
+    if ($Line -match '^\s*\[(.+)\]\s*$') {
+        $InWorkspacePackage = ($Matches[1].Trim() -eq 'workspace.package')
+        continue
+    }
+    if ($InWorkspacePackage -and -not $ManifestVersion -and
+        $Line -match '^\s*version\s*=\s*"([^"]+)"') {
+        $ManifestVersion = $Matches[1]
+    }
 }
-$ManifestVersion = $Matches[1]
+if (-not $ManifestVersion) {
+    throw "Could not read the workspace version from Cargo.toml [workspace.package]"
+}
 if (-not $Version) { $Version = $ManifestVersion }
 if ($Version -ne $ManifestVersion) {
     throw "-Version $Version differs from Cargo.toml version $ManifestVersion. Update the manifest first."
