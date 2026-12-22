@@ -540,6 +540,8 @@ body.no-rounded { box-shadow: inset 0 0 0 1px var(--border-strong); }
 .cta.is-primary:hover:not(:disabled) { background: var(--accent-hover); }
 .cta.is-secondary { background: var(--surface-2); color: var(--text); border: 1px solid var(--border-strong); }
 .cta.is-secondary:hover:not(:disabled) { background: var(--surface-hover); }
+/* UX-W-04: a connect stuck past ~10 s emphasises its Cancel escape hatch. */
+.cta.is-urgent { border-color: var(--danger); color: var(--danger); }
 .cta.is-ok { background: var(--surface-2); color: var(--text); border: 1px solid var(--border-strong); }
 .cta.is-ok:hover:not(:disabled) { border-color: var(--danger); color: var(--danger); }
 

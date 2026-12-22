@@ -152,6 +152,14 @@ password, timeout. Toasts/notices must be Persian (no raw English engine
 strings). Engineering choice recorded: additive boundary codes instead of
 a wholesale typed-ConnectError refactor (old strings remain in logs).
 
+## UX-W-04 — connecting phase/elapsed
+
+Blackhole-resolver VM: connect — user sees phase text advancing
+(Resolving→Authorizing→Contacting edge→Starting tunnel), elapsed mm:ss
+counting, "Still trying" + emphasised Cancel after ~10 s, named failure —
+never a bare 120 s hang. Kill the edge mid-session: badge reads
+"Reconnecting…" (not a fresh Connect).
+
 ## REL-W-05 — kill switch must fail closed (proxy mode)
 
 1. Windows VM: make the Internet Settings registry key read-only for the

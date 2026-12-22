@@ -383,13 +383,15 @@ async function refreshState() {
     const verifying = s === 'connected' && !!st.verifying;
     const exitErr = s === 'connected' && typeof st.exitError === 'string' && !!st.exitError.trim();
     const connErr = s === 'connected' && typeof st.error === 'string' && !!st.error.trim();
-    const annKey = `${s}:${blocked}:${verifying}:${exitErr}:${connErr}`;
+    const reconnecting = s === 'connecting' && !!st.reconnecting;
+    const annKey = `${s}:${blocked}:${verifying}:${exitErr}:${connErr}:${reconnecting}`;
     if (annKey !== lastAnnounced) {
       lastAnnounced = annKey;
       const lr = document.getElementById('liveRegion');
       if (lr && prevStatus !== undefined) {
         if (blocked) lr.textContent = t('state.blocked');
         else if (verifying) lr.textContent = t('state.verifying');
+        else if (reconnecting) lr.textContent = t('state.reconnecting');
         else if (exitErr || connErr) lr.textContent = t('state.degraded');
         else lr.textContent = t(`state.${s}`);
       }
@@ -1048,15 +1050,32 @@ function buildVpnView() {
     const loc = st.location || preferredLocation(cfg, state.locations);
     const locTitle = loc ? (countryName(loc.countryCode) || loc.countryName || loc.countryCode) : t('loc.auto');
 
+    // UX-W-04: elapsed connecting time drives the timer (instead of a
+    // blank clock), the escalating hint, and the emphasised Cancel.
+    const connectingElapsedMs = s === 'connecting' && st.connectingSince
+      ? Math.max(0, Date.now() - new Date(st.connectingSince).getTime())
+      : 0;
     const stateLabel = st.blocked
       ? t('state.blocked')
-      : (verifying ? t('state.verifying') : (degraded ? t('state.degraded') : t(`state.${s}`)));
+      : (verifying ? t('state.verifying')
+        : (s === 'connecting' && st.reconnecting ? t('state.reconnecting')
+          : (degraded ? t('state.degraded') : t(`state.${s}`))));
     setText(badgeText, stateLabel);
     setText(titleEl, stateLabel);
-    setText(timerEl, connected && st.connectedAt ? formatDuration(Date.now() - new Date(st.connectedAt).getTime()) : '');
+    setText(timerEl, connected && st.connectedAt
+      ? formatDuration(Date.now() - new Date(st.connectedAt).getTime())
+      : (connectingElapsedMs ? formatDuration(connectingElapsedMs) : ''));
 
     let hint = t('hint.disconnected');
-    if (s === 'connecting') hint = t('hint.connecting', { country: locTitle });
+    if (s === 'connecting') {
+      hint = st.reconnecting
+        ? t('loc.reconnecting', { country: locTitle })
+        : t('hint.connecting', { country: locTitle });
+      const phaseKey = st.phase ? `hint.phase.${st.phase}` : '';
+      const phaseText = phaseKey ? t(phaseKey) : '';
+      if (phaseText && phaseText !== phaseKey) hint += ` · ${phaseText}`;
+      if (connectingElapsedMs > 10000) hint += ` · ${t('hint.stillTrying')}`;
+    }
     else if (connected) {
       hint = st.verifying
         ? t('hint.verifying')
@@ -1089,7 +1108,7 @@ function buildVpnView() {
     // CTA button
     if (s === 'connecting') {
       ctaBtn.textContent = cancelling ? t('cta.cancelling') : t('cta.cancel');
-      ctaBtn.className = 'cta is-secondary';
+      ctaBtn.className = 'cta is-secondary' + (connectingElapsedMs > 10000 ? ' is-urgent' : '');
       ctaBtn.disabled = cancelling;
       ctaBtn.onclick = doCancel;
     } else if (connected) {

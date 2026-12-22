@@ -997,6 +997,13 @@ impl Engine {
         self.update_status(|st| st.kill_switch = Some(on));
     }
 
+    /// UX-W-04: publish the current connect phase (generation-guarded).
+    fn set_phase(&self, gen: u64, phase: &str) {
+        self.update_status_if_gen(gen, |st| {
+            st.phase = Some(phase.to_string());
+        });
+    }
+
     /// The kill-switch value teardown decisions must honour right now:
     /// the live preference when pushed, else the connect-time snapshot.
     fn effective_kill_switch(&self) -> bool {
@@ -1190,6 +1197,8 @@ impl Engine {
                 state: ConnState::Connecting,
                 verifying: cfg.verify_exit,
                 blocked: was_blocked,
+                phase: Some("resolving".to_string()),
+                connecting_since: Some(chrono::Utc::now().to_rfc3339()),
                 ..Default::default()
             };
             (gen, was_blocked)
@@ -1267,6 +1276,9 @@ impl Engine {
                         st.state = ConnState::Error;
                         st.error = Some(e.clone());
                         st.blocked = still_blocked;
+                        st.phase = None;
+                        st.reconnecting = false;
+                        st.connecting_since = None;
                     });
                     self.teardown_listeners().await;
                 }
@@ -1475,6 +1487,7 @@ impl Engine {
         // Proxy pass (Guardian), with activate retry on token-invalid. The
         // request is dropped immediately when the user cancels instead of
         // continuing in the background and publishing a late session.
+        self.set_phase(gen, "authorizing");
         let pass = tokio::select! {
             _ = cancel_rx.changed() => return Err("cancelled".to_string()),
             result = fetch_pass_with_retry(&cfg.auth.access_token) => result?,
@@ -1492,6 +1505,7 @@ impl Engine {
             ),
         );
 
+        self.set_phase(gen, "dialing");
         let dial = tokio::time::timeout(
             Duration::from_secs(30),
             dial_h2(&edge, &pass.raw_token, Duration::from_secs(20)),
@@ -1526,6 +1540,7 @@ impl Engine {
             ),
         );
 
+        self.set_phase(gen, "starting");
         // Local listeners (retry one alternate port like Go when busy).
         // On Android TUN mode, skip binding unauthenticated fixed-port
         // loopback proxies so other apps cannot tunnel through the VPN.
@@ -1722,6 +1737,9 @@ impl Engine {
                 });
                 clear_stale_exit_fields(&mut status);
                 status.kill_switch = Some(cfg.kill_switch);
+                status.phase = None;
+                status.reconnecting = false;
+                status.connecting_since = None;
                 status.verifying = cfg.verify_exit;
                 true
             }
@@ -2051,6 +2069,11 @@ impl Engine {
             status.state = ConnState::Connecting;
             status.error = None;
             clear_stale_exit_fields(status);
+            // UX-W-04: distinguish a rebuild from a first connect, with
+            // its own elapsed clock.
+            status.reconnecting = true;
+            status.connecting_since = Some(chrono::Utc::now().to_rfc3339());
+            status.phase = Some("dialing".to_string());
         });
         // Release the dead socket before dialing so the edge (or a local
         // resolver proxy) does not see two live connections for this client.
@@ -2112,6 +2135,9 @@ impl Engine {
                 message.to_string()
             });
             status.verifying = false;
+            status.phase = None;
+            status.reconnecting = false;
+            status.connecting_since = None;
         });
         tod_core::log::error_at(
             tod_core::log::Layer::Session,
@@ -2349,6 +2375,9 @@ impl Engine {
                         status.error = None;
                         clear_stale_exit_fields(status);
                         status.kill_switch = Some(cfg.kill_switch);
+                        status.phase = None;
+                        status.reconnecting = false;
+                        status.connecting_since = None;
                         status.expires_at = Some(pass.expires_at().to_rfc3339());
                         status.quota_max = Some(tod_core::parse_quota(&pass.quota_max));
                         status.quota_left = Some(effective_left);
@@ -2955,6 +2984,9 @@ impl Engine {
             st.error = Some(reason.to_string());
             st.blocked = kill_switch;
             st.verifying = false;
+            st.phase = None;
+            st.reconnecting = false;
+            st.connecting_since = None;
             clear_stale_exit_fields(st);
         });
         tod_core::log::warn_at(

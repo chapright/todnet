@@ -331,6 +331,19 @@ test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => 
   });
 });
 
+test('connecting shows phase, elapsed, reconnecting state (UX-W-04)', () => {
+  const app = source('js/app.js');
+  assert.match(app, /st\.connectingSince/);
+  assert.match(app, /state\.reconnecting/);
+  assert.match(app, /hint\.phase\.\$\{st\.phase\}/);
+  assert.match(app, /hint\.stillTrying/);
+  assert.match(app, /is-urgent/);
+  const i18n = source('js/i18n.js');
+  for (const key of ['state.reconnecting', 'hint.phase.resolving', 'hint.phase.authorizing', 'hint.phase.dialing', 'hint.phase.starting', 'hint.stillTrying']) {
+    assert.equal(i18n.split(`'${key}'`).length - 1, 2, key);
+  }
+});
+
 test('Android mode dialog does not offer Restart as Admin', () => {
   const app = source('js/app.js');
   assert.match(app, /function openTunDialog\(\)[\s\S]*state\.platform === 'android'/);

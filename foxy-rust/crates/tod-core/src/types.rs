@@ -70,6 +70,22 @@ pub struct Status {
     /// distinct from the configured preference in settings.
     #[serde(rename = "killSwitch", skip_serializing_if = "Option::is_none")]
     pub kill_switch: Option<bool>,
+    /// UX-W-04: current connect phase while Connecting ("resolving",
+    /// "authorizing", "dialing", "starting") so the UI can show progress
+    /// instead of a static label for up to two minutes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    /// UX-W-04: a Connecting state entered by replacing a dead upstream
+    /// session (rebuild), distinct from a first connect.
+    #[serde(rename = "reconnecting", default, skip_serializing_if = "std::ops::Not::not")]
+    pub reconnecting: bool,
+    /// UX-W-04: when the current Connecting episode began (RFC3339), for
+    /// the elapsed counter in the UI.
+    #[serde(
+        rename = "connectingSince",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub connecting_since: Option<String>,
     /// TUN mode does not carry IPv6 and no OS-level IPv6 block is installed,
     /// so IPv6-capable apps can bypass the tunnel even with the kill switch
     /// on. The UI shows an explicit warning instead of implying full cover.
