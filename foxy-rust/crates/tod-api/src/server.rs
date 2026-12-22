@@ -2791,6 +2791,25 @@ pub async fn maybe_auto_connect(s: &Arc<AppState>) {
     // so the saved country/city and measured latency are respected.
     let state = s.clone();
     tokio::spawn(async move {
+        // PLT-W-04: never silently downgrade a configured TUN auto-connect
+        // to proxy mode at logon. Surface the elevation need as an Error
+        // (the UI's tun error actions offer Elevate) plus a tray notice.
+        #[cfg(target_os = "windows")]
+        if state.settings.get().tun_mode && !is_elevated() {
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
+                "auto-connect skipped: All-apps (TUN) mode is configured but this logon instance is not elevated; refusing a silent proxy-mode downgrade",
+            );
+            *state.tray_notice.lock() = (
+                "Todnet needs administrator rights".to_string(),
+                "All-apps mode cannot start at logon without elevation — use Elevate to restart as administrator.".to_string(),
+            );
+            state.engine.set_state(
+                tod_core::ConnState::Error,
+                Some("TUN mode requires administrator rights".to_string()),
+            );
+            return;
+        }
         // Windows needs elevation for TUN; Android gets it from the
         // VpnService permission flow instead.
         let tun_mode =
@@ -3664,6 +3683,47 @@ mod tests {
         assert!(reloaded.signed_out);
         assert!(reloaded.active_account().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn unelevated_tun_auto_connect_refuses_instead_of_downgrading() {
+        // PLT-W-04: a logon (unelevated) TUN auto-connect must surface the
+        // elevation need, never silently connect in proxy mode. Runners
+        // that are elevated skip (the branch is unreachable there).
+        if is_elevated() {
+            return;
+        }
+        let state = test_state(HostHooks::default());
+        {
+            let mut inner = state.inner.lock();
+            let account = stored_account("user@example.com", 10, 100);
+            inner.email = account.email.clone();
+            inner.auth = Some(auth_from_account(&account));
+        }
+        {
+            let mut settings = state.settings.get();
+            settings.tun_mode = true;
+            settings.auto_connect = true;
+            state.settings.save(settings).unwrap();
+        }
+        maybe_auto_connect(&state).await;
+        let mut last = tod_core::ConnState::Disconnected;
+        for _ in 0..100 {
+            last = state.engine.status().state;
+            if last == tod_core::ConnState::Error {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(last, tod_core::ConnState::Error);
+        let status = state.engine.status();
+        assert!(status
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("administrator"));
+        assert!(!state.tray_notice.lock().0.is_empty());
     }
 
     #[tokio::test]

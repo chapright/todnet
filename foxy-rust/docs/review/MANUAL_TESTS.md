@@ -213,6 +213,13 @@ fresh installs show the toggle ON. Manually delete the Run value with the
 setting on → next launch re-adds it; add the Run value with the setting
 off → next launch removes it and logs the divergence.
 
+## PLT-W-04 — unelevated logon TUN auto-connect (Windows VM)
+
+Run entry present, `tunMode=true`, `auto_connect=true`, log on
+unelevated: resulting mode must be Error + tray notice naming the
+administrator requirement (never a silent proxy-mode connection);
+Elevate from the notice restarts TUN.
+
 ## REL-W-05 — kill switch must fail closed (proxy mode)
 
 1. Windows VM: make the Internet Settings registry key read-only for the
