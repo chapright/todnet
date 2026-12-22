@@ -133,7 +133,7 @@ Statuses: TODO / DONE / DONE-NEEDS-DEVICE-TEST / NOT-REPRODUCED / BLOCKED / NEED
 | 31 | PLT-A-11 | Low | A | `configChanges` gaps (fontScale/locale recreate); no WebView state save/restore | DONE-NEEDS-DEVICE-TEST | fix(PLT-A-11): absorb fontScale/locale config changes; save/restore WebView state | javac clean (pre-existing deprecation note only); JS 32/32 (+1 manifest/state guard); configChanges adds keyboard|fontScale|layoutDirection|navigation|colorMode; WebView saveState in onSaveInstanceState + restoreState in onCreate, restored page reused only when its port matches the live loopback server else fresh loadUrl; device font/locale verification in MANUAL_TESTS (checklist item #31 in this batch; Phase-2 rows 7-15 remain TODO and were not part of the requested range) |
 | 32 | PLT-A-13 | Low | A | Private DNS (DoT) neither handled nor detected; strict-mode outcome OEM-dependent | DONE-NEEDS-DEVICE-TEST | fix(PLT-A-13): detect Android Private DNS mode and surface Settings hint | javac clean; node --check app.js/i18n.js; JS 33/33 (+1 bridge/hint guard); Java bridge privateDnsMode() reads Settings.Global private_dns_mode (off/opportunistic/strict/unknown, API<28 off); Android-only Settings row shown only when on, strict vs opportunistic copy (en+fa), advises Off if resolution breaks; no 853 special-casing per report (measure first); device strict-mode outcome recipe in MANUAL_TESTS |
 | 33 | PLT-W-08 | Low | W | Tray icon binary: blocked/connecting/error all show the disconnected fox | DONE-NEEDS-DEVICE-TEST | fix(PLT-W-08): distinct badged tray art for blocked/connecting/error states | todnet-windows 10 tests pass (+2: tray_art_for matrix incl blocked-wins, badge corner-only/per-kind pixels); no new assets - badges drawn procedurally in icons::apply_tray_badge over embedded art (Blocked bright+red !, Connecting bright+amber ellipsis, Error cold+red x); create/poll/reassert all use tray_art_for; screenshot matrix recipe in MANUAL_TESTS |
-| 34 | PLT-W-12 | Low | W | Window geometry: maximized state not persisted; off-monitor centre discards saved size | TODO | | |
+| 34 | PLT-W-12 | Low | W | Window geometry: maximized state not persisted; off-monitor centre discards saved size | DONE-NEEDS-DEVICE-TEST | fix(PLT-W-12): persist maximized + last normal rect, keep size when position is off-monitor, skip minimized saves | todnet-windows 11 tests pass (+1 geometry parse: legacy default, maximized round-trip, size bounds); geometry file gains maximized flag; persist preserves prior normal rect while maximized and skips IsIconic; load drops only position when center off work-area (size/maximized retained, builder with_maximized); VM recipes in MANUAL_TESTS |
 | 35 | PLT-W-13 | Low | W | Frameless window: no Snap Layouts/Alt+Space; OS Close hides to tray instead of quitting | TODO | | |
 | 36 | PLT-W-14 | Low | W | Tray icon sized by system DPI only; no `WM_DPICHANGED` refresh | TODO | | |
 | 37 | PLT-W-15 | Low | W | WebView2 gate mismatch: installer checks key-exists, app requires `pv` value; offline dead-end | TODO | | |
@@ -177,9 +177,9 @@ Statuses: TODO / DONE / DONE-NEEDS-DEVICE-TEST / NOT-REPRODUCED / BLOCKED / NEED
   Android aarch64 check for cfg(android) code, javac-only for Java,
   node checks for UI-only; full gate every 10 fixes and at phase ends.
 - **Gate (after PLT-W-08, Phase-3 batch #33):** `cargo test --workspace --locked`
-  — 150 passed (tod-api 29, tod-auth 10, tod-core 24, tod-net 77,
+  â€” 150 passed (tod-api 29, tod-auth 10, tod-core 24, tod-net 77,
   todnet-windows 10), JS 33/33, javac clean, Android aarch64 `cargo check` OK,
   Windows release build OK (7m18s). APK build attempt stops at the
-  release-keystore-required gate (signing env absent — identical to baseline).
+  release-keystore-required gate (signing env absent â€” identical to baseline).
   No failure attributable to any fix commit. Covers SPD-W-06 + Phase-3
   REL-W-14/15/18/19, PLT-A-11/13, PLT-W-08.
