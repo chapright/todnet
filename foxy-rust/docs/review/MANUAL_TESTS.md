@@ -227,6 +227,12 @@ default route (interface name/index, gateway, metric). A second adapter
 named "Todnet" must not receive our sinkhole/address configuration
 (if_index-addressed paths only).
 
+## PLT-W-07 — tray failure surfacing + FA tray (Windows VM)
+
+Unelevated, `tunMode=true`, window hidden to tray: tray Connect must show
+the window and an administrator-rights notice (not silence). With the UI
+language set to Persian, tray menu/tooltips are Persian.
+
 ## REL-W-05 — kill switch must fail closed (proxy mode)
 
 1. Windows VM: make the Internet Settings registry key read-only for the

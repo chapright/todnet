@@ -1208,7 +1208,11 @@ pub fn run_window(
     // Held in an Option so the quit path can drop it explicitly before
     // ControlFlow::Exit (tao exits via process::exit, which would otherwise
     // skip TrayIcon::drop and leave a ghost tray icon behind).
-    let mut tray = Some(crate::tray::create_tray(engine, url)?);
+    let mut tray = Some(crate::tray::create_tray(
+        engine,
+        url,
+        settings.get().language == "fa",
+    )?);
     // PLT-W-10: wake the loop when a tray notice expires so the tooltip
     // reverts on time instead of sticking while idle.
     if let Some(tray_ref) = tray.as_ref() {

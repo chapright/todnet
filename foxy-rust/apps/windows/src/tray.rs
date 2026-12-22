@@ -48,28 +48,83 @@ fn tray_icon_size() -> u32 {
     32
 }
 
-fn tray_label_and_tip(state: tod_core::ConnState, blocked: bool) -> (&'static str, &'static str) {
+/// UX-W-12: tray strings follow the app language (settings), not always
+/// English. `fa` selects Persian.
+fn tray_label_and_tip_for(
+    state: tod_core::ConnState,
+    blocked: bool,
+    fa: bool,
+) -> (&'static str, &'static str) {
     if blocked {
-        ("Disconnect", "Todnet — Kill switch blocking")
-    } else {
-        match state {
-            tod_core::ConnState::Connected => ("Disconnect", "Todnet — Connected"),
-            tod_core::ConnState::Connecting => ("Cancel", "Todnet — Connecting…"),
-            tod_core::ConnState::Disconnecting => ("Disconnecting…", "Todnet — Disconnecting…"),
-            tod_core::ConnState::Error => ("Connect", "Todnet — Error"),
-            tod_core::ConnState::Disconnected => ("Connect", "Todnet — Disconnected"),
+        return if fa {
+            ("قطع اتصال", "Todnet — ترافیک مسدود است")
+        } else {
+            ("Disconnect", "Todnet — Kill switch blocking")
+        };
+    }
+    match state {
+        tod_core::ConnState::Connected => {
+            if fa { ("قطع اتصال", "Todnet — متصل شد") } else { ("Disconnect", "Todnet — Connected") }
+        }
+        tod_core::ConnState::Connecting => {
+            if fa { ("لغو", "Todnet — در حال اتصال…") } else { ("Cancel", "Todnet — Connecting…") }
+        }
+        tod_core::ConnState::Disconnecting => {
+            if fa { ("در حال قطع…", "Todnet — در حال قطع…") } else { ("Disconnecting…", "Todnet — Disconnecting…") }
+        }
+        tod_core::ConnState::Error => {
+            if fa { ("اتصال", "Todnet — خطا") } else { ("Connect", "Todnet — Error") }
+        }
+        tod_core::ConnState::Disconnected => {
+            if fa { ("اتصال", "Todnet — قطع‌شده") } else { ("Connect", "Todnet — Disconnected") }
         }
     }
 }
 
-pub fn create_tray(engine: &Arc<Engine>, _url: &str) -> anyhow::Result<Tray> {
+/// PLT-W-07: tray-connect failure surfacing text (notice title + body),
+/// with the not-elevated TUN case named explicitly.
+fn tray_failure_text(error: &str, fa: bool) -> (String, String) {
+    if error.contains("administrator") {
+        if fa {
+            (
+                "دسترسی مدیر لازم است".to_string(),
+                "حالت تمام‌برنامه نیازمند دسترسی مدیر است — Todnet را به‌عنوان مدیر دوباره اجرا کنید.".to_string(),
+            )
+        } else {
+            (
+                "Administrator rights required".to_string(),
+                "All-apps mode needs administrator rights — restart Todnet as administrator to connect.".to_string(),
+            )
+        }
+    } else if fa {
+        (
+            "اتصال ناموفق بود".to_string(),
+            error.chars().take(160).collect(),
+        )
+    } else {
+        (
+            "Connection failed".to_string(),
+            error.chars().take(160).collect(),
+        )
+    }
+}
+
+pub fn create_tray(engine: &Arc<Engine>, _url: &str, fa: bool) -> anyhow::Result<Tray> {
     let menu = Menu::new();
-    let show = MenuItem::new("Open Todnet", true, None);
+    let show = MenuItem::new(
+        if fa { "باز کردن Todnet" } else { "Open Todnet" },
+        true,
+        None,
+    );
     let sep = PredefinedMenuItem::separator();
     let st = engine.status();
-    let (toggle_label, tooltip) = tray_label_and_tip(st.state, st.blocked);
+    let (toggle_label, tooltip) = tray_label_and_tip_for(st.state, st.blocked, fa);
     let toggle = MenuItem::new(toggle_label, true, None);
-    let quit = MenuItem::new("Quit Todnet", true, None);
+    let quit = MenuItem::new(
+        if fa { "خروج از Todnet" } else { "Quit Todnet" },
+        true,
+        None,
+    );
     menu.append(&show)
         .context("adding the Open item to the tray menu")?;
     menu.append(&toggle)
@@ -146,6 +201,14 @@ pub fn handle_menu_event(
                     tod_core::log::Layer::Application,
                     format!("tray connect failed: {e}"),
                 );
+                // PLT-W-07: never silent — queue a tray notice (consumed
+                // by the event loop into a tooltip) and surface the
+                // window so the elevation/error affordances are visible.
+                let fa = st.settings.get().language == "fa";
+                *st.tray_notice.lock() = tray_failure_text(&e, fa);
+                if let Some(f) = st.hooks.on_show.lock().as_ref() {
+                    f();
+                }
             }
         });
     } else if *id == tray.quit_id {
@@ -195,6 +258,7 @@ pub fn poll_events(
     // connected fox is bright, the cold one is not, so the tray says what
     // the tunnel is doing without a hover.
     let st = engine.status();
+    let fa = state.settings.get().language == "fa";
     let cur = (st.state, st.blocked);
     if cur != tray.last_state {
         tray.last_state = cur;
@@ -207,7 +271,7 @@ pub fn poll_events(
             },
             tray_icon_size(),
         )));
-        let (label, tooltip) = tray_label_and_tip(st.state, st.blocked);
+        let (label, tooltip) = tray_label_and_tip_for(st.state, st.blocked, fa);
         tray.toggle.set_text(label);
         let _ = tray._tray.set_tooltip(Some(tooltip));
         *tray.notice_until.lock() = None;
@@ -216,7 +280,7 @@ pub fn poll_events(
     let expired = notice_expired(*tray.notice_until.lock(), std::time::Instant::now());
     if expired {
         *tray.notice_until.lock() = None;
-        let (_, tooltip) = tray_label_and_tip(tray.last_state.0, tray.last_state.1);
+        let (_, tooltip) = tray_label_and_tip_for(tray.last_state.0, tray.last_state.1, fa);
         let _ = tray._tray.set_tooltip(Some(tooltip));
     }
     false
@@ -248,7 +312,9 @@ pub fn notify(tray: &Tray, title: &str, text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{notice_expired, tray_label_and_tip};
+    use super::{
+        notice_expired, tray_failure_text, tray_label_and_tip_for,
+    };
     use tod_core::ConnState;
 
     #[test]
@@ -271,19 +337,42 @@ mod tests {
     #[test]
     fn label_and_tip_per_state() {
         assert_eq!(
-            tray_label_and_tip(ConnState::Connected, false),
+            tray_label_and_tip_for(ConnState::Connected, false, false),
             ("Disconnect", "Todnet — Connected")
         );
         assert_eq!(
-            tray_label_and_tip(ConnState::Connected, true),
+            tray_label_and_tip_for(ConnState::Connected, true, false),
             ("Disconnect", "Todnet — Kill switch blocking")
         );
-        assert_eq!(tray_label_and_tip(ConnState::Connecting, false).0, "Cancel");
+        assert_eq!(tray_label_and_tip_for(ConnState::Connecting, false, false).0, "Cancel");
         assert_eq!(
-            tray_label_and_tip(ConnState::Disconnected, false),
+            tray_label_and_tip_for(ConnState::Disconnected, false, false),
             ("Connect", "Todnet — Disconnected")
         );
-        assert_eq!(tray_label_and_tip(ConnState::Error, false).0, "Connect");
+        assert_eq!(tray_label_and_tip_for(ConnState::Error, false, false).0, "Connect");
+    }
+
+    #[test]
+    fn persian_tray_strings_and_failure_text() {
+        // UX-W-12: FA tray follows the app language; PLT-W-07: the
+        // not-elevated failure names the remedy in both languages.
+        assert_eq!(
+            tray_label_and_tip_for(ConnState::Connected, false, true),
+            ("قطع اتصال", "Todnet — متصل شد")
+        );
+        assert_eq!(
+            tray_label_and_tip_for(ConnState::Disconnected, false, true).0,
+            "اتصال"
+        );
+        let (title, body) =
+            tray_failure_text("TUN mode requires administrator rights", false);
+        assert!(title.contains("Administrator"));
+        assert!(body.contains("administrator rights"));
+        let (fa_title, _) = tray_failure_text("TUN mode requires administrator rights", true);
+        assert!(fa_title.contains("مدیر"));
+        let (generic_title, generic_body) = tray_failure_text("edge refused", false);
+        assert_eq!(generic_title, "Connection failed");
+        assert_eq!(generic_body, "edge refused");
     }
 
     #[test]
@@ -296,7 +385,7 @@ mod tests {
             ConnState::Disconnected,
         ] {
             assert_eq!(
-                tray_label_and_tip(state, true),
+                tray_label_and_tip_for(state, true, false),
                 ("Disconnect", "Todnet — Kill switch blocking"),
                 "state={state:?}"
             );
