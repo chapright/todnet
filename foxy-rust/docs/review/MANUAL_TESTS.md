@@ -469,3 +469,8 @@ blocked-reconnect) — warm step must no longer serialise the normal path.
 
 1. In a VM with AV scanning active (or throttled CPU), trigger TUN connect from the unelevated GUI: expect exactly one elevated instance afterwards, tunnel up, no manual relaunch.
 2. Cancel the UAC prompt: old copy stays running unelevated (existing error path), no handover.
+
+## PLT-A-11 - Font scale/locale changes mid-session (Android device)
+
+1. Connect, then change system font size and app locale/RTL in Settings: tunnel stays up, UI does not reload (configChanges absorbs), text reflows.
+2. Force-stop relaunch + recreate (rotate is already handled): scroll position/history restored when the loopback server port is unchanged; fresh load otherwise.

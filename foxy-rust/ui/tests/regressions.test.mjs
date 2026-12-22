@@ -330,6 +330,25 @@ test('pending connect survives Activity recreation and resumes once (REL-A-12)',
   assert.match(java, /setPendingConnect\(false\);/);
 });
 
+test('font-scale/locale changes do not recreate; WebView state survives (PLT-A-11)', () => {
+  const manifest = readFileSync(
+    resolve(uiRoot, '../apps/android/AndroidManifest.xml'),
+    'utf8',
+  );
+  for (const flag of ['fontScale', 'layoutDirection', 'keyboard', 'navigation', 'colorMode']) {
+    assert.match(manifest, new RegExp(`configChanges="[^"]*${flag}`), `configChanges must include ${flag}`);
+  }
+  const java = readFileSync(
+    resolve(uiRoot, '../apps/android/java/org/todnet/rust/MainActivity.java'),
+    'utf8',
+  );
+  assert.match(java, /void onSaveInstanceState\(android\.os\.Bundle outState\)/);
+  assert.match(java, /webView\.saveState\(state\)/);
+  assert.match(java, /webView\.restoreState\(state\)/);
+  // A restored page is reused only when it names the live loopback server.
+  assert.match(java, /restoredWebView && urlPort\(view\.getUrl\(\)\) == port/);
+});
+
 test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {
   const { endpoints } = await import('../js/api.js');
   // A coded error message must be replaced by its localised text; the

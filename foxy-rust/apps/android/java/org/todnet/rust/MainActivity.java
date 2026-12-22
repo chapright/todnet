@@ -223,6 +223,12 @@ public class MainActivity extends Activity {
             }
         });
         setContentView(webView);
+        // PLT-A-11: restore WebView history/scroll across the recreations
+        // configChanges cannot absorb (process death, OEM font/locale
+        // paths). The restored page is reused only if it names the live
+        // loopback server (see the nativeStart callback below); a stale
+        // port from a previous process falls back to a fresh load.
+        final boolean restoredWebView = restoreWebViewState(savedInstanceState);
         applySystemBarInsets();
         applySystemBarAppearance(false);
 
@@ -249,7 +255,12 @@ public class MainActivity extends Activity {
                     if (token != null && !token.isEmpty()) {
                         headers.put("X-Todnet-Boot", token);
                     }
-                    view.loadUrl("http://127.0.0.1:" + port + "/?native=1", headers);
+                    // PLT-A-11: keep the restored page (scroll/history) only
+                    // when it points at this process's loopback server; a
+                    // restored URL from a previous process has a dead port.
+                    if (!(restoredWebView && urlPort(view.getUrl()) == port)) {
+                        view.loadUrl("http://127.0.0.1:" + port + "/?native=1", headers);
+                    }
                     // Only register the service silently if permission is
                     // already granted; otherwise ask on Connect via the bridge
                     // so we don't stack dialogs over the login screen.
@@ -516,6 +527,49 @@ public class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
         handleBackNavigation();
+    }
+
+    /** PLT-A-11: WebView state key in the saved-instance bundle. */
+    private static final String KEY_WEBVIEW_STATE = "todnet_webview_state";
+
+    private boolean restoreWebViewState(android.os.Bundle savedInstanceState) {
+        if (savedInstanceState == null || webView == null) {
+            return false;
+        }
+        android.os.Bundle state = savedInstanceState.getBundle(KEY_WEBVIEW_STATE);
+        if (state == null) {
+            return false;
+        }
+        try {
+            return webView.restoreState(state) != null;
+        } catch (Exception e) {
+            android.util.Log.w("Todnet", "could not restore WebView state", e);
+            return false;
+        }
+    }
+
+    private static int urlPort(String url) {
+        if (url == null) {
+            return -1;
+        }
+        android.net.Uri uri = android.net.Uri.parse(url);
+        return uri == null ? -1 : uri.getPort();
+    }
+
+    @Override
+    protected void onSaveInstanceState(android.os.Bundle outState) {
+        super.onSaveInstanceState(outState);
+        // PLT-A-11: persist WebView history/scroll for recreations that
+        // configChanges does not absorb, so the UI resumes in place.
+        if (webView != null) {
+            try {
+                android.os.Bundle state = new android.os.Bundle();
+                webView.saveState(state);
+                outState.putBundle(KEY_WEBVIEW_STATE, state);
+            } catch (Exception e) {
+                android.util.Log.w("Todnet", "could not save WebView state", e);
+            }
+        }
     }
 
     @Override
