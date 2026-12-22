@@ -1417,27 +1417,82 @@ pub fn recover_block_rules() {
     }
 }
 
-/// Resolve configured bypass domains before DNS moves into the tunnel and pin
-/// their IPv4 addresses to the physical gateway. TUN packets arrive as bare
-/// IPs, so host-name bypass rules cannot be matched at packet time; this
-/// pins the addresses those names had when the tunnel came up.
-pub async fn pin_bypass_hosts(hosts: &[String], gateway: Ipv4Addr, if_index: u32) -> Vec<Route> {
-    let mut added = Vec::new();
+/// SPD-W-05: bounded concurrency for resolving bypass domains at connect.
+const BYPASS_RESOLVE_FANOUT: usize = 8;
+const BYPASS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maps `items` through `f` with at most `fanout` futures in flight at once.
+/// Results keep the item that produced them but arrive in completion order.
+async fn map_concurrent<T, R, F, Fut>(items: Vec<T>, fanout: usize, f: F) -> Vec<(T, R)>
+where
+    T: Clone + Send,
+    F: Fn(T) -> Fut,
+    Fut: std::future::Future<Output = R>,
+{
+    use futures::StreamExt;
+    futures::stream::iter(items)
+        .map(move |item| {
+            let fut = f(item.clone());
+            async move { (item, fut.await) }
+        })
+        .buffer_unordered(fanout.max(1))
+        .collect()
+        .await
+}
+
+/// Extracts the unique resolvable domain names from a bypass list. Wildcards,
+/// trailing dots, IP literals and duplicates are skipped up front so the same
+/// name is never resolved or pinned twice.
+fn bypass_hostnames(hosts: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut names = Vec::new();
     for raw in hosts {
         let host = raw.trim().trim_start_matches("*.").trim_end_matches('.');
         if host.is_empty() || host.parse::<IpAddr>().is_ok() {
             continue;
         }
-        let resolve = tokio::net::lookup_host(format!("{host}:0"));
-        let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_secs(2), resolve).await else {
-            tod_core::log::warn_at(
-                tod_core::log::Layer::Network,
-                format!("tun: could not resolve bypass domain {host} while connecting"),
-            );
-            continue;
+        if seen.insert(host.to_ascii_lowercase()) {
+            names.push(host.to_string());
+        }
+    }
+    names
+}
+
+async fn resolve_bypass_host(host: String) -> Result<Vec<IpAddr>, String> {
+    let resolve = tokio::net::lookup_host(format!("{host}:0"));
+    match tokio::time::timeout(BYPASS_RESOLVE_TIMEOUT, resolve).await {
+        Ok(Ok(addrs)) => Ok(addrs.map(|addr| addr.ip()).collect()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("lookup timed out".to_string()),
+    }
+}
+
+/// Resolve configured bypass domains before DNS moves into the tunnel and pin
+/// their IPv4 addresses to the physical gateway. TUN packets arrive as bare
+/// IPs, so host-name bypass rules cannot be matched at packet time; this
+/// pins the addresses those names had when the tunnel came up.
+pub async fn pin_bypass_hosts(hosts: &[String], gateway: Ipv4Addr, if_index: u32) -> Vec<Route> {
+    let hostnames = bypass_hostnames(hosts);
+    if hostnames.is_empty() {
+        return Vec::new();
+    }
+    let resolved =
+        map_concurrent(hostnames, BYPASS_RESOLVE_FANOUT, resolve_bypass_host).await;
+    let mut addresses: Vec<(String, Ipv4Addr)> = Vec::new();
+    let mut seen_addrs = std::collections::HashSet::new();
+    for (host, result) in resolved {
+        let addrs = match result {
+            Ok(addrs) => addrs,
+            Err(e) => {
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Network,
+                    format!("tun: could not resolve bypass domain {host} while connecting: {e}"),
+                );
+                continue;
+            }
         };
         for addr in addrs {
-            let v4 = match addr.ip() {
+            let v4 = match addr {
                 IpAddr::V4(v) => v,
                 IpAddr::V6(v) => match v.to_ipv4_mapped() {
                     Some(v) => v,
@@ -1448,37 +1503,32 @@ pub async fn pin_bypass_hosts(hosts: &[String], gateway: Ipv4Addr, if_index: u32
             if crate::bypass::is_private_ip(v4.into()) {
                 continue;
             }
-            let idx = if_index.to_string();
-            let gw = gateway.to_string();
-            let dest = v4.to_string();
-            match run_hidden(
-                "route",
-                &[
-                    "add",
-                    &dest,
-                    "mask",
-                    "255.255.255.255",
-                    &gw,
-                    "metric",
-                    "1",
-                    "if",
-                    &idx,
-                ],
-            ) {
-                Ok(()) => added.push(Route {
-                    dest,
-                    mask: "255.255.255.255".to_string(),
-                    gateway: gw,
-                    if_index,
-                }),
+            if seen_addrs.insert(v4) {
+                addresses.push((host.clone(), v4));
+            }
+        }
+    }
+    if addresses.is_empty() {
+        return Vec::new();
+    }
+    // Use the native IpHelper route primitive (subprocess fallback only when
+    // the API rejects the route) and keep the blocking calls off the async
+    // worker. All pins are still installed before the default route moves.
+    tokio::task::spawn_blocking(move || {
+        let mut added = Vec::new();
+        for (host, v4) in addresses {
+            match add_host_route(v4, gateway, if_index) {
+                Ok(route) => added.push(route),
                 Err(e) => tod_core::log::warn_at(
                     tod_core::log::Layer::Network,
                     format!("tun: could not pin bypass host {host} ({v4}): {e}"),
                 ),
             }
         }
-    }
-    added
+        added
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Clears the resolver cache so stale answers stop pointing at addresses that
@@ -1602,5 +1652,66 @@ mod tests {
             assert!(!gw.is_unspecified());
             assert!(idx > 0);
         }
+    }
+
+    #[test]
+    fn bypass_hostnames_normalize_dedupe_and_skip_ip_literals() {
+        let raw = vec![
+            "*.Example.COM.".to_string(),
+            "example.com".to_string(),
+            "  ".to_string(),
+            "192.0.2.10".to_string(),
+            "cdn.example.org".to_string(),
+            "*.cdn.example.org".to_string(),
+        ];
+        assert_eq!(
+            bypass_hostnames(&raw),
+            vec![
+                "Example.COM".to_string(),
+                "cdn.example.org".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn map_concurrent_respects_fanout_and_runs_in_parallel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let counter = in_flight.clone();
+        let peak = max_in_flight.clone();
+        let started = tokio::time::Instant::now();
+        let results = map_concurrent(vec![1u32, 2, 3, 4, 5, 6], 3, move |item| {
+            let counter = counter.clone();
+            let peak = peak.clone();
+            async move {
+                let now = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                counter.fetch_sub(1, Ordering::SeqCst);
+                item * 10
+            }
+        })
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(results.len(), 6);
+        let mut values: Vec<u32> = results.iter().map(|(_, value)| *value).collect();
+        values.sort_unstable();
+        assert_eq!(values, vec![10, 20, 30, 40, 50, 60]);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) <= 3,
+            "fan-out cap exceeded"
+        );
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "lookups were serialised"
+        );
+        // 6 items at 80 ms each with fan-out 3: two waves, well below the
+        // ~480 ms a sequential loop would take.
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "map_concurrent ran sequentially: {elapsed:?}"
+        );
     }
 }

@@ -424,3 +424,15 @@ blocked-reconnect) — warm step must no longer serialise the normal path.
    intervention and never stick in `Connecting` (REL-A-03 recipe).
 3. Captive portal: authenticate after >60 s; expect automatic recovery to
    Connected without touching the app (REL-A-04 recipe).
+
+## SPD-W-05 - TUN route-install tail (Windows, VM)
+
+1. Configure 0 bypass domains, connect in TUN mode with verbose logging,
+   record connect timestamps from `TUN adapter ... up` through the final
+   `local ranges` / `NRPT` line (and `Connected`).
+2. Configure 5 bypass domains (public domains that resolve; avoid private
+   IPs), reconnect, record the same timestamps. Expect the added time roughly
+   proportional to the slowest single lookup rather than the sum of all
+   lookups, and no `route.exe` per bypass address on the normal path (native
+   IpHelper is used; a `route.exe` fallback only appears if the API rejects
+   it). Test with/without AV scanning if possible.
