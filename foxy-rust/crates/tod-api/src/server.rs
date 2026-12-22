@@ -147,6 +147,39 @@ impl Default for HostHooks {
     }
 }
 
+/// SEC-W-12: exponential backoff after repeated sign-in failures, so a
+/// token holder cannot hammer FxA attempts through this client unbounded.
+/// Pure state machine (clock injected) for unit tests.
+#[derive(Debug, Default)]
+pub struct LoginThrottle {
+    failures: u32,
+    blocked_until: Option<std::time::Instant>,
+}
+
+impl LoginThrottle {
+    /// Remaining block time, if a new attempt must wait.
+    fn retry_after(&self, now: std::time::Instant) -> Option<Duration> {
+        self.blocked_until
+            .filter(|until| *until > now)
+            .map(|until| until.duration_since(now))
+    }
+
+    fn record_failure(&mut self, now: std::time::Instant) {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= 3 {
+            // 3rd failure -> 2s, then doubling, capped at 60s.
+            let shift = (self.failures - 2).min(6);
+            let secs = (1u64 << shift).min(60);
+            self.blocked_until = Some(now + Duration::from_secs(secs));
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.failures = 0;
+        self.blocked_until = None;
+    }
+}
+
 pub struct AppState {
     pub engine: Arc<Engine>,
     pub settings: Arc<Store>,
@@ -203,6 +236,8 @@ pub struct AppState {
     /// a page from another origin cannot drive the local VPN even though
     /// the control server listens on loopback.
     pub api_token: Mutex<String>,
+    /// SEC-W-12: in-process sign-in backoff (see LoginThrottle).
+    pub login_throttle: Mutex<LoginThrottle>,
     /// The `Host` header of the listener, filled in by `serve()`. Requests
     /// bearing a different Host (DNS rebinding) or an Origin that disagrees
     /// with it (cross-origin POST) are rejected.
@@ -364,6 +399,7 @@ pub fn new_state(
         started_at: std::time::Instant::now(),
         quota_saved: Mutex::new(None),
         api_token: Mutex::new(new_api_token()),
+        login_throttle: Mutex::new(LoginThrottle::default()),
         api_host: Mutex::new(String::new()),
     });
     // Nothing here touches the network on purpose. This runs before the native
@@ -435,6 +471,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/window", post(handle_window))
         .route("/api/tray-notice", post(handle_tray_notice))
         .fallback(get(serve_static))
+        // SEC-W-12: explicit request-body ceiling (axum's Json default is
+        // 2 MiB and not app-tuned). Every control-plane body is far below
+        // this; oversize payloads are rejected before any handler runs.
+        .layer(axum::extract::DefaultBodyLimit::max(256 * 1024))
         // Layers added last run first: the logger sees rejected requests too.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -881,9 +921,24 @@ fn fxa_login_error_response(error: &tod_auth::fxa::FxaError) -> Response {
 }
 
 async fn continue_login(s: &Arc<AppState>, email: &str, password: &str) -> Response {
+    // SEC-W-12: in-process backoff after repeated credential failures.
+    if let Some(wait) = s
+        .login_throttle
+        .lock()
+        .retry_after(std::time::Instant::now())
+    {
+        return api_err_code(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!(
+                "Too many sign-in attempts; try again in {}s",
+                wait.as_secs().max(1)
+            ),
+            "too-many-attempts",
+        );
+    }
     // Counter-style telemetry: no email, password, token or body is logged.
     tod_core::log::info_at(tod_core::log::Layer::Security, "sign-in attempt started");
-    match tod_auth::fxa::fxa_login(email, password).await {
+    let resp = match tod_auth::fxa::fxa_login(email, password).await {
         Ok(login) => {
             if login.verified || login.session_token.is_empty() {
                 // No verification needed — exchange for tokens directly.
@@ -919,7 +974,19 @@ async fn continue_login(s: &Arc<AppState>, email: &str, password: &str) -> Respo
             }))
         }
         Err(e) => fxa_login_error_response(&e),
+    };
+    // SEC-W-12: feed the outcome into the backoff (200 incl. verification/
+    // captcha progress resets; credential failures escalate; other errors
+    // such as network failures do not punish the user).
+    match resp.status() {
+        StatusCode::OK => s.login_throttle.lock().record_success(),
+        StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS => s
+            .login_throttle
+            .lock()
+            .record_failure(std::time::Instant::now()),
+        _ => {}
     }
+    resp
 }
 
 #[derive(Deserialize)]
@@ -3184,6 +3251,7 @@ mod tests {
             started_at: std::time::Instant::now(),
             quota_saved: Mutex::new(None),
             api_token: Mutex::new("test-token".to_string()),
+            login_throttle: Mutex::new(LoginThrottle::default()),
             api_host: Mutex::new(String::new()),
         })
     }
@@ -3226,6 +3294,74 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn login_throttle_escalates_and_resets() {
+        // SEC-W-12: first two failures are free, then 2s doubling to 60s cap.
+        let t0 = std::time::Instant::now();
+        let mut th = LoginThrottle::default();
+        th.record_failure(t0);
+        th.record_failure(t0);
+        assert_eq!(th.retry_after(t0), None);
+        th.record_failure(t0);
+        assert_eq!(th.retry_after(t0), Some(Duration::from_secs(2)));
+        th.record_failure(t0 + Duration::from_secs(2));
+        assert_eq!(
+            th.retry_after(t0 + Duration::from_secs(2)),
+            Some(Duration::from_secs(4))
+        );
+        for _ in 0..6 {
+            th.record_failure(t0);
+        }
+        assert_eq!(th.retry_after(t0), Some(Duration::from_secs(60)));
+        th.record_success();
+        assert_eq!(th.retry_after(t0), None);
+        assert_eq!(th.failures, 0);
+    }
+
+    #[tokio::test]
+    async fn oversize_body_rejected_and_blocked_login_backs_off() {
+        // SEC-W-12: >256 KiB JSON never reaches the handler (413); a
+        // throttled client gets 429 locally without touching FxA.
+        let state = test_state(HostHooks::default());
+        let app = router(state.clone());
+        let big = format!("{{\"email\":\"a@b.c\",\"password\":\"{}\"}}", "x".repeat(300 * 1024));
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header("content-type", "application/json")
+                    .header(API_TOKEN_HEADER, "test-token")
+                    .body(Body::from(big))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        {
+            let mut th = state.login_throttle.lock();
+            th.failures = 5;
+            th.blocked_until = Some(std::time::Instant::now() + Duration::from_secs(30));
+        }
+        let blocked = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header("content-type", "application/json")
+                    .header(API_TOKEN_HEADER, "test-token")
+                    .body(Body::from(
+                        r#"{"email":"a@b.c","password":"pw"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[test]

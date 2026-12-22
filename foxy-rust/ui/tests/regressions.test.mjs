@@ -494,6 +494,17 @@ test('legacy secrets migrate, appdir DACL hardened, logout revokes at FxA (SEC-W
   assert.match(server, /revoke_refresh_tokens_best_effort\(revoke_tokens\)\.await/);
 });
 
+test('router has an explicit body limit and login backoff (SEC-W-12)', () => {
+  const server = readFileSync(
+    resolve(uiRoot, '../crates/tod-api/src/server.rs'),
+    'utf8',
+  );
+  assert.match(server, /DefaultBodyLimit::max\(256 \* 1024\)/);
+  assert.match(server, /struct LoginThrottle/);
+  assert.match(server, /Too many sign-in attempts; try again in/);
+  assert.match(server, /"too-many-attempts"/);
+});
+
 test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {
   const { endpoints } = await import('../js/api.js');
   // A coded error message must be replaced by its localised text; the
