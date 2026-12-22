@@ -24,10 +24,12 @@ public class TodnetTileService extends TileService {
     // CQ-A-06: nativeConnectionState() codes, mirrored from the Rust
     // match in lib.rs (Java_org_todnet_rust_TodnetTileService_nativeConnectionState).
     // Keep both sides in sync — these are the only tile-state vocabulary.
+    private static final int NATIVE_NOT_READY = -1;
     private static final int NATIVE_DISCONNECTED = 0;
     private static final int NATIVE_CONNECTING = 1;
     private static final int NATIVE_CONNECTED = 2;
     private static final int NATIVE_BLOCKED = 3;
+    private static final int NATIVE_ERROR = 4;
     static {
         try {
             System.loadLibrary("todnet_android");
@@ -40,6 +42,9 @@ public class TodnetTileService extends TileService {
     private native int nativeEnsureStarted();
     private native int nativeConnectionState();
     private native int nativeToggleConnection();
+    // CQ-A-05: immediate Java-side failure (startService / boot / toggle
+    // refusal) shown on the tile until the next action or listen.
+    private volatile boolean tileActionError = false;
 
     private void updateTile() {
         Tile tile = getQsTile();
@@ -50,18 +55,27 @@ public class TodnetTileService extends TileService {
         try {
             state = nativeConnectionState();
         } catch (Exception e) {
-            state = 0;
+            android.util.Log.e("TodnetTile", "connection state query failed", e);
+            state = NATIVE_ERROR;
         }
-        tile.setState(state == NATIVE_CONNECTING || state == NATIVE_CONNECTED
-                || state == NATIVE_BLOCKED
-                ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
+        boolean active = state == NATIVE_CONNECTING || state == NATIVE_CONNECTED
+                || state == NATIVE_BLOCKED;
+        boolean error = !active && (state == NATIVE_ERROR || tileActionError);
+        tile.setState(active ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
         tile.setLabel(getString(R.string.app_name));
         if (Build.VERSION.SDK_INT >= 29) {
             // Honest sub-state instead of greying out while connecting.
-            tile.setSubtitle(state == NATIVE_DISCONNECTED ? "" : getString(
-                    state == NATIVE_BLOCKED ? R.string.notif_text_blocked
-                            : state == NATIVE_CONNECTED ? R.string.notif_text_protected
-                            : R.string.notif_text_connecting));
+            String subtitle = "";
+            if (error) {
+                subtitle = getString(R.string.notif_text_error);
+            } else if (state == NATIVE_BLOCKED) {
+                subtitle = getString(R.string.notif_text_blocked);
+            } else if (state == NATIVE_CONNECTED) {
+                subtitle = getString(R.string.notif_text_protected);
+            } else if (state == NATIVE_CONNECTING) {
+                subtitle = getString(R.string.notif_text_connecting);
+            }
+            tile.setSubtitle(subtitle);
         }
         tile.updateTile();
     }
@@ -69,6 +83,7 @@ public class TodnetTileService extends TileService {
     @Override
     public void onStartListening() {
         super.onStartListening();
+        tileActionError = false;
         updateTile();
     }
 
@@ -85,6 +100,7 @@ public class TodnetTileService extends TileService {
     private void toggleFromTile() {
         new Thread(() -> {
             Handler main = new Handler(Looper.getMainLooper());
+            tileActionError = false;
             try {
                 int state = nativeConnectionState();
                 boolean tunnelBusy = state == NATIVE_CONNECTING
@@ -126,14 +142,33 @@ public class TodnetTileService extends TileService {
                     } catch (Exception e) {
                         android.util.Log.e("TodnetTile",
                                 "starting TodnetVpnService failed", e);
+                        tileActionError = true;
+                        main.post(this::updateTile);
+                        return;
                     }
                 }
-                if (state == NATIVE_DISCONNECTED) {
-                    nativeEnsureStarted();
+                if (state == NATIVE_DISCONNECTED || state == NATIVE_NOT_READY
+                        || state == NATIVE_ERROR) {
+                    int port = nativeEnsureStarted();
+                    if (port <= 0) {
+                        android.util.Log.e("TodnetTile",
+                                "native runtime boot failed (port=" + port + ")");
+                        tileActionError = true;
+                        main.post(this::updateTile);
+                        return;
+                    }
                 }
-                nativeToggleConnection();
+                int rc = nativeToggleConnection();
+                if (rc < 0) {
+                    android.util.Log.e("TodnetTile",
+                            "native toggle refused (rc=" + rc + ")");
+                    tileActionError = true;
+                    main.post(this::updateTile);
+                    return;
+                }
             } catch (Exception e) {
                 android.util.Log.e("TodnetTile", "toggle failed", e);
+                tileActionError = true;
             }
             main.post(this::updateTile);
             // Second refresh once the async toggle has had time to publish

@@ -32,6 +32,14 @@ static APP_STATE: std::sync::Mutex<Option<Arc<tod_api::server::AppState>>> =
 static SERVER: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>> = std::sync::Mutex::new(None);
 #[cfg(target_os = "android")]
 static PORT: std::sync::Mutex<Option<i32>> = std::sync::Mutex::new(None);
+/// CQ-A-05: last Quick Settings tile toggle failure, surfaced through
+/// `nativeConnectionState` as the error code for a short window so an
+/// async `connect_default` refusal (not signed in, no location, network)
+/// is visible on the tile instead of looking like a no-op.
+#[cfg(target_os = "android")]
+static TILE_ERROR: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+#[cfg(target_os = "android")]
+const TILE_ERROR_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 #[cfg(target_os = "android")]
 static SERVICE: std::sync::Mutex<Option<jni::objects::GlobalRef>> = std::sync::Mutex::new(None);
 #[cfg(target_os = "android")]
@@ -447,8 +455,11 @@ pub extern "system" fn Java_org_todnet_rust_TodnetTileService_nativeEnsureStarte
     Java_org_todnet_rust_MainActivity_nativeStart(env, this)
 }
 
-/// Quick Settings tile state: 0 disconnected, 1 connecting, 2 connected,
-/// 3 kill-switch blocked.
+/// Quick Settings tile state (CQ-A-05):
+/// -1 runtime/engine not booted, 0 disconnected, 1 connecting/disconnecting,
+/// 2 connected, 3 kill-switch blocked, 4 error (engine Error state or a
+/// recent tile connect failure). Mirrored by the NATIVE_* constants in
+/// TodnetTileService.java — keep both sides in sync.
 #[cfg(target_os = "android")]
 #[no_mangle]
 pub extern "system" fn Java_org_todnet_rust_TodnetTileService_nativeConnectionState(
@@ -457,32 +468,52 @@ pub extern "system" fn Java_org_todnet_rust_TodnetTileService_nativeConnectionSt
 ) -> jni::sys::jint {
     let engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let Some(engine) = engine else {
-        return 0;
+        return -1;
     };
     let status = engine.status();
     if status.blocked {
         3
     } else {
         match status.state {
-            tod_core::ConnState::Connected => 2,
-            tod_core::ConnState::Connecting | tod_core::ConnState::Disconnecting => 1,
-            _ => 0,
+            tod_core::ConnState::Connected => {
+                *TILE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                2
+            }
+            tod_core::ConnState::Connecting | tod_core::ConnState::Disconnecting => {
+                *TILE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                1
+            }
+            tod_core::ConnState::Error => 4,
+            tod_core::ConnState::Disconnected => {
+                let mut guard = TILE_ERROR.lock().unwrap_or_else(|e| e.into_inner());
+                match *guard {
+                    Some(at) if at.elapsed() <= TILE_ERROR_TTL => 4,
+                    Some(_) => {
+                        *guard = None;
+                        0
+                    }
+                    None => 0,
+                }
+            }
         }
     }
 }
 
 /// Quick Settings tile tap: toggle the tunnel via the stored AppState.
+/// Returns 0 when the action was accepted, -1 when the runtime/engine is
+/// not ready (CQ-A-05: never report success for a no-op).
 #[cfg(target_os = "android")]
 #[no_mangle]
 pub extern "system" fn Java_org_todnet_rust_TodnetTileService_nativeToggleConnection(
     _env: jni::JNIEnv,
     _this: jni::objects::JObject,
 ) -> jni::sys::jint {
+    *TILE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let state = APP_STATE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let rt_guard = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
     let (Some(engine), Some(state), Some(rt)) = (engine, state, rt_guard.as_ref()) else {
-        return 0;
+        return -1;
     };
     rt.handle().clone().spawn(async move {
         let status = engine.status();
@@ -495,6 +526,8 @@ pub extern "system" fn Java_org_todnet_rust_TodnetTileService_nativeToggleConnec
                 tod_core::log::Layer::Platform,
                 format!("tile connect failed: {e}"),
             );
+            *TILE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(std::time::Instant::now());
         }
     });
     0

@@ -212,6 +212,22 @@ Set `TODNET_GUARDIAN_URL=http://127.0.0.1:<capture-port>`, elevate,
 connect: capture server receives **no** Bearer token (real Guardian
 used). Unelevated, the loopback override is honoured as before.
 
+## CQ-A-05 — JNI outcome surfacing (Android device)
+
+1. Force-stop the app while signed out, then tap the Quick Settings tile:
+   the tile ends on the error subtitle ("Connection failed — tap to retry")
+   instead of doing nothing; logcat shows the tile connect failure reason.
+2. Kill the service while connected and tap the tile: state converges to
+   the real Rust state (connecting / disconnected / error), never a stale
+   "Protected"; after an error the tile can retry on the next tap.
+3. Fault-inject a `startService` failure (or revoke background-start under
+   restrictions): the UI shows the denial notice rather than hanging with
+   a pending connect.
+4. `adb logcat | findstr TodnetVpn`: headless boot failure logs
+   `nativeEnsureStarted=-1` and the service demotes (no zombie foreground
+   notification); a missing API token logs `status poll skipped` once, not
+   a repeating silent 401.
+
 ## UX-W-08 — boot / offline honesty (Windows)
 
 1. Start the app with the service slow/stopped: the window shows

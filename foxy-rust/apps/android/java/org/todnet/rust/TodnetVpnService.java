@@ -127,7 +127,10 @@ public class TodnetVpnService extends VpnService {
         return builder.build();
     }
 
-    private void promoteForeground(String title, String text) {
+    /** Returns false when the platform refused foreground promotion.
+     *  Callers that establish a tunnel must not proceed without it
+     *  (CQ-A-05: a non-promoted service is killed by the platform). */
+    private boolean promoteForeground(String title, String text) {
         ensureChannel();
         Notification n = buildNotification(title, text);
         try {
@@ -137,8 +140,10 @@ public class TodnetVpnService extends VpnService {
                 startForeground(NOTIFICATION_ID, n);
             }
             isForeground = true;
+            return true;
         } catch (Exception e) {
             android.util.Log.e("TodnetVpn", "startForeground failed", e);
+            return false;
         }
     }
 
@@ -225,8 +230,21 @@ public class TodnetVpnService extends VpnService {
         if (tunnel == null) {
             return -1;
         }
-        promoteForeground(getString(R.string.notif_title_connecting),
-                getString(R.string.notif_text_connecting));
+        if (!promoteForeground(getString(R.string.notif_title_connecting),
+                getString(R.string.notif_text_connecting))) {
+            // CQ-A-05: never hand Rust a live fd for a service the platform
+            // did not promote — it would be killed without warning. Fail
+            // the establish instead so the engine surfaces a real error.
+            android.util.Log.e("TodnetVpn",
+                    "refusing tunnel: foreground promotion failed");
+            try {
+                tunnel.close();
+            } catch (Exception e) {
+                android.util.Log.w("TodnetVpn", "closing unestablished tunnel failed", e);
+            }
+            tunnel = null;
+            return -1;
+        }
         int fd = tunnel.detachFd();
         tunnel = null;
         tunnelActive = true;
@@ -335,70 +353,12 @@ public class TodnetVpnService extends VpnService {
                 continue;
             }
             try {
-                if (port > 0) {
-                    HttpURLConnection conn = null;
-                    try {
-                        String token = nativeApiToken();
-                        conn = (HttpURLConnection) new URL(
-                                "http://127.0.0.1:" + port + "/api/status").openConnection();
-                        conn.setConnectTimeout(3000);
-                        conn.setReadTimeout(3000);
-                        if (token != null && !token.isEmpty()) {
-                            conn.setRequestProperty("X-Todnet-Token", token);
-                        }
-                        StringBuilder body = new StringBuilder();
-                        try (BufferedReader reader = new BufferedReader(
-                                new InputStreamReader(conn.getInputStream()))) {
-                            String line;
-                            while ((line = reader.readLine()) != null) {
-                                body.append(line);
-                            }
-                        }
-                        JSONObject status = new JSONObject(body.toString());
-                        String state = status.optString("state");
-                        // REL-A-06: Rust truth wins over the cached Java
-                        // flag (the onTunnelClosed callback clears it
-                        // immediately; this reconciles any missed beat).
-                        tunnelActive = !"disconnected".equals(state);
-                        boolean blocked = status.optBoolean("blocked", false);
-                        // UX-W-01/UX-A-01: the shade must tell the truth in
-                        // every state — never "connected/Protected" for a
-                        // connecting, blocked, degraded, or failed tunnel.
-                        String statusError = status.optString("error", "");
-                        String exitError = status.optString("exitError", "");
-                        boolean degraded = ("connected".equals(state))
-                                && ((!statusError.isEmpty() && !"null".equals(statusError))
-                                || (!exitError.isEmpty() && !"null".equals(exitError)));
-                        if ("error".equals(state)) {
-                            promoteForeground(getString(R.string.notif_title_problem),
-                                    getString(R.string.notif_text_error));
-                        } else if (blocked) {
-                            promoteForeground(getString(R.string.notif_title_blocked),
-                                    getString(R.string.notif_text_blocked));
-                        } else if (degraded) {
-                            promoteForeground(getString(R.string.notif_title_problem),
-                                    getString(R.string.notif_text_degraded));
-                        } else if ("connected".equals(state)) {
-                            String country = null;
-                            JSONObject loc = status.optJSONObject("location");
-                            if (loc != null) {
-                                country = loc.optString("countryName", null);
-                            }
-                            promoteForeground(getString(R.string.notif_title),
-                                    country != null && !country.isEmpty()
-                                            ? country : getString(R.string.notif_text_protected));
-                        } else if ("connecting".equals(state) || "disconnecting".equals(state)) {
-                            promoteForeground(getString(R.string.notif_title_connecting),
-                                    getString(R.string.notif_text_connecting));
-                        } else {
-                            demoteForeground();
-                        }
-                        pollErrorLogged = false;
-                    } finally {
-                        if (conn != null) {
-                            conn.disconnect();
-                        }
-                    }
+                if (pollNotificationOnce(port)) {
+                    pollErrorLogged = false;
+                } else if (!pollErrorLogged) {
+                    pollErrorLogged = true;
+                    android.util.Log.w("TodnetVpn",
+                            "status poll skipped: API token unavailable");
                 }
             } catch (Exception e) {
                 // Poll again next round; notification keeps last state.
@@ -412,6 +372,75 @@ public class TodnetVpnService extends VpnService {
                 Thread.sleep(5000);
             } catch (InterruptedException e) {
                 break;
+            }
+        }
+    }
+
+    /** One status poll; returns false when the API token is not ready yet
+     *  (CQ-A-05: an unauthenticated request is a guaranteed 401). */
+    private boolean pollNotificationOnce(int port) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            String token = nativeApiToken();
+            if (token == null || token.isEmpty()) {
+                return false;
+            }
+            conn = (HttpURLConnection) new URL(
+                    "http://127.0.0.1:" + port + "/api/status").openConnection();
+            conn.setConnectTimeout(3000);
+            conn.setReadTimeout(3000);
+            conn.setRequestProperty("X-Todnet-Token", token);
+            StringBuilder body = new StringBuilder();
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream()))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    body.append(line);
+                }
+            }
+            JSONObject status = new JSONObject(body.toString());
+            String state = status.optString("state");
+            // REL-A-06: Rust truth wins over the cached Java
+            // flag (the onTunnelClosed callback clears it
+            // immediately; this reconciles any missed beat).
+            tunnelActive = !"disconnected".equals(state);
+            boolean blocked = status.optBoolean("blocked", false);
+            // UX-W-01/UX-A-01: the shade must tell the truth in
+            // every state — never "connected/Protected" for a
+            // connecting, blocked, degraded, or failed tunnel.
+            String statusError = status.optString("error", "");
+            String exitError = status.optString("exitError", "");
+            boolean degraded = ("connected".equals(state))
+                    && ((!statusError.isEmpty() && !"null".equals(statusError))
+                    || (!exitError.isEmpty() && !"null".equals(exitError)));
+            if ("error".equals(state)) {
+                promoteForeground(getString(R.string.notif_title_problem),
+                        getString(R.string.notif_text_error));
+            } else if (blocked) {
+                promoteForeground(getString(R.string.notif_title_blocked),
+                        getString(R.string.notif_text_blocked));
+            } else if (degraded) {
+                promoteForeground(getString(R.string.notif_title_problem),
+                        getString(R.string.notif_text_degraded));
+            } else if ("connected".equals(state)) {
+                String country = null;
+                JSONObject loc = status.optJSONObject("location");
+                if (loc != null) {
+                    country = loc.optString("countryName", null);
+                }
+                promoteForeground(getString(R.string.notif_title),
+                        country != null && !country.isEmpty()
+                                ? country : getString(R.string.notif_text_protected));
+            } else if ("connecting".equals(state) || "disconnecting".equals(state)) {
+                promoteForeground(getString(R.string.notif_title_connecting),
+                        getString(R.string.notif_text_connecting));
+            } else {
+                demoteForeground();
+            }
+            return true;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
             }
         }
     }
@@ -552,12 +581,20 @@ public class TodnetVpnService extends VpnService {
         }
         if (!tunnelActive && (intent == null
                 || !ACTION_STOP_FOREGROUND.equals(intent.getAction()))) {
+            int port = -1;
             try {
-                nativeEnsureStarted();
+                port = nativeEnsureStarted();
             } catch (Exception e) {
-                android.util.Log.e("TodnetVpn", "headless boot failed", e);
+                android.util.Log.e("TodnetVpn", "headless boot threw", e);
             }
-            if (systemStart && !tunnelActive) {
+            if (port <= 0) {
+                // CQ-A-05: a failed boot must not leave a promoted zombie.
+                android.util.Log.e("TodnetVpn",
+                        "headless boot failed (nativeEnsureStarted=" + port + ")");
+                if (systemStart && !tunnelActive) {
+                    demoteForeground();
+                }
+            } else if (systemStart && !tunnelActive) {
                 // If the boot never establishes (signed out / consent /
                 // failure), demote so the system surfaces its own
                 // Always-on notification instead of a zombie service.

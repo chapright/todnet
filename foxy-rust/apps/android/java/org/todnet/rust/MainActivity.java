@@ -345,7 +345,10 @@ public class MainActivity extends Activity {
         try {
             startService(new Intent(MainActivity.this, TodnetVpnService.class));
         } catch (IllegalStateException | SecurityException e) {
+            // CQ-A-05/REL-A-12: report the refusal to JS instead of leaving
+            // the pending connect armed for a callback that will never come.
             android.util.Log.w("Todnet", "could not start VpnService from bridge", e);
+            runOnUiThread(() -> reportVpnPermissionToJs(false));
             return false;
         }
         return true;
