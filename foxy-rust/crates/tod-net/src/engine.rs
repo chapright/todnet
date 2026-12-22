@@ -747,6 +747,10 @@ pub struct Engine {
     connect_cancel: Mutex<Option<(u64, tokio::sync::watch::Sender<bool>)>>,
     socks: Mutex<Option<SocksServer>>,
     http: Mutex<Option<HttpProxyServer>>,
+    /// REL-W-09: generation that published the current listener slots;
+    /// scoped teardown only closes slots its owner published, so a stale
+    /// cancel/teardown can never close a newer generation's listeners.
+    listeners_gen: Mutex<u64>,
     tun: Mutex<Option<crate::tun::TunHandle>>,
     /// A TUN adapter held back by the kill switch after a tunnel failure:
     /// routes and address stay in force, but the forwarder is stopped so
@@ -819,6 +823,12 @@ pub struct Engine {
 /// answered with an immediate TLS EOF, so retries are spread over this
 /// window instead of being burned in one burst.
 const REBUILD_BUDGET: Duration = Duration::from_secs(60);
+
+/// REL-W-09: overall ceiling for one connect attempt. Generous vs the
+/// per-phase caps (slow-but-working machines), but bounded well under
+/// the UI's 120 s client abort so a dead resolver/edge names its phase
+/// instead of hanging past the user's own timeout.
+const CONNECT_BUDGET: Duration = Duration::from_secs(100);
 
 /// Grace period before the first replacement dial. The edge (or a local
 /// resolver proxy) drops connections that arrive while the closed session is
@@ -1074,6 +1084,7 @@ impl Engine {
             generation: Mutex::new(0),
             connect_cancel: Mutex::new(None),
             socks: Mutex::new(None),
+            listeners_gen: Mutex::new(0),
             http: Mutex::new(None),
             tun: Mutex::new(None),
             blocked_tun: Mutex::new(None),
@@ -1359,7 +1370,26 @@ impl Engine {
         self.stop_pass_renewal();
         self.rapid_deaths.store(0, Ordering::Relaxed);
 
-        let result = self.connect_inner(cfg, gen, cancel_rx).await;
+        let result = match tokio::time::timeout(
+            CONNECT_BUDGET,
+            self.connect_inner(cfg, gen, cancel_rx),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                let phase = self
+                    .status
+                    .lock()
+                    .phase
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string());
+                Err(format!(
+                    "connect timed out after {}s (phase: {phase})",
+                    CONNECT_BUDGET.as_secs()
+                ))
+            }
+        };
         {
             let mut pending = self.connect_cancel.lock();
             if pending
@@ -1410,7 +1440,7 @@ impl Engine {
                         st.reconnecting = false;
                         st.connecting_since = None;
                     });
-                    self.teardown_listeners().await;
+                    self.teardown_listeners(gen).await;
                 }
                 Err(e)
             }
@@ -1422,7 +1452,7 @@ impl Engine {
         // status. If the attempt finishes first, cancel observes Connected
         // and does nothing; if cancel wins, the attempt cannot publish a
         // connected session afterwards.
-        let (gen, had_resources) = {
+        let (gen, had_resources, owner_gen) = {
             let mut generation = self.generation.lock();
             let mut status = self.status.lock();
             if status.state != ConnState::Connecting {
@@ -1454,7 +1484,10 @@ impl Engine {
                 || self.http.lock().is_some()
                 || self.tun.lock().is_some()
                 || self.session.lock().is_some();
-            (gen, had_resources)
+            // REL-W-09: remember which generation published the slots so
+            // the teardown below cannot close a newer connect's listeners.
+            let owner_gen = *self.listeners_gen.lock();
+            (gen, had_resources, owner_gen)
         };
         tod_core::log::info_at(
             tod_core::log::Layer::Application,
@@ -1484,7 +1517,7 @@ impl Engine {
                 tun.close().await;
             }
         }
-        self.teardown_listeners().await;
+        self.teardown_listeners(owner_gen).await;
         if kill_switch && self.blocked_tun.lock().is_none() {
             // Proxy mode: keep the dialer blocked so nothing escapes via
             // the (now stopped) local listeners' dialer paths.
@@ -1741,15 +1774,20 @@ impl Engine {
             // EOF, Windows IP-stack stop) transition the engine out of
             // Connected instead of blackholing silently (REL-W-03).
             crate::tun::set_tunnel_lost_hook(std::sync::Arc::downgrade(self));
-            match crate::tun::start_tun(
-                self.dialer.clone(),
-                self.stats.clone(),
-                edge.ips.clone(),
-                cfg.kill_switch,
-                &cfg.doh_endpoint,
-            )
-            .await
-            {
+            // REL-W-09: race TUN start against cancel — its netsh/route
+            // sequence has no internal deadline and must not outlive a
+            // user cancel by tens of seconds.
+            let tun_result = tokio::select! {
+                _ = cancel_rx.changed() => Err("cancelled".to_string()),
+                r = crate::tun::start_tun(
+                    self.dialer.clone(),
+                    self.stats.clone(),
+                    edge.ips.clone(),
+                    cfg.kill_switch,
+                    &cfg.doh_endpoint,
+                ) => r,
+            };
+            match tun_result {
                 Ok(h) => {
                     // Android: the TUN just came up; protect() before it
                     // existed does not stick, so re-protect the edge socket.
@@ -1771,7 +1809,11 @@ impl Engine {
                     {
                         *current = None;
                     }
-                    return Err(format!("TUN mode: {e}"));
+                    return Err(if e == "cancelled" {
+                        e
+                    } else {
+                        format!("TUN mode: {e}")
+                    });
                 }
             }
         } else {
@@ -1843,6 +1885,7 @@ impl Engine {
                 *self.socks.lock() = socks.take();
                 old_http = self.http.lock().take();
                 *self.http.lock() = http.take();
+                *self.listeners_gen.lock() = gen;
                 old_tun_slot = self.tun.lock().take();
                 *self.tun.lock() = tun_handle.take();
                 status.state = ConnState::Connected;
@@ -2294,7 +2337,7 @@ impl Engine {
                 tun.close().await;
             }
         }
-        self.teardown_listeners().await;
+        self.teardown_listeners(gen).await;
         if !kill_switch {
             self.sysproxy.lock().restore();
             self.set_proxy_owned(false);
@@ -2881,6 +2924,9 @@ impl Engine {
     }
 
     pub async fn disconnect(&self) {
+        // REL-W-09: the generation that published the current listener
+        // slots; scoped teardown below must not close a newer connect's.
+        let owner_gen = *self.listeners_gen.lock();
         // REL-W-07: publish Disconnecting up front (preserving `blocked`)
         // so UI/tray/API never show a stale Connected through the whole
         // teardown window. The final Disconnected write below stays
@@ -2909,7 +2955,7 @@ impl Engine {
         if let Some(t) = tun {
             t.close().await;
         }
-        self.teardown_listeners().await;
+        self.teardown_listeners(owner_gen).await;
         // Abort teardown cleanup if a newer connect started meanwhile.
         if *self.generation.lock() != gen {
             return;
@@ -3056,6 +3102,8 @@ impl Engine {
     }
 
     async fn tunnel_lost_inner(self: &Arc<Self>, reason: &str, revoked_by_os: bool) {
+        // REL-W-09: capture the publishing generation before bumping ours.
+        let owner_gen = *self.listeners_gen.lock();
         let gen = {
             let mut generation = self.generation.lock();
             *generation += 1;
@@ -3094,7 +3142,7 @@ impl Engine {
                 t.close().await;
             }
         }
-        self.teardown_listeners().await;
+        self.teardown_listeners(owner_gen).await;
         if !kill_switch {
             self.sysproxy.lock().restore();
             self.set_proxy_owned(false);
@@ -3138,13 +3186,20 @@ impl Engine {
         self.notify_tunnel_closed();
     }
 
-    async fn teardown_listeners(&self) {
-        // Tear down the upstream first so in-flight CONNECTs fail at once.
-        // This also matches the lock order used when a connection is
-        // published (session, then listeners).
-        *self.session.lock() = None;
-        let socks = self.socks.lock().take();
-        let http = self.http.lock().take();
+    /// REL-W-09: generation-scoped listener teardown. Only slots the
+    /// owning generation published are taken/closed; a stale teardown
+    /// racing a fresh connect leaves the new generation's listeners
+    /// untouched. The generation lock serializes against publication
+    /// (same lock order: generation → session/listeners).
+    async fn teardown_listeners(&self, owner_gen: u64) {
+        let (socks, http) = {
+            let _generation = self.generation.lock();
+            if *self.listeners_gen.lock() != owner_gen {
+                return;
+            }
+            *self.session.lock() = None;
+            (self.socks.lock().take(), self.http.lock().take())
+        };
         if let Some(s) = socks {
             s.close().await;
         }
@@ -3896,6 +3951,26 @@ mod tests {
         drop(guard);
         task.await.unwrap();
         assert_eq!(engine.status().state, ConnState::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn scoped_teardown_only_closes_owner_generation() {
+        // REL-W-09: a stale teardown (wrong owner gen) must leave a newer
+        // generation's listeners untouched; the owner's teardown closes.
+        let engine = Engine::new();
+        let server = crate::socks5::SocksServer::bind(
+            "127.0.0.1:0",
+            engine.dialer.clone(),
+            engine.stats.clone(),
+        )
+        .await
+        .unwrap();
+        *engine.socks.lock() = Some(server);
+        *engine.listeners_gen.lock() = 5;
+        engine.teardown_listeners(9).await;
+        assert!(engine.socks.lock().is_some(), "stale teardown closed new slots");
+        engine.teardown_listeners(5).await;
+        assert!(engine.socks.lock().is_none(), "owner teardown did not close");
     }
 
     #[test]

@@ -184,6 +184,14 @@ the 600 s cooldown. Switch location manually and retry identically:
 record whether the refusal follows the edge or the destination (decides
 whether rotation helps at all; never expect direct fallback).
 
+## REL-W-09 — connect budget + cancel races
+
+Blackhole-resolver VM (user-changed DNS): connect must fail with
+"connect timed out after 100s (phase: …)" before the UI's 120 s abort.
+Instrumented slow TUN start: cancel mid-start lands promptly; immediate
+reconnect afterwards publishes cleanly (no new-generation listener
+closures in the log).
+
 ## REL-W-05 — kill switch must fail closed (proxy mode)
 
 1. Windows VM: make the Internet Settings registry key read-only for the
