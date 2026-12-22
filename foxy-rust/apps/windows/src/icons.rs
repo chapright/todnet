@@ -46,6 +46,15 @@ pub fn tray_icon(ico: &[u8], size: u32) -> tray_icon::Icon {
         .unwrap_or_else(|_| tray_icon::Icon::from_rgba(vec![0, 0, 0, 255], 1, 1).unwrap())
 }
 
+/// PLT-W-14: physical pixel size for a logical icon size at `dpi`
+/// (96 = 100%). Zero DPI (query failed) keeps the logical size.
+pub fn icon_size_for_dpi(logical_px: u32, dpi: u32) -> u32 {
+    if dpi == 0 || logical_px == 0 {
+        return logical_px.max(1);
+    }
+    (((logical_px as u64) * (dpi as u64) + 48) / 96).max(1) as u32
+}
+
 /// PLT-W-08: tray art per engine state. The icon used to be binary (bright
 /// fox only for Connected, cold fox for everything else — blocked, the most
 /// "protected" state, got the disconnected art). Badged variants are drawn
@@ -178,6 +187,18 @@ mod tests {
         // Red badge present for Blocked, amber for Connecting (corner pixel).
         assert_eq!(px(&blocked, w - 3, h - 3)[0], 220);
         assert_eq!(px(&connecting, w - 3, h - 3)[0], 217);
+    }
+
+    #[test]
+    fn icon_size_scales_with_dpi() {
+        // PLT-W-14: 16px small icon at 96/144/192 dpi, zero-dpi fallback.
+        use super::icon_size_for_dpi;
+        assert_eq!(icon_size_for_dpi(16, 96), 16);
+        assert_eq!(icon_size_for_dpi(16, 144), 24);
+        assert_eq!(icon_size_for_dpi(16, 192), 32);
+        assert_eq!(icon_size_for_dpi(32, 120), 40);
+        assert_eq!(icon_size_for_dpi(16, 0), 16);
+        assert_eq!(icon_size_for_dpi(16, 72), 12);
     }
 
     #[test]

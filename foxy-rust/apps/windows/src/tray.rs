@@ -16,6 +16,10 @@ pub struct Tray {
     quit_id: muda::MenuId,
     toggle: MenuItem,
     last_state: (tod_core::ConnState, bool),
+    /// PLT-W-14: physical icon size last applied; poll_events re-queries it
+    /// so a DPI change (monitor move, scaling toggle) resizes the icon even
+    /// between connection-state changes.
+    icon_size: u32,
     notice_until: parking_lot::Mutex<Option<std::time::Instant>>,
     /// PLT-W-10: posts an event-loop wake at notice expiry (the loop
     /// otherwise sleeps in ControlFlow::Wait and the tooltip never reverts).
@@ -50,12 +54,29 @@ fn tray_art_for(
     }
 }
 
-/// Small-icon size in physical pixels for the current system DPI
-/// (SM_CXSMICON via GetSystemMetricsForDpi), falling back to 32px.
+/// Small-icon size in physical pixels. PLT-W-14: sized from the primary
+/// monitor's effective DPI (the tray lives on the primary taskbar in the
+/// common case; system DPI is the fallback). SM_CXSMICON is 16 logical px.
 fn tray_icon_size() -> u32 {
-    use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, GetSystemMetricsForDpi};
     use windows::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
     unsafe {
+        let monitor = MonitorFromPoint(
+            windows::Win32::Foundation::POINT { x: 0, y: 0 },
+            MONITOR_DEFAULTTOPRIMARY,
+        );
+        let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+        // MONITOR_DPI_TYPE MDT_EFFECTIVE_DPI = 0.
+        let _ = GetDpiForMonitor(
+            monitor,
+            windows::Win32::UI::HiDpi::MONITOR_DPI_TYPE(0),
+            &mut dpi_x,
+            &mut dpi_y,
+        );
+        if dpi_x > 0 {
+            return crate::icons::icon_size_for_dpi(16, dpi_x);
+        }
         let dpi = GetDpiForSystem();
         if dpi > 0 {
             let px = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
@@ -174,6 +195,7 @@ pub fn create_tray(engine: &Arc<Engine>, _url: &str, fa: bool) -> anyhow::Result
         quit_id,
         toggle,
         last_state: (st.state, st.blocked),
+        icon_size: tray_icon_size(),
         notice_until: parking_lot::Mutex::new(None),
         wake_hook: parking_lot::Mutex::new(None),
     })
@@ -264,6 +286,17 @@ pub fn poll_events(
         if is_show_click(&ev) {
             show();
         }
+    }
+    // PLT-W-14: resize the icon if the display DPI changed since it was
+    // last applied (WM_DPICHANGED wakes the loop; this check is the belt).
+    let size = tray_icon_size();
+    if size != tray.icon_size {
+        tray.icon_size = size;
+        let st0 = engine.status();
+        let _ = tray._tray.set_icon(Some(crate::icons::tray_icon_art(
+            tray_art_for(st0.state, st0.blocked),
+            size,
+        )));
     }
     // Keep the state-worth of the icon in step with the engine: the
     // connected fox is bright, the cold one is not, so the tray says what

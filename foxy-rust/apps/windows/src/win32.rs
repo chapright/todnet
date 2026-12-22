@@ -70,6 +70,10 @@ const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 // PLT-W-09 session/power coverage.
 const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+/// PLT-W-14: DPI changed (window moved to another monitor / scaling
+/// changed). tao handles the window itself; we additionally wake the loop
+/// so the tray icon is re-sized for the new DPI.
+const WM_DPICHANGED: u32 = 0x02E0;
 const WTS_CONSOLE_CONNECT: usize = 1;
 const WTS_REMOTE_CONNECT: usize = 3;
 const WTS_SESSION_LOGON: usize = 5;
@@ -187,6 +191,16 @@ unsafe extern "system" fn lifecycle_subclass_proc(
                     tod_core::log::Layer::Platform,
                     "session-end budget nearly spent; deferring block-rule recovery to next launch",
                 );
+            }
+        }
+        WM_DPICHANGED => {
+            // PLT-W-14: wake the loop so tray::poll_events re-sizes the tray
+            // icon; falling through to DefSubclassProc lets tao apply the
+            // suggested rect to the window itself.
+            if let Ok(guard) = SUBCLASS_PROXY.lock() {
+                if let Some(proxy) = guard.as_ref() {
+                    let _ = proxy.send_event(NativeWindowEvent::TrayWake);
+                }
             }
         }
         WM_POWERBROADCAST
@@ -1381,10 +1395,17 @@ pub fn run_window(
 
     // Icons: window (title bar / Alt-Tab small), taskbar (big) and the
     // tray later in `tray::create_tray` share the one embedded fox.
-    if let Some(icon) = crate::icons::window_icon(crate::icons::APP_ICON, 32) {
+    // PLT-W-14: size them at this window's monitor DPI instead of fixed
+    // 32/16 px, so they stay sharp on scaled displays.
+    let window_dpi = unsafe {
+        windows::Win32::UI::HiDpi::GetDpiForWindow(HWND(window.hwnd() as *mut _))
+    };
+    let big = crate::icons::icon_size_for_dpi(32, window_dpi);
+    let small = crate::icons::icon_size_for_dpi(16, window_dpi);
+    if let Some(icon) = crate::icons::window_icon(crate::icons::APP_ICON, big) {
         window.set_taskbar_icon(Some(icon));
     }
-    if let Some(icon) = crate::icons::window_icon(crate::icons::APP_ICON, 16) {
+    if let Some(icon) = crate::icons::window_icon(crate::icons::APP_ICON, small) {
         window.set_window_icon(Some(icon));
     }
 
