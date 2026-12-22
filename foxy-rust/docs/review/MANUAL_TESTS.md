@@ -51,6 +51,14 @@ fix pass; these are for the user's device(s).
    (`netsh namespace show policy`) unchanged.
 2. Two headless copies: the second refuses the same way.
 
+## SPD-W-02 — connect-path timing (Windows)
+
+Before/after (code-derived, **not** live-measured here): control-plane warm
+loop was sequential on every connect (up to 3 hosts × 3 s); now a background
+task. Edge DNS was unbounded; now capped at 5 s.
+On the user's machine: verbose-log timestamps across two connects (normal +
+blocked-reconnect) — warm step must no longer serialise the normal path.
+
 ## UX-W-01 / REL-W-03 — silent breakage must look broken
 
 1. Windows TUN: connect, then kill the forwarder's stack path via a debug

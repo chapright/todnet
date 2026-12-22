@@ -21,7 +21,7 @@ Statuses: TODO / DONE / DONE-NEEDS-DEVICE-TEST / NOT-REPRODUCED / BLOCKED / NEED
 | # | Finding | Sev | Plat | Short title | Status | Commit | How verified |
 |---|---|---|---|---|---|---|---|
 | 1 | REL-W-04 | High | W | Second `--headless` runs recovery before single-instance mutex, strips live tunnel's protections | DONE-NEEDS-DEVICE-TEST | fix(REL-W-04): headless claims single-instance mutex before recovery | windows release build passes; mutex/recovery order code-verified (acquire_single_instance_wait ZERO at run_headless top, guard held for lifetime); refusal test in MANUAL_TESTS (not run live: headless recovery must not touch this machine) |
-| 2 | SPD-W-02 | High | Both | Serial connect phases; Windows warm-cache loop every connect is pure overhead normally; unguarded edge DNS | TODO | | |
+| 2 | SPD-W-02 | High | Both | Serial connect phases; Windows warm-cache loop every connect is pure overhead normally; unguarded edge DNS | DONE-NEEDS-DEVICE-TEST | fix(SPD-W-02): background control-plane warm; 5s edge DNS cap | 94 Rust tests pass (new normalize/resolution-cap test); windows release + android check build; live connect timing not measured (code-derived before/after in MANUAL_TESTS) |
 | 3 | RES-W-01 | High | Both | Flag background: 30 fps canvas + backdrop blur continuously while visible and connected | TODO | | |
 | 4 | CQ-A-03 | High | A | `ndk-context` `Once` + GlobalRef replacement → dangling context after stop/start; Activity-fallback leak | TODO | | |
 | 5 | CQ-W-01 | High | Both | `accounts.save()` discarded after FxA token rotation (login/refresh) → silent permanent sign-out; Android encrypt-failure silently plaintext | TODO | | |

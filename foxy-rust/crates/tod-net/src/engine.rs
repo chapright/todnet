@@ -1318,11 +1318,14 @@ impl Engine {
         if !edge.ips.is_empty() {
             *self.last_edge_ips.lock() = Some((location.host.clone(), edge.ips.clone()));
         }
-        // Cache control-plane IPs now, while DNS still resolves normally, so
-        // a future kill-switch reconnect can pin them offline (see
-        // pin_control_plane_hosts).
+        // Cache control-plane IPs while DNS still resolves normally, so a
+        // future kill-switch reconnect can pin them offline (see
+        // pin_control_plane_hosts). SPD-W-02: warm in the BACKGROUND — the
+        // sequential loop (up to 3 hosts × 3 s) was pure added latency on
+        // every normal connect; its only consumer is the blocked/rebuild
+        // pinning path, which also resolves fresh with a cache fallback.
         #[cfg(target_os = "windows")]
-        warm_control_plane_cache().await;
+        tokio::spawn(warm_control_plane_cache());
         tod_core::log::info_at(
             tod_core::log::Layer::Network,
             format!(

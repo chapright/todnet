@@ -132,13 +132,30 @@ pub async fn normalize_proxy_url(host: &str) -> anyhow::Result<EdgeAddr> {
     };
     // Resolve now, while no tunnel exists (used for rebuilds in TUN mode).
     // Async resolution keeps a stalled resolver from blocking a Tokio worker.
+    // SPD-W-02: cap the lookup at ~5 s — an unbounded resolver await on the
+    // connect path made a sick resolver cost its full OS timeout (tens of
+    // seconds) before any TLS attempt could start. On timeout we proceed
+    // with no IPs, exactly like a lookup failure (dial falls back to the
+    // hostname / cached rebuild IPs).
     let resolve_started = std::time::Instant::now();
-    let mut ips = match tokio::net::lookup_host((hostname.as_str(), port)).await {
-        Ok(addrs) => addrs.map(|a| a.ip()).collect::<Vec<_>>(),
-        Err(e) => {
+    let lookup = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host((hostname.clone(), port)),
+    )
+    .await;
+    let mut ips = match lookup {
+        Ok(Ok(addrs)) => addrs.map(|a| a.ip()).collect::<Vec<_>>(),
+        Ok(Err(e)) => {
             tod_core::log::debug_at(
                 tod_core::log::Layer::Network,
                 format!("edge DNS host={hostname} failed: {e}"),
+            );
+            Vec::new()
+        }
+        Err(_) => {
+            tod_core::log::debug_at(
+                tod_core::log::Layer::Network,
+                format!("edge DNS host={hostname} timed out after 5s"),
             );
             Vec::new()
         }
@@ -1541,6 +1558,30 @@ mod tests {
 
         session.close();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn normalize_proxy_url_parses_literal_and_caps_resolution() {
+        // SPD-W-02: parsing stays intact under the 5 s resolution cap; an
+        // IP literal needs no DNS at all.
+        let edge = normalize_proxy_url("https://127.0.0.1:2499/path")
+            .await
+            .unwrap();
+        assert_eq!(edge.host, "127.0.0.1");
+        assert_eq!(edge.port, 2499);
+        assert!(edge.ips.iter().any(|ip| ip.is_ipv4()));
+        // An unresolvable name returns (empty ips) instead of hanging the
+        // connect path on the OS resolver timeout.
+        let started = std::time::Instant::now();
+        let edge = normalize_proxy_url("nonexistent-host.invalid:2499")
+            .await
+            .unwrap();
+        assert_eq!(edge.host, "nonexistent-host.invalid");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(8),
+            "resolution cap not applied: {:?}",
+            started.elapsed()
+        );
     }
 
     /// Regression: with the h2 default connection window (64KiB shared by
