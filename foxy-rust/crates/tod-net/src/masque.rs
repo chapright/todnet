@@ -11,6 +11,7 @@
 //! what Mozilla's edges accept for CONNECT on port 2499).
 
 use std::fmt;
+use std::future::Future as _;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -18,6 +19,18 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+
+/// Local hard cap on simultaneously open CONNECT streams. A hostile local
+/// client could otherwise open unlimited streams, each with a large H2
+/// receive window, and exhaust memory or get the whole edge rate-limited.
+const LOCAL_MAX_CONNECT_STREAMS: usize = 128;
+
+/// SPD-W-04: when the stream gate is full, wait this long for a closing
+/// tunnel before failing the flow with a retryable error. Browsers burst
+/// connections, so transient churn gets a short grace; a long-lived
+/// saturation fails fast instead of parking the flow for the whole session
+/// timeout inside the H2 driver.
+const STREAM_SLOT_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(thiserror::Error)]
 pub enum MasqueError {
@@ -27,6 +40,8 @@ pub enum MasqueError {
     ConnectRejected { status: u16, body: String },
     #[error("proxy CONNECT timed out after {0:?}")]
     OpenTimeout(Duration),
+    #[error("upstream proxy concurrent stream limit reached (limit={limit})")]
+    StreamLimit { limit: usize },
     #[error("no usable upstream proxy session")]
     NoSession,
     #[error("upstream proxy session became unhealthy: {0}")]
@@ -86,6 +101,10 @@ impl fmt::Debug for MasqueError {
             MasqueError::OpenTimeout(duration) => f
                 .debug_tuple("MasqueError::OpenTimeout")
                 .field(duration)
+                .finish(),
+            MasqueError::StreamLimit { limit } => f
+                .debug_struct("MasqueError::StreamLimit")
+                .field("limit", limit)
                 .finish(),
             MasqueError::NoSession => f.write_str("MasqueError::NoSession"),
             MasqueError::Unhealthy(reason) => f
@@ -221,10 +240,9 @@ struct H2Handle {
     /// HeaderValue conversion + token clone on every CONNECT.
     auth_cache: parking_lot::Mutex<Option<(String, http::HeaderValue)>>,
     in_flight: Arc<AtomicI64>,
-    /// Hard cap on simultaneously open CONNECT streams. A hostile local
-    /// client could otherwise open unlimited streams, each with a 1 MB H2
-    /// window, and exhaust memory or get the whole edge rate-limited.
-    capacity: Arc<tokio::sync::Semaphore>,
+    /// SPD-W-04: CONNECT stream gate clamped to the peer's advertised
+    /// SETTINGS_MAX_CONCURRENT_STREAMS (bounded by the local 128 cap).
+    gate: Arc<StreamGate>,
     next_stream: AtomicU64,
     proxy_host: String,
     timeout: Duration,
@@ -243,6 +261,152 @@ struct H2Handle {
     /// before any VPN exists does not stick when routes later change.
     #[cfg(target_os = "android")]
     edge_fd: Option<std::os::unix::io::RawFd>,
+}
+
+/// SPD-W-04: per-session CONNECT stream gate. The effective limit is the
+/// smaller of `LOCAL_MAX_CONNECT_STREAMS` and the peer's advertised
+/// `SETTINGS_MAX_CONCURRENT_STREAMS`. The gate is a tiny mutex + Notify
+/// rather than a fixed-size semaphore because the peer limit is learned
+/// dynamically from the HTTP/2 connection and may be smaller than 128.
+struct StreamGate {
+    active: parking_lot::Mutex<usize>,
+    limit: std::sync::atomic::AtomicUsize,
+    changed: tokio::sync::Notify,
+}
+
+struct StreamPermit {
+    gate: Arc<StreamGate>,
+}
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) {
+        {
+            let mut active = self.gate.active.lock();
+            *active = active.saturating_sub(1);
+        }
+        self.gate.changed.notify_waiters();
+    }
+}
+
+enum TryAcquire {
+    Acquired(StreamPermit),
+    Full { active: usize, limit: usize },
+    NoStreams,
+}
+
+enum SlotError {
+    NoStreams,
+    Full { active: usize, limit: usize },
+}
+
+impl StreamGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: parking_lot::Mutex::new(0),
+            limit: std::sync::atomic::AtomicUsize::new(LOCAL_MAX_CONNECT_STREAMS),
+            changed: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn effective_limit(&self) -> usize {
+        self.limit.load(Ordering::Relaxed)
+    }
+
+    /// Mirrors h2's current peer `MAX_CONCURRENT_STREAMS`. Returns the new
+    /// effective limit when it changed. A value of 0 means the edge allows
+    /// no new CONNECT streams.
+    fn set_peer_limit(&self, remote: usize) -> Option<usize> {
+        let effective = remote.min(LOCAL_MAX_CONNECT_STREAMS);
+        let previous = self.limit.swap(effective, Ordering::Relaxed);
+        if previous != effective {
+            self.changed.notify_waiters();
+            Some(effective)
+        } else {
+            None
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> TryAcquire {
+        let limit = self.effective_limit();
+        if limit == 0 {
+            return TryAcquire::NoStreams;
+        }
+        let mut active = self.active.lock();
+        if *active < limit {
+            *active += 1;
+            TryAcquire::Acquired(StreamPermit { gate: self.clone() })
+        } else {
+            TryAcquire::Full {
+                active: *active,
+                limit,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn active(&self) -> usize {
+        *self.active.lock()
+    }
+}
+
+/// Waits for a CONNECT stream slot within a short grace period, failing
+/// fast with a retryable limit error instead of queueing inside h2 until
+/// the session timeout.
+async fn acquire_stream_slot(
+    gate: &Arc<StreamGate>,
+    deadline: tokio::time::Instant,
+) -> Result<StreamPermit, SlotError> {
+    let wait_deadline = deadline.min(tokio::time::Instant::now() + STREAM_SLOT_GRACE);
+    loop {
+        let notified = gate.changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        match gate.try_acquire() {
+            TryAcquire::Acquired(permit) => return Ok(permit),
+            TryAcquire::NoStreams => return Err(SlotError::NoStreams),
+            TryAcquire::Full { active, limit } => {
+                if tokio::time::timeout_at(wait_deadline, notified).await.is_err() {
+                    return Err(SlotError::Full { active, limit });
+                }
+            }
+        }
+    }
+}
+
+/// Drives the h2 connection while mirroring the peer's advertised
+/// `MAX_CONCURRENT_STREAMS` into the stream gate.
+async fn drive_h2_connection<T>(
+    connection: h2::client::Connection<T, Bytes>,
+    gate: Arc<StreamGate>,
+    host: String,
+) -> Result<(), h2::Error>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut connection = Box::pin(connection);
+    let mut last_remote = usize::MAX;
+    std::future::poll_fn(move |cx| {
+        let result = connection.as_mut().poll(cx);
+        let remote = connection.max_concurrent_send_streams();
+        if remote != last_remote {
+            last_remote = remote;
+            if let Some(effective) = gate.set_peer_limit(remote) {
+                let remote_label = if remote == usize::MAX {
+                    "unbounded".to_string()
+                } else {
+                    remote.to_string()
+                };
+                tod_core::log::info_at(
+                    tod_core::log::Layer::Presentation,
+                    format!(
+                        "HTTP/2 peer MAX_CONCURRENT_STREAMS={remote_label} effective_limit={effective} host={host}"
+                    ),
+                );
+            }
+        }
+        result
+    })
+    .await
 }
 
 impl H2Handle {
@@ -654,15 +818,18 @@ pub async fn dial_h2(
         ),
     );
 
+    let gate = StreamGate::new();
     let alive = Arc::new(AtomicBool::new(true));
     let (dead_tx, dead_rx) = tokio::sync::watch::channel(false);
     let conn_dead = dead_tx.clone();
     let keepalive_dead = dead_tx.clone();
     let alive2 = alive.clone();
+    let conn_gate = gate.clone();
+    let conn_host = edge.host.clone();
     let conn = tokio::spawn(async move {
         let started = std::time::Instant::now();
-        let result = connection.await; // drive the connection
-                                       // h2's Debug/Display representations may contain raw remote debug
+        let result = drive_h2_connection(connection, conn_gate, conn_host).await;
+        // h2's Debug/Display representations may contain raw remote debug
                                        // bytes. Log only the protocol reason, never the opaque payload.
         let outcome = match &result {
             Ok(()) => "ok".to_string(),
@@ -843,7 +1010,7 @@ pub async fn dial_h2(
             token,
             auth_cache: parking_lot::Mutex::new(None),
             in_flight,
-            capacity: Arc::new(tokio::sync::Semaphore::new(128)),
+            gate,
             next_stream: AtomicU64::new(1),
             proxy_host: if edge.port == 443 {
                 edge.host.clone()
@@ -977,24 +1144,35 @@ impl MasqueSession {
         // its socket) forever with no error to the caller.
         let authority = canonical_authority(authority)?;
         let timeout = self.handle.timeout;
+        let started = std::time::Instant::now();
         let deadline = tokio::time::Instant::now() + timeout;
         // Wait for a slot rather than opening an unbounded number of streams.
-        // The permit is owned so the TunnelConn can hold it until it closes.
-        let _permit =
-            tokio::time::timeout_at(deadline, self.handle.capacity.clone().acquire_owned())
-                .await
-                .map_err(|_| {
+        // SPD-W-04: the gate is clamped to the peer's MAX_CONCURRENT_STREAMS;
+        // the permit is owned so the TunnelConn holds it until it closes.
+        let _permit = acquire_stream_slot(&self.handle.gate, deadline)
+            .await
+            .map_err(|error| match error {
+                SlotError::NoStreams => {
                     tod_core::log::warn_at(
                         tod_core::log::Layer::Session,
                         format!(
-                    "flow={flow_id} CONNECT timeout phase=capacity target={authority} in_flight={}",
-                    self.handle.in_flight.load(Ordering::Relaxed)
-                ),
+                            "flow={flow_id} CONNECT refused: edge advertises MAX_CONCURRENT_STREAMS=0 target={authority}"
+                        ),
                     );
-                    self.request_liveness_probe();
-                    MasqueError::OpenTimeout(timeout)
-                })?
-                .map_err(|_| MasqueError::Unhealthy("CONNECT capacity closed".to_string()))?;
+                    MasqueError::StreamLimit { limit: 0 }
+                }
+                SlotError::Full { active, limit } => {
+                    tod_core::log::throttled_at(
+                        tod_core::log::Layer::Session,
+                        &format!("stream-limit:{}", self.handle.proxy_host),
+                        format!(
+                            "flow={flow_id} CONNECT refused at stream limit limit={limit} active={active} target={authority} waited_ms={}",
+                            started.elapsed().as_millis()
+                        ),
+                    );
+                    MasqueError::StreamLimit { limit }
+                }
+            })?;
         let stream_id = self.handle.next_stream.fetch_add(1, Ordering::Relaxed);
         let in_flight = self.handle.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
         let _in_flight_guard = InFlightGuard {
@@ -1005,7 +1183,7 @@ impl MasqueSession {
                 tod_core::log::Layer::Session,
                 &format!("queue:{}", self.handle.proxy_host),
                 format!(
-                    "flow={flow_id} upstream has {in_flight} CONNECT streams open; new tunnels are likely queued by the edge's concurrency limit (proxy={})",
+                    "flow={flow_id} upstream has {in_flight} CONNECT streams open (proxy={})",
                     self.handle.proxy_host
                 ),
             );
@@ -1019,7 +1197,7 @@ impl MasqueSession {
         authority: &str,
         stream_id: u64,
         flow_id: u64,
-        permit: tokio::sync::OwnedSemaphorePermit,
+        permit: StreamPermit,
         deadline: tokio::time::Instant,
     ) -> Result<TunnelConn, MasqueError> {
         let auth_header = self.handle.auth_header();
@@ -1206,9 +1384,9 @@ pub struct TunnelConn {
     /// the write currently in progress. `h2::SendStream::reserve_capacity`
     /// treats this as a total, not an increment.
     send_target: usize,
-    /// Holds one slot of the upstream CONNECT semaphore until this tunnel
+    /// Holds one slot of the upstream CONNECT stream gate until this tunnel
     /// closes, so capacity is bounded by live tunnels, not by accepted ones.
-    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    _permit: Option<StreamPermit>,
 }
 
 impl TunnelConn {
@@ -1471,7 +1649,7 @@ mod tests {
                 token: Arc::new(parking_lot::Mutex::new("old".to_string())),
                 auth_cache: parking_lot::Mutex::new(None),
                 in_flight: Arc::new(AtomicI64::new(0)),
-                capacity: Arc::new(tokio::sync::Semaphore::new(128)),
+                gate: StreamGate::new(),
                 next_stream: AtomicU64::new(1),
                 proxy_host: "edge.test:2499".to_string(),
                 timeout: Duration::from_secs(5),
@@ -1487,6 +1665,126 @@ mod tests {
             pass_rejected: AtomicBool::new(false),
         };
         (session, header_rx, server)
+    }
+
+    #[tokio::test]
+    async fn stream_gate_clamps_to_peer_limit_and_fails_fast() {
+        let gate = StreamGate::new();
+        assert_eq!(gate.effective_limit(), LOCAL_MAX_CONNECT_STREAMS);
+        assert_eq!(gate.set_peer_limit(2), Some(2));
+        let first = match gate.try_acquire() {
+            TryAcquire::Acquired(permit) => permit,
+            _ => panic!("first slot refused"),
+        };
+        let second = match gate.try_acquire() {
+            TryAcquire::Acquired(permit) => permit,
+            _ => panic!("second slot refused"),
+        };
+        assert_eq!(gate.active(), 2);
+        assert!(matches!(
+            gate.try_acquire(),
+            TryAcquire::Full {
+                active: 2,
+                limit: 2
+            }
+        ));
+
+        // A waiter gives up at the deadline instead of queueing forever; a
+        // released slot wakes it before the deadline.
+        let short_deadline = tokio::time::Instant::now() + Duration::from_millis(30);
+        let refused = acquire_stream_slot(&gate, short_deadline).await;
+        assert!(matches!(
+            refused,
+            Err(SlotError::Full {
+                active: 2,
+                limit: 2
+            })
+        ));
+        let gate2 = gate.clone();
+        let waiter = tokio::spawn(async move {
+            acquire_stream_slot(
+                &gate2,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(second);
+        let got = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("slot waiter hung")
+            .unwrap();
+        assert!(got.is_ok(), "released slot did not wake the waiter");
+        drop(first);
+        drop(got);
+
+        // Zero means the edge allows no new streams; larger values are
+        // clamped to the local hard cap.
+        assert_eq!(gate.set_peer_limit(0), Some(0));
+        assert!(matches!(gate.try_acquire(), TryAcquire::NoStreams));
+        assert!(matches!(
+            acquire_stream_slot(&gate, tokio::time::Instant::now() + Duration::from_secs(1)).await,
+            Err(SlotError::NoStreams)
+        ));
+        assert_eq!(
+            gate.set_peer_limit(usize::MAX),
+            Some(LOCAL_MAX_CONNECT_STREAMS)
+        );
+    }
+
+    #[tokio::test]
+    async fn h2_driver_mirrors_peer_max_concurrent_streams() {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (sender, connection) = client_builder().handshake(client_io).await.unwrap();
+        let gate = StreamGate::new();
+        let drive_gate = gate.clone();
+        let conn = tokio::spawn(async move {
+            let _ = drive_h2_connection(connection, drive_gate, "edge.test".to_string()).await;
+        });
+        let server = tokio::spawn(async move {
+            let mut server: h2::server::Connection<_, Bytes> = h2::server::Builder::new()
+                .max_concurrent_streams(2)
+                .handshake(server_io)
+                .await
+                .unwrap();
+            let _ = server.accept().await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while gate.effective_limit() != 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            gate.effective_limit(),
+            2,
+            "connection driver did not mirror the peer's MAX_CONCURRENT_STREAMS"
+        );
+        drop(sender);
+        conn.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn open_tunnel_fails_fast_at_peer_stream_limit() {
+        let (session, _seen, server) = fake_edge(200).await;
+        session.handle.gate.set_peer_limit(1);
+        let _first = session
+            .open_tunnel("example.test:443", 1)
+            .await
+            .expect("first tunnel should open");
+        let started = std::time::Instant::now();
+        let second = session.open_tunnel("example.test:443", 2).await;
+        assert!(
+            matches!(second, Err(MasqueError::StreamLimit { limit: 1 })),
+            "expected a retryable stream-limit error, got {:?}",
+            second.err()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "stream-limit failure waited for the session timeout: {:?}",
+            started.elapsed()
+        );
+        session.close();
+        server.abort();
     }
 
     #[tokio::test]
@@ -1644,7 +1942,7 @@ mod tests {
                 token: Arc::new(parking_lot::Mutex::new("tok".to_string())),
                 auth_cache: parking_lot::Mutex::new(None),
                 in_flight: Arc::new(AtomicI64::new(0)),
-                capacity: Arc::new(tokio::sync::Semaphore::new(128)),
+                gate: StreamGate::new(),
                 next_stream: AtomicU64::new(1),
                 proxy_host: "edge.test:2499".to_string(),
                 timeout: Duration::from_secs(5),
