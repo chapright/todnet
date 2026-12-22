@@ -514,6 +514,54 @@ pub async fn fxa_refresh_token(refresh_token: &str) -> Result<TokenResponse, Fxa
     Ok(tok)
 }
 
+/// SEC-W-10: best-effort RFC 7009-style refresh-token revocation at the
+/// OAuth token endpoint, so a signed-out (or removed) account's stored
+/// refresh token stops being usable even if later read from disk.
+/// Callers treat every outcome as non-fatal: logout/removal proceeds on
+/// local state regardless of what the server answers.
+pub async fn fxa_revoke_refresh_token(refresh_token: &str) -> Result<(), FxaError> {
+    if refresh_token.is_empty() {
+        return Ok(());
+    }
+    let body = serde_json::json!({
+        "client_id": FIREFOX_CLIENT_ID,
+        "token": refresh_token,
+        "token_type_hint": "refresh_token",
+    });
+    let url = format!("{}/oauth/token", endpoints::fxa_auth_server());
+    let client = crate::http_client()?;
+    let resp = crate::fastly::send_with_challenge(&url, || {
+        endpoints::apply_fxa_headers(client.post(&url).json(&body))
+    })
+    .await
+    .map_err(|e| {
+        tod_core::log::warn_at(
+            tod_core::log::Layer::Security,
+            format!("FxA token revocation request failed: {e}"),
+        );
+        FxaError::from_challenge(e)
+    })?;
+    let status = resp.status();
+    if status.is_success() {
+        tod_core::log::info_at(
+            tod_core::log::Layer::Security,
+            "FxA refresh token revoked",
+        );
+        Ok(())
+    } else {
+        let text = resp.text().await.unwrap_or_default();
+        let error = parse_fxa_error(status.as_u16(), &text);
+        tod_core::log::warn_at(
+            tod_core::log::Layer::Security,
+            format!(
+                "FxA token revocation rejected (local sign-out still applies): {}",
+                fxa_failure_summary(&error)
+            ),
+        );
+        Err(error)
+    }
+}
+
 pub async fn fetch_profile_email(access_token: &str) -> Result<String, FxaError> {
     let url = format!("{}/v1/profile", endpoints::profile_server());
     let client = crate::http_client()?;

@@ -542,3 +542,9 @@ build-release.ps1 now prints Artifact sizes for all three on every run.
 
 1. Normal UI: haptics, system bars, VPN consent flow still work (bridge attaches at onPageFinished on the loopback origin).
 2. Trigger the error page (kill the loopback server / airplane-mode reload): window.TodnetAndroid is undefined in that document context.
+
+## SEC-W-10 - DACL, legacy migration, FxA revoke (Windows VM)
+
+1. icacls %APPDATA%\Todnet and secrets\*.bin: owner-only (no inherited broad ACEs); cross-user CryptUnprotectData still fails (expected).
+2. Legacy fixture: pre-entropy DPAPI blob loads once and is re-saved with entropy (verify by unprotect-without-entropy failing afterwards).
+3. Logout with network: FxA refresh token revoked (log line FxA refresh token revoked); sign-out works offline too (best-effort, 5 s bound).

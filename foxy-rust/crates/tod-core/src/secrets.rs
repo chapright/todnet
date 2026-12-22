@@ -9,13 +9,14 @@
 use std::path::{Path, PathBuf};
 
 /// Read the raw secret blob: hashed filename first, then the legacy
-/// hex(email) filename so pre-upgrade secrets keep loading.
-fn read_secret_bytes(key: &str) -> Option<Vec<u8>> {
+/// hex(email) filename so pre-upgrade secrets keep loading. The bool
+/// reports whether the legacy filename was the source.
+fn read_secret_bytes(key: &str) -> Option<(Vec<u8>, bool)> {
     match std::fs::read(path(key)) {
-        Ok(data) => Some(data),
+        Ok(data) => Some((data, false)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             match std::fs::read(legacy_path(key)) {
-                Ok(data) => Some(data),
+                Ok(data) => Some((data, true)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => {
                     crate::log::error_at(
@@ -37,9 +38,14 @@ fn read_secret_bytes(key: &str) -> Option<Vec<u8>> {
 }
 
 /// Read the token pair for a stable key (an account's email address).
+/// SEC-W-10: a blob in a legacy format (no-entropy DPAPI, Keystore-less
+/// plaintext, or the legacy hex filename) is migrated in place to the
+/// current format on load, so legacy acceptance is a one-time bridge
+/// rather than forever.
 pub fn load(key: &str) -> Option<(String, String)> {
-    let data = read_secret_bytes(key)?;
-    let plain = match unprotect(&data) {
+    let (data, from_legacy_file) = read_secret_bytes(key)?;
+    let (plain, legacy_blob) = unprotect(&data);
+    let plain = match plain {
         Some(plain) => plain,
         None => {
             crate::log::error_at(
@@ -61,6 +67,23 @@ pub fn load(key: &str) -> Option<(String, String)> {
     };
     let access = value.get("access_token")?.as_str()?.to_string();
     let refresh = value.get("refresh_token")?.as_str()?.to_string();
+    if legacy_blob || from_legacy_file {
+        // Migrate in place to the current format + hashed filename.
+        match save(key, &access, &refresh) {
+            Ok(()) => {
+                let legacy = legacy_path(key);
+                if legacy != path(key) {
+                    let _ = std::fs::remove_file(&legacy);
+                }
+            }
+            Err(e) => {
+                crate::log::warn_at(
+                    crate::log::Layer::Security,
+                    format!("stored token loaded from a legacy format but could not be re-saved in the current format: {e}"),
+                );
+            }
+        }
+    }
     Some((access, refresh))
 }
 
@@ -83,10 +106,14 @@ where
     let path = path(key);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
+        // SEC-W-10: owner-only DACL on the secrets dir + file (Windows;
+        // no-op elsewhere, where the 0o700/0o600 modes below apply).
+        crate::appdir::restrict_path(dir);
     }
     // Write via a temp file so an interrupted save cannot leave a truncated
     // secret behind — that would silently sign the account out on next load.
     crate::atomic::write_with(&path, &blob, rename)?;
+    crate::appdir::restrict_path(&path);
     // Android is app-private and Windows uses DPAPI, but a generic Unix build
     // would otherwise leave the plaintext token readable by other local users.
     #[cfg(unix)]
@@ -136,8 +163,8 @@ fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "android")))]
-fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
-    Some(data.to_vec())
+fn unprotect(data: &[u8]) -> (Option<Vec<u8>>, bool) {
+    (Some(data.to_vec()), false)
 }
 
 /// Android Keystore hooks, registered by the app host (`TodnetVpnService`
@@ -203,13 +230,17 @@ fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
 }
 
 #[cfg(target_os = "android")]
-fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+fn unprotect(data: &[u8]) -> (Option<Vec<u8>>, bool) {
     if let Some(ciphertext) = data.strip_prefix(KEYSTORE_PREFIX) {
         let hooks = ANDROID_HOOKS.lock();
-        let hooks = hooks.as_ref()?;
-        (hooks.decrypt)(ciphertext)
+        let Some(hooks) = hooks.as_ref() else {
+            return (None, false);
+        };
+        ((hooks.decrypt)(ciphertext), false)
     } else {
-        Some(data.to_vec())
+        // Legacy plaintext blob (pre-Keystore builds): readable once, then
+        // migrated by load()'s re-save.
+        (Some(data.to_vec()), true)
     }
 }
 
@@ -251,7 +282,7 @@ fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
 }
 
 #[cfg(target_os = "windows")]
-fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+fn unprotect(data: &[u8]) -> (Option<Vec<u8>>, bool) {
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -269,9 +300,9 @@ fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
             pbData: entropy_bytes.as_ptr().cast_mut(),
         };
         // Try with entropy (current format) first; fall back to no entropy
-        // so secrets written by older builds still load (and are re-saved
-        // with entropy on the next save).
-        let result = CryptUnprotectData(
+        // so secrets written by older builds still load exactly once —
+        // load() re-saves them with entropy immediately (SEC-W-10).
+        let with_entropy = CryptUnprotectData(
             &input,
             None,
             Some(std::ptr::addr_of!(entropy)),
@@ -279,8 +310,9 @@ fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
             None,
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut output,
-        )
-        .or_else(|_| {
+        );
+        let legacy = with_entropy.is_err();
+        let result = if legacy {
             CryptUnprotectData(
                 &input,
                 None,
@@ -290,11 +322,16 @@ fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
                 CRYPTPROTECT_UI_FORBIDDEN,
                 &mut output,
             )
-        });
-        result.ok()?;
-        let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        } else {
+            with_entropy
+        };
+        let Some(bytes) = result.ok().map(|_| {
+            std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec()
+        }) else {
+            return (None, false);
+        };
         LocalFree(Some(HLOCAL(output.pbData.cast())));
-        Some(bytes)
+        (Some(bytes), legacy)
     }
 }
 
@@ -328,8 +365,57 @@ mod tests {
             .unwrap();
             let blob = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
             LocalFree(Some(HLOCAL(output.pbData.cast())));
-            assert_eq!(unprotect(&blob).unwrap(), data);
+            assert_eq!(unprotect(&blob), (Some(data.to_vec()), true));
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn legacy_no_entropy_blob_is_migrated_on_load() {
+        // SEC-W-10: a pre-entropy DPAPI blob loads once, is re-saved with
+        // entropy immediately, and the stored blob then requires entropy.
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        use windows::Win32::Security::Cryptography::{
+            CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+        };
+        let key = format!("secret-migrate-{}", uuid::Uuid::new_v4());
+        let plain = serde_json::to_vec(&serde_json::json!({
+            "access_token": "old-access",
+            "refresh_token": "old-refresh",
+        }))
+        .unwrap();
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: plain.len() as u32,
+            pbData: plain.as_ptr().cast_mut(),
+        };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        let blob = unsafe {
+            CryptProtectData(
+                &input,
+                windows::core::PCWSTR::null(),
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+            .unwrap();
+            let b = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+            LocalFree(Some(HLOCAL(output.pbData.cast())));
+            b
+        };
+        let p = path(&key);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, &blob).unwrap();
+        assert_eq!(
+            load(&key),
+            Some(("old-access".into(), "old-refresh".into()))
+        );
+        // Migrated: the stored blob now unprotects only as current format.
+        let migrated = std::fs::read(&p).unwrap();
+        let (_plain, legacy) = unprotect(&migrated);
+        assert!(!legacy, "migrated blob must carry entropy");
+        remove(&key);
     }
 
     #[test]

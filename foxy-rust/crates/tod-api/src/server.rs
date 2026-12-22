@@ -1251,7 +1251,42 @@ fn logout_inner(inner: &mut ServerInner) {
     inner.login_generation += 1;
 }
 
+/// SEC-W-10: best-effort FxA refresh-token revocation (bounded, never
+/// blocks the local sign-out/removal outcome).
+async fn revoke_refresh_tokens_best_effort(mut tokens: Vec<String>) {
+    tokens.sort();
+    tokens.dedup();
+    for token in tokens.into_iter().filter(|t| !t.is_empty()) {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            tod_auth::fxa::fxa_revoke_refresh_token(&token),
+        )
+        .await;
+    }
+}
+
 async fn handle_logout(State(s): State<Arc<AppState>>) -> Response {
+    // SEC-W-10: capture the live refresh token before sign-out clears it,
+    // so it can be revoked at FxA (best-effort) after the local sign-out
+    // is persisted. The stored secret stays for the saved account until
+    // the account is removed — revocation is what makes the on-disk copy
+    // useless to a later reader of the profile.
+    let mut revoke_tokens: Vec<String> = Vec::new();
+    {
+        let inner = s.inner.lock();
+        if let Some(auth) = inner.auth.as_ref() {
+            if !auth.refresh_token.is_empty() {
+                revoke_tokens.push(auth.refresh_token.clone());
+            }
+        }
+        let email = inner.email.clone();
+        drop(inner);
+        if !email.is_empty() {
+            if let Some((_, refresh)) = tod_core::secrets::load(&email) {
+                revoke_tokens.push(refresh);
+            }
+        }
+    }
     let _ = s.engine.disconnect().await;
     let _accounts_guard = s.accounts_lock.lock().await;
     {
@@ -1266,6 +1301,7 @@ async fn handle_logout(State(s): State<Arc<AppState>>) -> Response {
             format!("could not save the sign-out: {e}"),
         );
     }
+    revoke_refresh_tokens_best_effort(revoke_tokens).await;
     // SEC-A-06: sign-out rotates the control-plane token; the live page
     // receives the new one as its refreshed boot cookie.
     let token = rotate_api_token(&s);
@@ -1327,6 +1363,13 @@ async fn handle_remove_account(
     Json(req): Json<EmailReq>,
 ) -> Response {
     let email = req.email.trim().to_string();
+    // SEC-W-10: capture the removed account's refresh token for best-effort
+    // FxA revocation before its secret is forgotten.
+    let revoke_tokens: Vec<String> = tod_core::secrets::load(&email)
+        .map(|(_, refresh)| refresh)
+        .filter(|r| !r.is_empty())
+        .into_iter()
+        .collect();
     let _accounts_guard = s.accounts_lock.lock().await;
     // Keep the non-Send parking_lot guard strictly inside this block so the
     // async disconnect below can be Send (axum requires Send handlers).
@@ -1344,6 +1387,7 @@ async fn handle_remove_account(
         );
     }
     drop(_accounts_guard);
+    revoke_refresh_tokens_best_effort(revoke_tokens).await;
     tod_core::accounts::AccountStore::forget_secret(&email);
     // Removing the signed-in account must tear down the tunnel, just like
     // switching accounts does; otherwise the deleted account's pass keeps
@@ -3085,6 +3129,8 @@ fn write_api_token_file(token: &str) {
             format!("could not publish the local service token: {e}"),
         );
     }
+    // SEC-W-10: owner-only DACL on the published token file (Windows).
+    tod_core::appdir::restrict_path(&path);
 }
 
 /// Remove the token file on a clean shutdown, mirroring the port file.

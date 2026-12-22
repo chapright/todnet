@@ -468,6 +468,32 @@ test('JS bridge attaches only on the trusted loopback origin (SEC-A-10)', () => 
   assert.match(java, /syncBridge\(v, url\);/);
 });
 
+test('legacy secrets migrate, appdir DACL hardened, logout revokes at FxA (SEC-W-10)', () => {
+  const secrets = readFileSync(
+    resolve(uiRoot, '../crates/tod-core/src/secrets.rs'),
+    'utf8',
+  );
+  assert.match(secrets, /legacy_blob \|\| from_legacy_file/);
+  assert.match(secrets, /appdir::restrict_path/);
+  const appdir = readFileSync(
+    resolve(uiRoot, '../crates/tod-core/src/appdir.rs'),
+    'utf8',
+  );
+  assert.match(appdir, /pub fn restrict_path/);
+  assert.match(appdir, /D:P\(A;;FA;;;/);
+  const fxa = readFileSync(
+    resolve(uiRoot, '../crates/tod-auth/src/fxa.rs'),
+    'utf8',
+  );
+  assert.match(fxa, /pub async fn fxa_revoke_refresh_token/);
+  assert.match(fxa, /"token_type_hint": "refresh_token"/);
+  const server = readFileSync(
+    resolve(uiRoot, '../crates/tod-api/src/server.rs'),
+    'utf8',
+  );
+  assert.match(server, /revoke_refresh_tokens_best_effort\(revoke_tokens\)\.await/);
+});
+
 test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {
   const { endpoints } = await import('../js/api.js');
   // A coded error message must be replaced by its localised text; the
