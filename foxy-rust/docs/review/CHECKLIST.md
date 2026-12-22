@@ -159,3 +159,12 @@ Statuses: TODO / DONE / DONE-NEEDS-DEVICE-TEST / NOT-REPRODUCED / BLOCKED / NEED
 ## Notes / engineering choices
 
 - (recorded as work proceeds)
+- **Gate #40 (after SEC-A-03):** `cargo test --workspace --locked` — 125 passed
+  (26 tod-api incl. windows-crate tests counted separately: tod-api 26,
+  tod-auth 9, tod-core 24, tod-net 59, todnet-windows 7), JS 27/27,
+  Windows release build OK. APK build stops at the keystore-required gate
+  (signing env absent in this shell — identical to baseline; password
+  files were not read). No failure attributable to any fix commit.
+- Build routine (from fix #39): scoped check/test per touched crate,
+  Android aarch64 check for cfg(android) code, javac-only for Java,
+  node checks for UI-only; full gate every 10 fixes and at phase ends.
