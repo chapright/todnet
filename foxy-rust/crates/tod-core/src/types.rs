@@ -65,6 +65,11 @@ pub struct Status {
     /// routes/proxy were deliberately left in place so nothing leaks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
+    /// SEC-W-05: direct fallback actually egressed (physical) for at
+    /// least one flow this session — surfaced until the next Connected
+    /// publication so the user sees they were/are unprotected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unprotected: bool,
     /// REL-W-12: the kill-switch value the *live session* is actually
     /// running with (published at connect, updated by live applies) —
     /// distinct from the configured preference in settings.

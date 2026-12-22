@@ -264,7 +264,7 @@ test('connected-with-error renders degraded, never Protected (UX-W-01)', () => {
   // A non-empty st.error while Connected must feed the degraded tone, the
   // hint text, a warn notice, and the live-region announcement.
   assert.match(app, /const connErr = connected && typeof st\.error === 'string'/);
-  assert.match(app, /const degraded = connected && \(!!exitErr \|\| !!connErr\)/);
+  assert.match(app, /const degraded = connected && \(!!exitErr \|\| !!connErr \|\| unprotected\)/);
   assert.match(app, /connerr:\$\{st\.error\}/);
   assert.match(app, /s === 'connected' && typeof st\.error === 'string'/);
 });
@@ -358,6 +358,16 @@ test('android settings show battery guidance row (PLT-A-09)', () => {
   assert.match(app, /openBatterySettings/);
   const i18n = source('js/i18n.js');
   assert.equal(i18n.split("'set.battery'").length - 1, 2); // en + fa
+});
+
+test('direct-fallback egress surfaces as unprotected (SEC-W-05)', () => {
+  const app = source('js/app.js');
+  assert.match(app, /const unprotected = !!st\.unprotected/);
+  assert.match(app, /state\.unprotected/);
+  assert.match(app, /hint\.unprotected/);
+  const i18n = source('js/i18n.js');
+  assert.equal(i18n.split("'state.unprotected'").length - 1, 2); // en + fa
+  assert.equal(i18n.split("'hint.unprotected'").length - 1, 2);
 });
 
 test('Android mode dialog does not offer Restart as Admin', () => {

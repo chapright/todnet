@@ -66,6 +66,9 @@ pub struct Dialer {
     prohibited_until: Mutex<std::collections::HashMap<String, std::time::Instant>>,
     /// (authority, reason) surfacing hook for prohibited refusals.
     prohibited_hook: Mutex<Option<Arc<dyn Fn(String, String) + Send + Sync>>>,
+    /// SEC-W-05: invoked with the authority whenever direct fallback
+    /// actually egresses physically.
+    fallback_hook: Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>,
 }
 
 /// REL-W-06: how long a prohibited destination fails fast from the
@@ -154,6 +157,7 @@ impl Dialer {
             prohibited: Mutex::new(std::collections::HashMap::new()),
             prohibited_until: Mutex::new(std::collections::HashMap::new()),
             prohibited_hook: Mutex::new(None),
+            fallback_hook: Mutex::new(None),
             session_gen: AtomicU64::new(0),
         }
     }
@@ -182,6 +186,16 @@ impl Dialer {
 
     pub fn set_prohibited_hook(&self, hook: Arc<dyn Fn(String, String) + Send + Sync>) {
         *self.prohibited_hook.lock() = Some(hook);
+    }
+
+    pub fn set_fallback_hook(&self, hook: Arc<dyn Fn(String) + Send + Sync>) {
+        *self.fallback_hook.lock() = Some(hook);
+    }
+
+    fn note_direct_fallback(&self, authority: &str) {
+        if let Some(hook) = self.fallback_hook.lock().clone() {
+            hook(authority.to_string());
+        }
     }
 
     /// REL-W-06: true while `authority` is inside its negative-cache TTL.
@@ -526,6 +540,7 @@ impl Dialer {
                             tod_core::log::Layer::Session,
                             format!("flow={flow_id} route=direct-fallback target={authority} reason={e}"),
                         );
+                        self.note_direct_fallback(&authority);
                         self.record("direct-fallback", flow_id, &authority, &e.to_string());
                         return direct_dial(&authority)
                             .await
@@ -542,6 +557,7 @@ impl Dialer {
                         tod_core::log::Layer::Session,
                         format!("flow={flow_id} route=direct-fallback target={authority} reason=no-usable-session"),
                     );
+                    self.note_direct_fallback(&authority);
                     self.record("direct-fallback", flow_id, &authority, "no-usable-session");
                     return direct_dial(&authority)
                         .await
@@ -946,6 +962,15 @@ impl Engine {
                 engine.request_edge_rotation(authority);
             }
         }));
+        // SEC-W-05: surface actual direct-fallback egress in status.
+        let weak_fb = Arc::downgrade(&engine);
+        engine
+            .dialer
+            .set_fallback_hook(Arc::new(move |_authority| {
+                if let Some(engine) = weak_fb.upgrade() {
+                    engine.update_status(|st| st.unprotected = true);
+                }
+            }));
         // REL-W-06: surface the last egress-policy refusal in status
         // (renders as degraded while Connected via UX-W-01's path).
         let weak = Arc::downgrade(&engine);
@@ -1484,6 +1509,7 @@ impl Engine {
                         st.error = Some(e.clone());
                         st.blocked = still_blocked;
                         st.phase = None;
+                        st.unprotected = false;
                         st.reconnecting = false;
                         st.connecting_since = None;
                     });
@@ -1979,6 +2005,7 @@ impl Engine {
                 clear_stale_exit_fields(&mut status);
                 status.kill_switch = Some(cfg.kill_switch);
                 status.phase = None;
+                status.unprotected = false;
                 status.reconnecting = false;
                 status.connecting_since = None;
                 status.verifying = cfg.verify_exit;
@@ -2386,6 +2413,7 @@ impl Engine {
             });
             status.verifying = false;
             status.phase = None;
+            status.unprotected = false;
             status.reconnecting = false;
             status.connecting_since = None;
         });
@@ -2632,6 +2660,7 @@ impl Engine {
                         clear_stale_exit_fields(status);
                         status.kill_switch = Some(cfg.kill_switch);
                         status.phase = None;
+                        status.unprotected = false;
                         status.reconnecting = false;
                         status.connecting_since = None;
                         status.expires_at = Some(pass.expires_at().to_rfc3339());
@@ -3318,6 +3347,7 @@ impl Engine {
             st.blocked = kill_switch;
             st.verifying = false;
             st.phase = None;
+            st.unprotected = false;
             st.reconnecting = false;
             st.connecting_since = None;
             clear_stale_exit_fields(st);
@@ -4070,6 +4100,21 @@ mod tests {
         assert_eq!(seen.len(), EGRESS_TIMEOUT_THRESHOLD as usize);
         assert!(seen[0].contains("203.0.113.9:5228"));
         assert!(seen[0].contains("Destination Port Prohibited"));
+    }
+
+    #[tokio::test]
+    async fn direct_fallback_fires_surface_hook() {
+        // SEC-W-05: when direct fallback actually egresses (here: no live
+        // session), the surfacing hook fires so status/UI can warn.
+        let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let session: Arc<Mutex<Option<Arc<MasqueSession>>>> = Arc::new(Mutex::new(None));
+        let dialer = Dialer::new(session, Arc::new(SharedBypass::new(&[])), true);
+        let counter = hits.clone();
+        dialer.set_fallback_hook(Arc::new(move |_authority| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+        let _ = dialer.dial("nonexistent.invalid:443".to_string(), 1).await;
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 
     #[test]

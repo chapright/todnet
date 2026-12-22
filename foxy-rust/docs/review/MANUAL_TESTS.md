@@ -199,6 +199,13 @@ honours Retry-After (log shows the delay), expiry surfaces the real
 reason in status; rebuild fails fast on quota/token instead of cycling
 edges for 60 s, and the teardown message names the Guardian reason.
 
+## SEC-W-05 — direct-fallback surfacing
+
+Proxy mode + direct fallback on, kill the edge session, start a flow
+during the rebuild: flow egresses physical **and** the UI shows the
+Unprotected warning (badge/hint/notice) until the next Connected
+publication clears it.
+
 ## PLT-A-09 — prompt promotion + battery guidance (Android device)
 
 Tap Connect and immediately lock/background the phone on a slow network:
