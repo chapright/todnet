@@ -215,36 +215,32 @@ struct AndroidEmitter {
 }
 
 impl AndroidEmitter {
+    /// SPD-A-08/SPD-A-07: one non-blocking write attempt, matching the
+    /// Windows emitter. Under TUN backpressure a refusal packet is dropped
+    /// (debug-logged) instead of parking one of the two Tokio workers in a
+    /// blocking poll() loop for up to ~100 ms.
     fn emit(&self, packet: &[u8]) {
-        use std::io::Write;
-        use std::os::fd::AsRawFd;
-        // The TUN fd is O_NONBLOCK: a plain write_all drops the packet on
-        // WouldBlock under load. Retry a few times, waiting for POLLOUT
-        // *outside* the writer lock so the hot ipstack path is not stalled.
-        let fd = self.writer.lock().as_raw_fd();
-        let mut written = 0usize;
-        for _ in 0..5 {
-            match self.writer.lock().write(&packet[written..]) {
-                Ok(0) => break,
+        let mut writer = self.writer.lock();
+        loop {
+            match writer.write(packet) {
+                Ok(n) if n == packet.len() => return,
                 Ok(n) => {
-                    written += n;
-                    if written >= packet.len() {
-                        return;
-                    }
+                    tod_core::log::debug_at(
+                        tod_core::log::Layer::DataLink,
+                        format!(
+                            "tun(android): dropped raw packet after partial write ({n}/{} bytes)",
+                            packet.len()
+                        ),
+                    );
+                    return;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    let mut pfd = libc::pollfd {
-                        fd,
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    };
-                    let rc = unsafe { libc::poll(&mut pfd, 1, 20) };
-                    if rc < 0
-                        && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-                    {
-                        break;
-                    }
+                    tod_core::log::debug_at(
+                        tod_core::log::Layer::DataLink,
+                        "tun(android): dropped raw packet (TUN not writable)",
+                    );
+                    return;
                 }
                 Err(e) => {
                     tod_core::log::debug_at(
@@ -254,12 +250,6 @@ impl AndroidEmitter {
                     return;
                 }
             }
-        }
-        if written < packet.len() {
-            tod_core::log::debug_at(
-                tod_core::log::Layer::DataLink,
-                "tun(android): dropped a raw packet after WouldBlock retries",
-            );
         }
     }
 }
@@ -679,6 +669,10 @@ async fn handle_udp_android(
     }
     let client = udp.local_addr();
     let mut buf = [0u8; 2048];
+    // SPD-A-08: same 200 ms per-flow refusal throttle as Windows. Only the
+    // first ICMP error matters (it fails the client's socket); a QUIC or
+    // WebRTC retry loop must not generate an ICMP packet per datagram.
+    let mut refusal = icmp::RefusalThrottle::new();
     loop {
         let n = match udp.read(&mut buf).await {
             Ok(n) => n,
@@ -686,6 +680,9 @@ async fn handle_udp_android(
         };
         if n == 0 {
             return;
+        }
+        if !refusal.should_emit() {
+            continue;
         }
         if let (Some(server), Some(client_ip)) = (ipv4_of(dest.ip()), ipv4_of(client.ip())) {
             let packet = icmp::port_unreachable(server, client_ip, client.port(), dest.port());

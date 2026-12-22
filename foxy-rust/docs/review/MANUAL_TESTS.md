@@ -212,6 +212,18 @@ Set `TODNET_GUARDIAN_URL=http://127.0.0.1:<capture-port>`, elevate,
 connect: capture server receives **no** Bearer token (real Guardian
 used). Unelevated, the loopback override is honoured as before.
 
+## SPD-A-08 — Android UDP refusal throttle / non-blocking emitter (device)
+
+1. Build and install a debug APK, connect TUN, enable verbose logging.
+2. Run a QUIC-capable app (e.g. Chrome/YouTube) on first load with TUN on;
+   confirm it falls back to TCP without a multi-second stall.
+3. During a WebRTC/QUIC call to a non-DNS port, count ICMP refusal log lines
+   or capture the TUN; expect at most one ICMP refusal per flow per 200 ms
+   (previously one per datagram), and no download stalls correlated with
+   refusal bursts (the emitter no longer calls blocking `poll()`).
+4. Compare first-load timing and refusal counts with the previous build;
+   record numbers here (not measured on a device during this fix pass).
+
 ## RES-A-02 — Android service notification poller wakeups (device)
 
 1. `adb logcat -c`, connect, then count `TodnetVpn: foreground notification

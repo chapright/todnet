@@ -12,6 +12,39 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Minimum interval between ICMP refusals for one UDP flow. Heavy
+/// QUIC/WebRTC/P2P traffic would otherwise emit a refusal (and take the raw
+/// writer lock) per datagram for the flow's whole lifetime; the first
+/// refusal already fails the client's socket.
+pub const REFUSAL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Per-flow refusal gate shared by the Windows and Android TUN handlers.
+pub struct RefusalThrottle {
+    last: Option<Instant>,
+}
+
+impl RefusalThrottle {
+    pub fn new() -> Self {
+        Self { last: None }
+    }
+
+    fn allow_at(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|at| now.saturating_duration_since(at) < REFUSAL_INTERVAL)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+
+    pub fn should_emit(&mut self) -> bool {
+        self.allow_at(Instant::now())
+    }
+}
 
 const ICMP_DEST_UNREACHABLE: u8 = 3;
 const ICMP_PORT_UNREACHABLE: u8 = 3;
@@ -155,6 +188,18 @@ fn internet_checksum(data: &[u8]) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_refusal_throttle_allows_one_per_interval() {
+        let mut throttle = RefusalThrottle::new();
+        let t0 = Instant::now();
+        assert!(throttle.allow_at(t0));
+        assert!(!throttle.allow_at(t0 + Duration::from_millis(50)));
+        assert!(!throttle.allow_at(t0 + Duration::from_millis(199)));
+        assert!(throttle.allow_at(t0 + Duration::from_millis(200)));
+        assert!(!throttle.allow_at(t0 + Duration::from_millis(250)));
+        assert!(throttle.allow_at(t0 + Duration::from_millis(400)));
+    }
 
     #[test]
     fn builds_a_well_formed_icmp_error() {

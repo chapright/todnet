@@ -1762,7 +1762,7 @@ async fn handle_udp(
     // an ICMP packet (and contend on the raw writer lock) per datagram for
     // the flow's whole lifetime. One refusal per 200ms per flow is plenty —
     // the first one already fails the client's socket.
-    let mut last_refusal: Option<std::time::Instant> = None;
+    let mut refusal = icmp::RefusalThrottle::new();
     loop {
         let n = match udp.read(&mut buf).await {
             Ok(n) => n,
@@ -1771,10 +1771,9 @@ async fn handle_udp(
         if n == 0 {
             return;
         }
-        if last_refusal.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(200)) {
+        if !refusal.should_emit() {
             continue;
         }
-        last_refusal = Some(std::time::Instant::now());
         if let (Some(server), Some(client_ip)) = (ip_v4(dest.ip()), ip_v4(client.ip())) {
             let packet = icmp::port_unreachable(server, client_ip, client.port(), dest.port());
             raw.emit(&packet);
