@@ -146,6 +146,18 @@ unlock. Repeat in FA.
    `setSystemProxy=true` (Windows).
 3. Android device: proxy mode + kill switch on → connect refused with the
    "requires All-apps (TUN) mode" message.
+
+## REL-W-12 — live settings application
+
+1. Connect without kill switch, enable it in Settings (expect
+   "Saved — reconnect to apply" toast), kill the edge session: expect
+   **blocked** teardown, not proxy restore. Details→Kill switch shows the
+   live-session value.
+2. Add a domain bypass while connected: new flows to it go direct without
+   reconnect (OS pin routes still come from connect time — TUN-mode pin
+   effect may need reconnect; note what you observe).
+3. Change TUN mode while connected: reconnect-required toast + mode hint
+   with Reconnect button.
 On the user's machine: verbose-log timestamps across two connects (normal +
 blocked-reconnect) — warm step must no longer serialise the normal path.
 

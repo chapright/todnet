@@ -666,6 +666,10 @@ pub struct Engine {
     /// Connect again (REL-W-02). Cleared only by an explicit disconnect
     /// or a fresh user connect attempt.
     intended_config: Mutex<Option<ConnectConfig>>,
+    /// REL-W-12: live kill-switch preference pushed from settings while a
+    /// session is up; teardown decisions consult it over the connect-time
+    /// snapshot so enabling the kill switch mid-session actually blocks.
+    live_kill_switch: Mutex<Option<bool>>,
     /// Single-flight guard for the intended-config retry loop.
     intended_retry_running: AtomicBool,
     /// Edge to use for the next rebuild, set by egress-timeout rotation.
@@ -958,6 +962,7 @@ impl Engine {
             sysproxy: Mutex::new(crate::sysproxy::SystemProxy::new()),
             last_config: Mutex::new(None),
             intended_config: Mutex::new(None),
+            live_kill_switch: Mutex::new(None),
             intended_retry_running: AtomicBool::new(false),
             next_rebuild_location: Mutex::new(None),
             next_rebuild_ips: Mutex::new(None),
@@ -975,6 +980,33 @@ impl Engine {
     /// exe is dialed direct. Existing flows are not rerouted.
     pub fn set_bypass_processes(&self, paths: &[String]) {
         self.process_bypass.rebuild(paths);
+    }
+
+    /// REL-W-12: update the domain bypass list live for the userspace
+    /// dialer decision (OS pin routes still come from connect time).
+    pub fn set_bypass_domains(&self, domains: &[String]) {
+        self.bypass.rebuild(domains);
+    }
+
+    /// REL-W-12: push a kill-switch change live. The preference governs
+    /// teardown blocking and the dialer's direct-fallback from now on,
+    /// even though the session was published with the old snapshot.
+    pub fn set_live_kill_switch(&self, on: bool, direct_fallback: bool) {
+        *self.live_kill_switch.lock() = Some(on);
+        self.dialer.set_direct_fallback(direct_fallback && !on);
+        self.update_status(|st| st.kill_switch = Some(on));
+    }
+
+    /// The kill-switch value teardown decisions must honour right now:
+    /// the live preference when pushed, else the connect-time snapshot.
+    fn effective_kill_switch(&self) -> bool {
+        if let Some(on) = *self.live_kill_switch.lock() {
+            return on;
+        }
+        self.last_config
+            .lock()
+            .as_ref()
+            .is_some_and(|c| c.kill_switch)
     }
 
     /// True while a kill-switch-blocked TUN/rules are held up: control-plane
@@ -1176,6 +1208,10 @@ impl Engine {
         *self.next_rebuild_ips.lock() = None;
         self.process_bypass.rebuild(&cfg.bypass_processes);
         self.dialer.set_direct_fallback(cfg.direct_fallback);
+        // REL-W-12: seed the live kill preference from this snapshot;
+        // settings changes while connected update it via
+        // set_live_kill_switch.
+        *self.live_kill_switch.lock() = Some(cfg.kill_switch);
         *self.last_config.lock() = None;
         // A fresh user attempt supersedes any retained intended config;
         // success below re-retains it.
@@ -1289,11 +1325,8 @@ impl Engine {
         // a kill-switch block (explicit disconnect is what lifts it): the
         // death watcher for the old generation now sees a stale generation
         // and stands down, so nobody else owns this cleanup.
-        let kill_switch = self
-            .last_config
-            .lock()
-            .as_ref()
-            .is_some_and(|cfg| cfg.kill_switch);
+        // REL-W-12: honour the live preference, not just the snapshot.
+        let kill_switch = self.effective_kill_switch();
         let session = self.session.lock().take();
         if let Some(session) = &session {
             session.close();
@@ -1688,6 +1721,7 @@ impl Engine {
                     "proxy".to_string()
                 });
                 clear_stale_exit_fields(&mut status);
+                status.kill_switch = Some(cfg.kill_switch);
                 status.verifying = cfg.verify_exit;
                 true
             }
@@ -2068,11 +2102,8 @@ impl Engine {
             *current = None;
             new_gen
         };
-        let kill_switch = self
-            .last_config
-            .lock()
-            .as_ref()
-            .is_some_and(|cfg| cfg.kill_switch);
+        // REL-W-12: honour the live preference, not just the snapshot.
+        let kill_switch = self.effective_kill_switch();
         self.update_status_if_gen(new_gen, |status| {
             status.state = ConnState::Error;
             status.error = Some(if kill_switch {
@@ -2317,6 +2348,7 @@ impl Engine {
                         status.location = Some(location.clone());
                         status.error = None;
                         clear_stale_exit_fields(status);
+                        status.kill_switch = Some(cfg.kill_switch);
                         status.expires_at = Some(pass.expires_at().to_rfc3339());
                         status.quota_max = Some(tod_core::parse_quota(&pass.quota_max));
                         status.quota_left = Some(effective_left);
@@ -2727,6 +2759,7 @@ impl Engine {
         // Explicit disconnect is the user saying "stay disconnected":
         // drop the retained intended config so no auto-retry resurrects it.
         self.intended_config.lock().take();
+        self.live_kill_switch.lock().take();
         #[cfg(target_os = "android")]
         clear_intended_marker();
         self.last_pass.lock().take();
@@ -2872,12 +2905,8 @@ impl Engine {
         // the same session: after the first one clears last_config below,
         // any repeat computes kill_switch=false and publishes the truth.
         let already_blocked = self.blocked_tun.lock().is_some();
-        let kill_switch = !already_blocked
-            && self
-                .last_config
-                .lock()
-                .as_ref()
-                .is_some_and(|c| c.kill_switch && !revoked_by_os);
+        let kill_switch =
+            !already_blocked && self.effective_kill_switch() && !revoked_by_os;
         let session = self.session.lock().take();
         if let Some(session) = &session {
             session.close();
@@ -3656,6 +3685,18 @@ mod tests {
         drop(guard);
         task.await.unwrap();
         assert_eq!(engine.status().state, ConnState::Disconnected);
+    }
+
+    #[test]
+    fn live_kill_switch_overrides_connect_snapshot() {
+        // REL-W-12: teardown must honour the live preference pushed after
+        // connect, not (only) the snapshot taken at publication.
+        let engine = Engine::new();
+        assert!(!engine.effective_kill_switch());
+        engine.set_live_kill_switch(true, false);
+        assert!(engine.effective_kill_switch());
+        engine.set_live_kill_switch(false, true);
+        assert!(!engine.effective_kill_switch());
     }
 
     #[test]

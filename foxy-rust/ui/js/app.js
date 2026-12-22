@@ -305,6 +305,9 @@ async function copyText(text, okMsg) {
 async function saveSetting(patch) {
   const next = await endpoints.settings(patch);
   if (next) state.settings = next;
+  // REL-W-12: structural changes only take effect on the next connect —
+  // say so instead of a bare "Saved".
+  if (next && next.requireReconnect) toast(t('set.reconnectRequired'));
   if (patch.theme) applyTheme(next.theme);
   if (patch.language) applyLang(next.language, { rebuild: true });
   syncViews();
@@ -1209,7 +1212,7 @@ function buildVpnView() {
         st.transport && [t('details.protocol'), st.transport.toUpperCase()],
         st.location && [t('details.server'), st.location.host],
         [t('details.mode'), st.mode === 'tun' ? t('mode.tun') : (state.platform === 'android' ? t('mode.proxyAndroid') : t('mode.proxy'))],
-        [t('details.kill'), cfg.killSwitch ? t('common.on') : t('common.off')],
+        [t('details.kill'), (typeof st.killSwitch === 'boolean' ? st.killSwitch : cfg.killSwitch) ? t('common.on') : t('common.off')],
         ...(st.routeEvents || []).slice(0, 2).map((r) => [t('details.route'), `${r.route} · ${r.target}`]),
       ].filter(Boolean);
       const detailsSig = JSON.stringify(rows);

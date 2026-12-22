@@ -1766,6 +1766,33 @@ async fn handle_settings_post(
             .set_bypass_processes(&s.settings.get().bypass_processes);
     }
 
+    // REL-W-12: domain bypass + kill-switch/direct-fallback are pushed
+    // live (teardown blocking and the dialer fallback follow the current
+    // preference, not the connect-time snapshot). Structural changes
+    // (TUN mode, ports, transport, DoH endpoint) still need a reconnect —
+    // reported via `requireReconnect` below so the UI can say so instead
+    // of a misleading bare "Saved".
+    let current = s.settings.get();
+    if current.bypass_domains != previous.bypass_domains {
+        s.engine.set_bypass_domains(&current.bypass_domains);
+    }
+    if current.kill_switch != previous.kill_switch
+        || current.direct_fallback != previous.direct_fallback
+    {
+        s.engine
+            .set_live_kill_switch(current.kill_switch, current.direct_fallback);
+    }
+    let live_state = s.engine.status().state;
+    let require_reconnect = matches!(
+        live_state,
+        tod_core::ConnState::Connected | tod_core::ConnState::Connecting
+    ) && (current.tun_mode != previous.tun_mode
+        || current.kill_switch != previous.kill_switch
+        || current.socks_port != previous.socks_port
+        || current.http_port != previous.http_port
+        || current.transport != previous.transport
+        || current.doh_endpoint != previous.doh_endpoint);
+
     tod_core::log::set_verbose(s.settings.get().verbose_logs);
     if !file_changed && s.settings.get().verbose_logs != previous.verbose_logs {
         tod_core::log::info_at(
@@ -1773,7 +1800,17 @@ async fn handle_settings_post(
             format!("verbose logging enabled={}", s.settings.get().verbose_logs),
         );
     }
-    api_json(s.settings.get())
+    // Settings fields at top level (existing clients read them directly),
+    // plus the REL-W-12 reconnect flag.
+    let mut body = serde_json::to_value(s.settings.get())
+        .unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert(
+            "requireReconnect".to_string(),
+            serde_json::Value::Bool(require_reconnect),
+        );
+    }
+    api_json(body)
 }
 
 fn validate_settings_patch(
@@ -3033,6 +3070,46 @@ mod tests {
         assert_eq!(omitted["locationsOmitted"], true);
         assert_eq!(omitted["locations"].as_array().unwrap().len(), 0);
         assert_eq!(omitted["locationsRevision"], 7);
+    }
+
+    #[tokio::test]
+    async fn settings_change_while_connected_reports_require_reconnect() {
+        // REL-W-12: kill-switch/TUN/port changes made while connected must
+        // say so; the same change while disconnected must not.
+        let state = test_state(HostHooks::default());
+        state
+            .engine
+            .set_state(tod_core::ConnState::Connected, None);
+        let app = router(state.clone());
+        let post_settings = |app: Router, body: &'static str| async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/settings")
+                        .header(API_TOKEN_HEADER, "test-token")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+        let while_connected = post_settings(app.clone(), r#"{"killSwitch":true}"#).await;
+        assert_eq!(while_connected["requireReconnect"], true);
+        assert_eq!(while_connected["killSwitch"], true);
+
+        state
+            .engine
+            .set_state(tod_core::ConnState::Disconnected, None);
+        let while_disconnected =
+            post_settings(app, r#"{"killSwitch":false}"#).await;
+        assert_ne!(while_disconnected["requireReconnect"], true);
     }
 
     #[tokio::test]

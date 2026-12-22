@@ -65,6 +65,11 @@ pub struct Status {
     /// routes/proxy were deliberately left in place so nothing leaks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
+    /// REL-W-12: the kill-switch value the *live session* is actually
+    /// running with (published at connect, updated by live applies) —
+    /// distinct from the configured preference in settings.
+    #[serde(rename = "killSwitch", skip_serializing_if = "Option::is_none")]
+    pub kill_switch: Option<bool>,
     /// TUN mode does not carry IPv6 and no OS-level IPv6 block is installed,
     /// so IPv6-capable apps can bypass the tunnel even with the kill switch
     /// on. The UI shows an explicit warning instead of implying full cover.
