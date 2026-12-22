@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- UX-A-15: cold-start splash shown while nativeStart binds the loopback
+     server — themed background colour + centred launcher mark, so the
+     first screen is branded instead of blank. Light variant; see
+     splash_background_night.xml. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#f6f6f8" />
+        </shape>
+    </item>
+    <item gravity="center">
+        <bitmap
+            android:src="@drawable/ic_launcher_foreground"
+            android:gravity="center"
+            android:width="120dp"
+            android:height="120dp" />
+    </item>
+</layer-list>

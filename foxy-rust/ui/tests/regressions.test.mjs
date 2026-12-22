@@ -520,6 +520,25 @@ test('overscroll glow restored and Locations supports pull-to-refresh (UX-A-14)'
   assert.match(app, /if \(dy > 72 .*\) loadLocations\(true\)/);
 });
 
+test('cold-start theme shows the branded splash, not a blank screen (UX-A-15)', () => {
+  const day = readFileSync(resolve(uiRoot, '../apps/android/res/values/styles.xml'), 'utf8');
+  const night = readFileSync(resolve(uiRoot, '../apps/android/res/values-night/styles.xml'), 'utf8');
+  assert.match(day, /android:windowBackground">@drawable\/splash_background</);
+  assert.match(night, /android:windowBackground">@drawable\/splash_background_night</);
+  const splash = readFileSync(
+    resolve(uiRoot, '../apps/android/res/drawable/splash_background.xml'),
+    'utf8',
+  );
+  assert.match(splash, /<layer-list/);
+  assert.match(splash, /@drawable\/ic_launcher_foreground/);
+  assert.match(splash, /#f6f6f8/);
+  const splashNight = readFileSync(
+    resolve(uiRoot, '../apps/android/res/drawable/splash_background_night.xml'),
+    'utf8',
+  );
+  assert.match(splashNight, /#0e0e11/);
+});
+
 test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {
   const { endpoints } = await import('../js/api.js');
   // A coded error message must be replaced by its localised text; the

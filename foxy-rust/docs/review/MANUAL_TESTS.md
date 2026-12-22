@@ -553,3 +553,7 @@ build-release.ps1 now prints Artifact sizes for all three on every run.
 
 1. Scroll country/log lists to their ends: native glow shows (no more silent hard stop).
 2. On Locations at the top, pull down >72px and release: list force-refreshes (button disables during load).
+
+## UX-A-15 - Cold-start splash (Android device)
+
+1. Cold start x5 (am start -W + screencap timing): first frame shows fox mark on themed background, no blank flash, no sign-in gate flash.
