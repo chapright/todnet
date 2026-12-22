@@ -506,3 +506,9 @@ blocked-reconnect) — warm step must no longer serialise the normal path.
 1. VM without WebView2, network off: run installer - expect refusal BEFORE any file copy, with a Yes/No offer to open the download page.
 2. Fixture: EdgeUpdate client key present with pv=0.0.0.0 (or empty) - installer and app must both refuse; with a real pv both proceed.
 3. Note: ISCC was not available on the dev host, so Todnet.iss was not compiled here.
+
+## PLT-W-16 - Upgrade while running / downgrade (Windows VM)
+
+1. Start Todnet connected (TUN proxy mode is enough), run the newer installer over it: old copy should exit via --quit and the installer proceeds without the application-running prompt (mutex poll, up to 12 s).
+2. Install an older version over a newer one: expect the downgrade warning dialog; No aborts.
+3. Note: ISCC not available on dev host - Todnet.iss not compiled here; CI smoke now also asserts Run-key/proxy/NRPT cleanliness after uninstall.

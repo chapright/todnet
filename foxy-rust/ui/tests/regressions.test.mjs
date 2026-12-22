@@ -398,6 +398,29 @@ test('installer WebView2 gate matches the app pv check and offers the download (
   assert.match(iss, /ShellExec\('open', 'https:\/\/developer\.microsoft\.com\/microsoft-edge\/webview2\/'/);
 });
 
+test('installer waits for old process exit and warns on downgrade (PLT-W-16)', () => {
+  const iss = readFileSync(
+    resolve(uiRoot, '../installer/Todnet.iss'),
+    'utf8',
+  );
+  // Polls the single-instance mutex with a bounded wait (+abort), not a
+  // fixed 1 s sleep against the app's 8 s quit teardown.
+  assert.match(iss, /OpenMutexW@kernel32\.dll stdcall/);
+  assert.match(iss, /while SingleInstanceHeld and \(WaitedMs < 12000\)/);
+  assert.match(iss, /did not quit in time/);
+  assert.doesNotMatch(iss, /^\s*Sleep\(1000\);/m);
+  // Downgrade warning via installed DisplayVersion compare.
+  assert.match(iss, /CompareDottedVersion/);
+  assert.match(iss, /already installed\. This installer is version/);
+  assert.match(iss, /MB_YESNO\) = IDNO/);
+  const ci = readFileSync(
+    resolve(uiRoot, '../../.github/workflows/ci.yml'),
+    'utf8',
+  );
+  assert.match(ci, /autostart Run value remains after uninstall/);
+  assert.match(ci, /NRPT TodnetDnsAll rule remains after uninstall/);
+});
+
 test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {
   const { endpoints } = await import('../js/api.js');
   // A coded error message must be replaced by its localised text; the

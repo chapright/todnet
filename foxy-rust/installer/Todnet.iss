@@ -91,25 +91,132 @@ begin
     WebView2VersionOK(HKCU, WebView2KeyWow64);
 end;
 
+// PLT-W-16: wait for the old copy to actually exit instead of a fixed
+// Sleep(1000). `--quit` only *posts* the quit request; the running instance
+// then disconnects on its own runtime with an 8 s bounded teardown before
+// the process (and its single-instance mutex) goes away. Polling the mutex
+// is the direct signal: OpenMutex fails once the old process is gone.
+function OpenMutex(dwDesiredAccess: LongWord; bInheritHandle: Boolean;
+  lpName: String): THandle; external 'OpenMutexW@kernel32.dll stdcall';
+function CloseHandle(hObject: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+const SYNCHRONIZE_MUTEX = $00100000;
+
+function SingleInstanceHeld: Boolean;
+var
+  H: THandle;
+begin
+  H := OpenMutex(SYNCHRONIZE_MUTEX, False, 'Local\Todnet.SingleInstance.9f2c');
+  if H <> 0 then
+  begin
+    CloseHandle(H);
+    Result := True;
+  end
+  else
+    Result := False;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
+  WaitedMs: Integer;
 begin
   // Ask a running copy to quit gracefully (via its authenticated local
   // API) so its files can be replaced; CloseApplications remains the
   // fallback if it does not answer.
   if FileExists(ExpandConstant('{app}\{#MyAppExeName}')) then
   begin
-    if Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--quit', '', SW_HIDE,
-            ewWaitUntilTerminated, ResultCode) then
-      Sleep(1000);
+    Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--quit', '', SW_HIDE,
+         ewWaitUntilTerminated, ResultCode);
+    // Bounded poll: the app's quit teardown is capped at 8 s; allow margin
+    // for process exit, then refuse to replace files under a live process
+    // (Inno's CloseApplications prompt is the last-resort fallback).
+    WaitedMs := 0;
+    while SingleInstanceHeld and (WaitedMs < 12000) do
+    begin
+      Sleep(250);
+      WaitedMs := WaitedMs + 250;
+    end;
+    if SingleInstanceHeld then
+    begin
+      Result := 'Todnet is still running and did not quit in time. ' +
+                'Quit Todnet from the system tray, then run this installer again.';
+      Exit;
+    end;
   end;
   Result := '';
 end;
 
+// PLT-W-16: dotted-numeric version compare for the downgrade warning
+// (returns >0 when A is newer than B, <0 when older, 0 when equal).
+function CompareDottedVersion(A, B: String): Integer;
+var
+  PA, PB, NA, NB: Integer;
+  CA, CB: Char;
+begin
+  Result := 0;
+  PA := 1;
+  PB := 1;
+  while (PA <= Length(A)) or (PB <= Length(B)) do
+  begin
+    NA := 0;
+    while (PA <= Length(A)) and (A[PA] >= '0') and (A[PA] <= '9') do
+    begin
+      NA := NA * 10 + (Ord(A[PA]) - Ord('0'));
+      PA := PA + 1;
+    end;
+    NB := 0;
+    while (PB <= Length(B)) and (B[PB] >= '0') and (B[PB] <= '9') do
+    begin
+      NB := NB * 10 + (Ord(B[PB]) - Ord('0'));
+      PB := PB + 1;
+    end;
+    if NA > NB then
+    begin
+      Result := 1;
+      Exit;
+    end;
+    if NA < NB then
+    begin
+      Result := -1;
+      Exit;
+    end;
+    if (PA <= Length(A)) and (A[PA] = '.') then
+      PA := PA + 1;
+    if (PB <= Length(B)) and (B[PB] = '.') then
+      PB := PB + 1;
+    CA := #0;
+    CB := #0;
+    if PA <= Length(A) then CA := A[PA];
+    if PB <= Length(B) then CB := B[PB];
+    if (CA = #0) and (CB = #0) then
+      Break;
+  end;
+end;
+
 function InitializeSetup: Boolean;
+var
+  InstalledVersion: String;
 begin
   Result := True;
+  // PLT-W-16: warn before a silent downgrade overwrites a newer exe
+  // (same AppId + ignoreversion otherwise replaces it without a word).
+  if RegQueryStringValue(HKLM,
+      'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupSetting("AppId")}_is1',
+      'DisplayVersion', InstalledVersion) then
+  begin
+    if CompareDottedVersion({#MyAppVersion}, InstalledVersion) < 0 then
+    begin
+      if MsgBox('A newer version of Todnet (' + InstalledVersion +
+                ') is already installed. This installer is version {#MyAppVersion}.' + #13#10 + #13#10 +
+                'Continue and replace the newer version with this older one?',
+                mbConfirmation, MB_YESNO) = IDNO then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end;
+  end;
   if not WebView2Installed then
   begin
     // Offer to open the download page instead of asking the user to type
