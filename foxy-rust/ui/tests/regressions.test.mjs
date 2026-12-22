@@ -451,6 +451,23 @@ test('Android window is FLAG_SECURE and logs copy shows its row count (SEC-A-08)
   assert.match(app, /visibleRecords\(\)\.map\(\(r\) => `\$\{r\.entry\.time\}/);
 });
 
+test('JS bridge attaches only on the trusted loopback origin (SEC-A-10)', () => {
+  const java = readFileSync(
+    resolve(uiRoot, '../apps/android/java/org/todnet/rust/MainActivity.java'),
+    'utf8',
+  );
+  // Not attached at creation; attached from onPageFinished via syncBridge.
+  assert.doesNotMatch(java, /webView\.addJavascriptInterface\(new TodnetBridge\(\), "TodnetAndroid"\);\s*\n\s*final WebView view/);
+  assert.match(java, /v\.addJavascriptInterface\(new TodnetBridge\(\), "TodnetAndroid"\)/);
+  assert.match(java, /v\.removeJavascriptInterface\("TodnetAndroid"\)/);
+  assert.match(java, /private void syncBridge\(WebView v, String url\)/);
+  assert.match(java, /isTrustedLoopbackUrl\(url\)/);
+  assert.match(java, /uri\.getPort\(\) == serverPort/);
+  // Error pages detach before loadData; page-finish syncs by URL.
+  assert.match(java, /detachBridge\(v\);/);
+  assert.match(java, /syncBridge\(v, url\);/);
+});
+
 test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {
   const { endpoints } = await import('../js/api.js');
   // A coded error message must be replaced by its localised text; the

@@ -201,13 +201,20 @@ public class MainActivity extends Activity {
         ws.setBuiltInZoomControls(false);
         ws.setDisplayZoomControls(false);
         webView.setOverScrollMode(android.view.View.OVER_SCROLL_NEVER);
-        webView.addJavascriptInterface(new TodnetBridge(), "TodnetAndroid");
+        // SEC-A-10: no JS bridge at creation. It is attached only from
+        // onPageFinished when the loaded document is exactly the trusted
+        // loopback origin (syncBridge below), and removed on error/data
+        // pages — so compromised or future content never inherits
+        // consent-dialog/haptic reach.
         final WebView view = webView;
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onReceivedError(WebView v, WebResourceRequest request,
                                         android.webkit.WebResourceError error) {
                 if (request.isForMainFrame() && !isFinishing()) {
+                    // SEC-A-10: the loadData error page below is a data
+                    // document — strip the bridge before showing it.
+                    detachBridge(v);
                     String desc = error.getDescription() != null
                             ? Html.escapeHtml(error.getDescription().toString())
                             : "Unknown error";
@@ -255,6 +262,8 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView v, String url) {
                 super.onPageFinished(v, url);
+                // SEC-A-10: bridge exists only on the trusted origin.
+                syncBridge(v, url);
                 // REL-A-12: a consent result may have arrived while this
                 // WebView was still loading; replay the stored intent now.
                 maybeResumePendingConnect();
@@ -565,6 +574,40 @@ public class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
         handleBackNavigation();
+    }
+
+    /** SEC-A-10: whether the TodnetAndroid bridge is currently attached. */
+    private boolean bridgeAttached = false;
+
+    private boolean isTrustedLoopbackUrl(String url) {
+        if (url == null || serverPort <= 0) {
+            return false;
+        }
+        android.net.Uri uri = android.net.Uri.parse(url);
+        return uri != null
+                && "http".equalsIgnoreCase(uri.getScheme())
+                && "127.0.0.1".equals(uri.getHost())
+                && uri.getPort() == serverPort;
+    }
+
+    private void detachBridge(WebView v) {
+        if (bridgeAttached) {
+            v.removeJavascriptInterface("TodnetAndroid");
+            bridgeAttached = false;
+        }
+    }
+
+    /** SEC-A-10: attach the bridge iff the finished document is exactly
+     *  the trusted loopback origin; detach on any data/error/external page. */
+    private void syncBridge(WebView v, String url) {
+        if (isTrustedLoopbackUrl(url)) {
+            if (!bridgeAttached) {
+                v.addJavascriptInterface(new TodnetBridge(), "TodnetAndroid");
+                bridgeAttached = true;
+            }
+        } else {
+            detachBridge(v);
+        }
     }
 
     /** PLT-A-11: WebView state key in the saved-instance bundle. */

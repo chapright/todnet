@@ -537,3 +537,8 @@ build-release.ps1 now prints Artifact sizes for all three on every run.
 
 1. Recents thumbnail is blank/secure; screenshot attempt (MediaProjection test app or adb screencap) yields black/refused. Bug reports go through Diagnostics copy.
 2. Logs view Copy button shows (N) for the filtered rows and is disabled at 0; copying arms exactly N rows.
+
+## SEC-A-10 - Bridge only on trusted origin (Android device)
+
+1. Normal UI: haptics, system bars, VPN consent flow still work (bridge attaches at onPageFinished on the loopback origin).
+2. Trigger the error page (kill the loopback server / airplane-mode reload): window.TodnetAndroid is undefined in that document context.
