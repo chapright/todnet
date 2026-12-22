@@ -53,6 +53,10 @@ pub struct Dialer {
     session_gen: AtomicU64,
     /// Per-authority egress-timeout counts (windowed), for edge rotation.
     egress_timeouts: Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>,
+    /// REL-W-11: aggregate count across authorities — in TUN mode the
+    /// per-authority key is a bare IP:port, so one broken PoP egress
+    /// fragments across destinations and never reaches the threshold.
+    egress_timeouts_total: Mutex<(std::time::Instant, u32)>,
     /// Invoked (outside the counter lock) when one authority keeps timing
     /// out at the edge; the engine rotates the session to another edge.
     timeout_hook: Mutex<Option<TimeoutHook>>,
@@ -72,6 +76,8 @@ const PROHIBITED_CACHE_TTL: Duration = Duration::from_secs(60);
 /// the window trigger an edge rotation, and how long that window is.
 const EGRESS_TIMEOUT_THRESHOLD: u32 = 4;
 const EGRESS_TIMEOUT_WINDOW: Duration = Duration::from_secs(600);
+/// REL-W-11: aggregate threshold across all authorities in the window.
+const EGRESS_AGGREGATE_THRESHOLD: u32 = 8;
 
 /// True when the edge itself reported that it timed out reaching the
 /// destination (as opposed to refusing it by policy). Only these failures
@@ -143,6 +149,7 @@ impl Dialer {
             blocked: AtomicBool::new(false),
             events: Mutex::new(std::collections::VecDeque::new()),
             egress_timeouts: Mutex::new(std::collections::HashMap::new()),
+            egress_timeouts_total: Mutex::new((std::time::Instant::now(), 0)),
             timeout_hook: Mutex::new(None),
             prohibited: Mutex::new(std::collections::HashMap::new()),
             prohibited_until: Mutex::new(std::collections::HashMap::new()),
@@ -239,6 +246,23 @@ impl Dialer {
                 false
             }
         };
+        // REL-W-11: aggregate across authorities (TUN keys are bare
+        // IP:ports and fragment one broken egress across destinations).
+        let aggregate_triggered = {
+            let mut total = self.egress_timeouts_total.lock();
+            let now = std::time::Instant::now();
+            if total.0.elapsed() > EGRESS_TIMEOUT_WINDOW {
+                *total = (now, 0);
+            }
+            total.1 += 1;
+            if total.1 >= EGRESS_AGGREGATE_THRESHOLD {
+                total.1 = 0;
+                true
+            } else {
+                false
+            }
+        };
+        let triggered = triggered || aggregate_triggered;
         if triggered {
             if let Some(hook) = self.timeout_hook.lock().clone() {
                 hook(authority.to_string());
@@ -1008,14 +1032,16 @@ impl Engine {
             };
             #[cfg(not(target_os = "windows"))]
             let _ = tun_mode;
+            // Cooldown *check* only here (cheap suppression); the stamp
+            // moves to the actual session close below (REL-W-11) so an
+            // aborted rotation does not burn 10 minutes of cooldown.
             {
-                let mut last = engine.last_rotation.lock();
+                let last = engine.last_rotation.lock();
                 if let Some(at) = *last {
                     if at.elapsed() < Duration::from_secs(600) {
                         return;
                     }
                 }
-                *last = Some(std::time::Instant::now());
             }
             tod_core::log::warn_at(
                 tod_core::log::Layer::Session,
@@ -1058,6 +1084,18 @@ impl Engine {
                     ),
                 );
                 return;
+            }
+            // REL-W-11: stamp the cooldown only now that the rotation is
+            // actually happening (re-check: a concurrent rotation may
+            // have stamped while we resolved).
+            {
+                let mut last = engine.last_rotation.lock();
+                if let Some(at) = *last {
+                    if at.elapsed() < Duration::from_secs(600) {
+                        return;
+                    }
+                }
+                *last = Some(std::time::Instant::now());
             }
             *engine.next_rebuild_ips.lock() = Some((alternate.host.clone(), ips));
             *engine.next_rebuild_location.lock() = Some(alternate);
@@ -4005,6 +4043,30 @@ mod tests {
         assert_eq!(seen.len(), EGRESS_TIMEOUT_THRESHOLD as usize);
         assert!(seen[0].contains("203.0.113.9:5228"));
         assert!(seen[0].contains("Destination Port Prohibited"));
+    }
+
+    #[test]
+    fn aggregate_egress_timeouts_trigger_one_rotation() {
+        // REL-W-11: distinct destinations (TUN IP:port keys) fragment the
+        // per-authority counter; 8 timeouts across any authorities in the
+        // window still trigger exactly one rotation hook.
+        let timeout = MasqueError::ConnectRejected {
+            status: 502,
+            body: "I/O timeout (Fastly; error=connection_timeout)".into(),
+        };
+        let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let session: Arc<Mutex<Option<Arc<MasqueSession>>>> = Arc::new(Mutex::new(None));
+        let dialer = Dialer::new(session, Arc::new(SharedBypass::new(&[])), false);
+        let counter = hits.clone();
+        dialer.set_timeout_hook(Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+        for i in 0..(EGRESS_AGGREGATE_THRESHOLD - 1) {
+            dialer.note_connect_error(&format!("203.0.113.{i}:443"), &timeout);
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        dialer.note_connect_error("203.0.113.250:443", &timeout);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 
     #[test]
