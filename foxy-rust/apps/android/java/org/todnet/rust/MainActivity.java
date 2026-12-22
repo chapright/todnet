@@ -167,8 +167,17 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // SEC-A-08: the UI shows account email/quota, exit IP, logs and the
+        // captcha surface — keep it out of screenshots and the Recents
+        // thumbnail (standard for VPN/password apps; bug reports go through
+        // the in-app diagnostics copy instead).
+        getWindow().setFlags(
+                android.view.WindowManager.LayoutParams.FLAG_SECURE,
+                android.view.WindowManager.LayoutParams.FLAG_SECURE);
 
         webView = new WebView(this);
+        // SEC-A-08: drop touches delivered while an overlay obscures the UI.
+        webView.setFilterTouchesWhenObscured(true);
         // Match the boot theme to the system night mode so a light-mode
         // launch doesn't flash the dark pre-paint color before JS loads.
         boolean night = (getResources().getConfiguration().uiMode

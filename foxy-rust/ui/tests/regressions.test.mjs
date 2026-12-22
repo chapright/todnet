@@ -437,6 +437,20 @@ test('API credential rides the httpOnly boot cookie, not the DOM (SEC-A-06)', ()
   assert.doesNotMatch(server, /todnet-api-token\\"/);
 });
 
+test('Android window is FLAG_SECURE and logs copy shows its row count (SEC-A-08)', () => {
+  const java = readFileSync(
+    resolve(uiRoot, '../apps/android/java/org/todnet/rust/MainActivity.java'),
+    'utf8',
+  );
+  assert.match(java, /FLAG_SECURE/);
+  assert.match(java, /setFilterTouchesWhenObscured\(true\)/);
+  const app = source('js/app.js');
+  assert.match(app, /function syncCopyBtn\(\)/);
+  assert.match(app, /copyBtn\.textContent = `\$\{t\('common\.copy'\)\} \(\$\{n\}\)`;/);
+  assert.match(app, /copyBtn\.disabled = n === 0/);
+  assert.match(app, /visibleRecords\(\)\.map\(\(r\) => `\$\{r\.entry\.time\}/);
+});
+
 test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {
   const { endpoints } = await import('../js/api.js');
   // A coded error message must be replaced by its localised text; the

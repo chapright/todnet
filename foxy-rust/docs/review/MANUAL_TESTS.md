@@ -532,3 +532,8 @@ build-release.ps1 now prints Artifact sizes for all three on every run.
 2. Port scan from a second app: /, /js/*, /css/* without credential all return identical empty 403 (no asset oracle content).
 3. Lockdown regression check: logout -> old token (header) must 401; UI keeps working via refreshed cookie after account switch.
 4. Windows WebView2 + Android WebView subresource cookie behaviour is the device-dependent part.
+
+## SEC-A-08 - FLAG_SECURE + logs copy scope (Android device)
+
+1. Recents thumbnail is blank/secure; screenshot attempt (MediaProjection test app or adb screencap) yields black/refused. Bug reports go through Diagnostics copy.
+2. Logs view Copy button shows (N) for the filtered rows and is disabled at 0; copying arms exactly N rows.

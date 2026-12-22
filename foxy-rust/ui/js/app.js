@@ -1819,6 +1819,18 @@ function buildLogsView() {
     rebuild();
   }
 
+  // SEC-A-08: bulk clipboard arming shows its scope — the label carries the
+  // filtered row count (the copy itself only takes visibleRecords()).
+  const copyBtn = btn(t('common.copy'), {
+    size: 'sm',
+    onClick: () => copyText(visibleRecords().map((r) => `${r.entry.time} ${r.entry.level} ${r.entry.message}`).join('\n'), t('common.copied')),
+  });
+  function syncCopyBtn() {
+    const n = visibleRecords().length;
+    copyBtn.textContent = `${t('common.copy')} (${n})`;
+    copyBtn.disabled = n === 0;
+  }
+
   wrap.append(
     el('div', { class: 'view-head' }, [el('h1', { class: 'view-title', text: t('nav.logs') })]),
     summary,
@@ -1828,7 +1840,7 @@ function buildLogsView() {
       followBtn,
       jumpBtn,
       undoBtn,
-      btn(t('common.copy'), { size: 'sm', onClick: () => copyText(visibleRecords().map((r) => `${r.entry.time} ${r.entry.level} ${r.entry.message}`).join('\n'), t('common.copied')) }),
+      copyBtn,
       btn(t('logs.clear'), {
         variant: 'ghost',
         size: 'sm',
@@ -1895,6 +1907,7 @@ function buildLogsView() {
     const list = visibleRecords();
     box.replaceChildren(...(list.length ? list.map(renderRow) : [el('div', { class: 'row-sub', style: 'padding:12px', text: t('logs.empty') })]));
     if (follow) box.scrollTop = box.scrollHeight;
+    syncCopyBtn();
     renderSummary();
   }
 
@@ -1934,6 +1947,7 @@ function buildLogsView() {
         while (box.children.length > 1000) box.firstElementChild.remove();
         if (follow) box.scrollTop = box.scrollHeight;
       }
+      syncCopyBtn();
       renderSummary();
     } catch { /* ignore */ }
   }
