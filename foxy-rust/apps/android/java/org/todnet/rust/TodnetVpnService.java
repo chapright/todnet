@@ -455,14 +455,38 @@ public class TodnetVpnService extends VpnService {
     public int onStartCommand(Intent intent, int flags, int startId) {
         // Always-On VPN / system restart: boot the Rust runtime+engine from
         // the service itself (idempotent) so the tunnel can come up without
-        // MainActivity ever having run. nativeStart honors the user's
-        // auto-connect settings internally.
+        // MainActivity ever having run. Boot honors the persisted
+        // intended-connected marker (REL-A-01) regardless of preferences.
+        // PLT-A-02: a system start must promote to foreground *promptly* —
+        // synchronously here, before any boot work — or the platform's
+        // temporary background allowlist expires and kills us.
+        boolean systemStart = intent == null
+                || (Build.VERSION.SDK_INT >= 29 && isAlwaysOn());
+        if (systemStart && !tunnelActive) {
+            promoteForeground(getString(R.string.notif_title_connecting),
+                    getString(R.string.notif_text_connecting));
+        }
         if (!tunnelActive && (intent == null
                 || !ACTION_STOP_FOREGROUND.equals(intent.getAction()))) {
             try {
                 nativeEnsureStarted();
             } catch (Exception e) {
                 android.util.Log.e("TodnetVpn", "headless boot failed", e);
+            }
+            if (systemStart && !tunnelActive) {
+                // If the boot never establishes (signed out / consent /
+                // failure), demote so the system surfaces its own
+                // Always-on notification instead of a zombie service.
+                // establishTunnel promotes with the real state on success.
+                new Thread(() -> {
+                    try {
+                        Thread.sleep(20000);
+                    } catch (InterruptedException ignored) {
+                    }
+                    if (!tunnelActive) {
+                        demoteForeground();
+                    }
+                }).start();
             }
         }
         if (intent != null && ACTION_STOP_FOREGROUND.equals(intent.getAction())) {

@@ -719,6 +719,58 @@ const REBUILD_MAX_DELAY: Duration = Duration::from_secs(8);
 /// session dies or a replacement publishes — until the new exit probe
 /// lands, the old IP/country/latency must not be shown (or copied) as if
 /// it belonged to the new upstream.
+/// REL-A-01: on-disk "intended connected" marker (Android), written at
+/// publication and cleared only on explicit disconnect / OS revoke, so a
+/// process death or system (Always-on) restart can restore the tunnel —
+/// with the kill switch the block must not evaporate with the process.
+/// New file (no settings-schema change); content is just the kill flag.
+#[cfg(any(target_os = "android", test))]
+const INTENDED_MARKER_FILE: &str = "intended-connected.json";
+
+#[cfg(any(target_os = "android", test))]
+fn write_intended_marker_at(dir: &std::path::Path, kill_switch: bool) -> anyhow::Result<()> {
+    let data = serde_json::json!({ "v": 1, "killSwitch": kill_switch }).to_string();
+    tod_core::atomic::write(&dir.join(INTENDED_MARKER_FILE), data.as_bytes())
+}
+
+#[cfg(any(target_os = "android", test))]
+fn read_intended_marker_at(dir: &std::path::Path) -> Option<bool> {
+    let data = std::fs::read(dir.join(INTENDED_MARKER_FILE)).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&data).ok()?;
+    Some(value.get("killSwitch").and_then(|v| v.as_bool()).unwrap_or(false))
+}
+
+#[cfg(any(target_os = "android", test))]
+fn clear_intended_marker_at(dir: &std::path::Path) {
+    let _ = std::fs::remove_file(dir.join(INTENDED_MARKER_FILE));
+}
+
+#[cfg(target_os = "android")]
+fn write_intended_marker(kill_switch: bool) {
+    if let Ok(dir) = tod_core::appdir::dir() {
+        if let Err(e) = write_intended_marker_at(&dir, kill_switch) {
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
+                format!("could not persist intended-connected marker: {e}"),
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn clear_intended_marker() {
+    if let Ok(dir) = tod_core::appdir::dir() {
+        clear_intended_marker_at(&dir);
+    }
+}
+
+/// The persisted intended-connected kill-switch flag, if a marker exists
+/// (Android boot honours it regardless of the auto-connect preference).
+#[cfg(target_os = "android")]
+pub fn intended_marker() -> Option<bool> {
+    tod_core::appdir::dir().ok().and_then(|dir| read_intended_marker_at(&dir))
+}
+
 fn clear_stale_exit_fields(status: &mut tod_core::Status) {
     status.exit_ip = None;
     status.exit_country = None;
@@ -1187,6 +1239,10 @@ impl Engine {
             if status.state != ConnState::Connecting {
                 return;
             }
+            // REL-A-01: an explicit cancel is a stop intent — do not let a
+            // persisted marker resurrect this connection on the next boot.
+            #[cfg(target_os = "android")]
+            clear_intended_marker();
             let blocked = status.blocked;
             *generation += 1;
             let gen = *generation;
@@ -1700,6 +1756,9 @@ impl Engine {
         // edge-failure teardown (REL-W-02); cleared on disconnect or a
         // fresh user connect.
         *self.intended_config.lock() = Some(cfg.clone());
+        // REL-A-01: persist across process death (Android boot honours it).
+        #[cfg(target_os = "android")]
+        write_intended_marker(cfg.kill_switch);
         *self.last_pass.lock() = Some(pass.clone());
         self.rapid_deaths.store(0, Ordering::Relaxed);
         self.watch_session(gen, session.clone());
@@ -2225,6 +2284,8 @@ impl Engine {
                     // Keep the retained intended config in step with the
                     // persisted live location (rotation may have changed it).
                     *self.intended_config.lock() = self.last_config.lock().clone();
+                    #[cfg(target_os = "android")]
+                    write_intended_marker(cfg.kill_switch);
                     let effective_left =
                         self.anchor_quota(tod_core::parse_quota(&pass.quota_left), None);
                     let applied = self.update_status_if_gen(gen, |status| {
@@ -2642,6 +2703,8 @@ impl Engine {
         // Explicit disconnect is the user saying "stay disconnected":
         // drop the retained intended config so no auto-retry resurrects it.
         self.intended_config.lock().take();
+        #[cfg(target_os = "android")]
+        clear_intended_marker();
         self.last_pass.lock().take();
         self.next_rebuild_location.lock().take();
         self.next_rebuild_ips.lock().take();
@@ -2778,17 +2841,25 @@ impl Engine {
             *generation += 1;
             *generation
         };
-        let kill_switch = self
-            .last_config
-            .lock()
-            .as_ref()
-            .is_some_and(|c| c.kill_switch && !revoked_by_os);
+        // REL-A-01/REL-A-07: if this loss arrives while a kill-switch
+        // blocked handle is already held, that handle is a corpse (its
+        // forwarder/stack is what just died) — never re-stamp blocked over
+        // it. The same applies to a second revoke/destroy transition for
+        // the same session: after the first one clears last_config below,
+        // any repeat computes kill_switch=false and publishes the truth.
+        let already_blocked = self.blocked_tun.lock().is_some();
+        let kill_switch = !already_blocked
+            && self
+                .last_config
+                .lock()
+                .as_ref()
+                .is_some_and(|c| c.kill_switch && !revoked_by_os);
         let session = self.session.lock().take();
         if let Some(session) = &session {
             session.close();
         }
         drop(session);
-        if revoked_by_os {
+        if revoked_by_os || already_blocked {
             // A previously blocked handle is just as dead as the live one:
             // close it rather than retaining a corpse as "protection".
             // Bind first so the mutex guard drops before the await (the
@@ -2813,6 +2884,16 @@ impl Engine {
             self.set_proxy_owned(false);
         }
         self.stop_pass_renewal();
+        // REL-A-07: consume the config/pass with this transition so a
+        // duplicate tunnel_lost cannot resurrect a stale blocked verdict.
+        // (intended_config deliberately survives for the retry logic.)
+        self.last_config.lock().take();
+        self.last_pass.lock().take();
+        // REL-A-01: an OS revoke overrides the user's persisted intent.
+        #[cfg(target_os = "android")]
+        if revoked_by_os {
+            clear_intended_marker();
+        }
         self.rapid_deaths.store(0, Ordering::Relaxed);
         self.stats.reset();
         *self.quota_anchor.lock() = None;
@@ -2821,6 +2902,7 @@ impl Engine {
             st.error = Some(reason.to_string());
             st.blocked = kill_switch;
             st.verifying = false;
+            clear_stale_exit_fields(st);
         });
         tod_core::log::warn_at(
             tod_core::log::Layer::Platform,
@@ -3550,6 +3632,25 @@ mod tests {
         drop(guard);
         task.await.unwrap();
         assert_eq!(engine.status().state, ConnState::Disconnected);
+    }
+
+    #[test]
+    fn intended_marker_round_trips_and_clears() {
+        // REL-A-01: the persisted marker survives (file) and clears exactly.
+        let dir = std::env::temp_dir().join(format!(
+            "todnet-marker-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(read_intended_marker_at(&dir).is_none());
+        write_intended_marker_at(&dir, true).unwrap();
+        assert_eq!(read_intended_marker_at(&dir), Some(true));
+        write_intended_marker_at(&dir, false).unwrap();
+        assert_eq!(read_intended_marker_at(&dir), Some(false));
+        clear_intended_marker_at(&dir);
+        assert!(read_intended_marker_at(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

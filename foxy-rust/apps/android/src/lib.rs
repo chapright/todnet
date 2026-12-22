@@ -621,10 +621,31 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
         };
         let api_token = tod_api::server::api_token(&state);
         // Honour "connect on launch" on Android only when VPN permission is
-        // already granted (or proxy mode is configured).
+        // already granted (or proxy mode is configured). REL-A-01: a
+        // persisted intended-connected marker (set at publication, cleared
+        // only on explicit disconnect/revoke) reconnects regardless of the
+        // auto-connect preference — that is what survives process death.
         let cfg = state.settings.get();
         if !cfg.tun_mode || vpn_prepared {
-            tod_api::server::maybe_auto_connect(&state).await;
+            if let Some(marker_kill) = tod_net::engine::intended_marker() {
+                tod_core::log::info_at(
+                    Layer::Platform,
+                    format!(
+                        "intended-connected marker present (kill_switch={marker_kill}); reconnecting"
+                    ),
+                );
+                let st = state.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = tod_api::server::connect_default(&st).await {
+                        tod_core::log::warn_at(
+                            Layer::Platform,
+                            format!("intended reconnect failed: {e}"),
+                        );
+                    }
+                });
+            } else {
+                tod_api::server::maybe_auto_connect(&state).await;
+            }
         } else {
             tod_core::log::info_at(
                 Layer::Platform,

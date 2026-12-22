@@ -115,6 +115,18 @@ still shows the full state text.
 Signed out: Settings/Logs tabs look locked (dimmed); clicking either shows
 "Sign in to open Settings or Logs" and stays on VPN. After sign-in the tabs
 unlock. Repeat in FA.
+
+## REL-A-01 — intended-connected persistence (Android device)
+
+1. Kill switch ON, connect, force-stop/kill the process (system settings or
+   `adb shell am force-stop`): relaunch — expect automatic reconnect to the
+   previous location and no physical-only window in
+   `dumpsys connectivity`.
+2. Always-on VPN in Android Settings **without** in-app auto-connect:
+   reboot — tunnel up within ~2 min, VPN key in status bar.
+3. Explicit disconnect stays disconnected across reboot/restart.
+4. Kill-switch on + connected, revoke via system Settings/another VPN ×5:
+   final state always Error, `blocked=false`, tile inactive.
 On the user's machine: verbose-log timestamps across two connects (normal +
 blocked-reconnect) — warm step must no longer serialise the normal path.
 
