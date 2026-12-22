@@ -10,6 +10,9 @@ param(
     [switch]$SkipBuild,
     # Local development only: produces an unsigned, unshippable build.
     [switch]$AllowUnsigned,
+    # Fail the release when Inno Setup is unavailable instead of silently
+    # shipping without an installer.
+    [switch]$RequireInstaller,
     [string]$CertificatePath = "",
     [string]$CertificatePassword = $env:TODNET_CERT_PASSWORD,
     [string]$SignTool = ""
@@ -55,12 +58,14 @@ function Invoke-SignTool {
     if (-not $CertificatePassword) { throw "Certificate password is required for signing" }
     $tool = $SignTool
     if (-not $tool) {
-        $candidates = @(
-            "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0.22621.0\x64\signtool.exe"
-            "${env:ProgramFiles(x86)}\Windows Kits\10\bin\x64\signtool.exe"
-        )
-        $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-        if ($found) { $tool = $found }
+        # Glob every installed Windows 10 SDK and take the newest signtool,
+        # instead of hardcoding one SDK version that ages out.
+        $sdkBin = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+        $found = Get-ChildItem -Path $sdkBin -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+        if ($found) { $tool = $found.FullName }
     }
     if (-not $tool) { throw "signtool.exe not found; pass -SignTool <path>" }
     # Import temporarily into CurrentUser\My so the signing password never
@@ -116,6 +121,8 @@ if ($iscc) {
         Invoke-SignTool -Targets @($Setup)
     }
     Write-Host "Installer written to dist/" -ForegroundColor Green
+} elseif ($RequireInstaller) {
+    throw "Inno Setup (ISCC.exe) not found but -RequireInstaller was given; refusing to ship without an installer."
 } else {
     Write-Host "Inno Setup not found - skipping installer (zip still exported)." -ForegroundColor Yellow
 }

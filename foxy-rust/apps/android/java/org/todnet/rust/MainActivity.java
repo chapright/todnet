@@ -12,9 +12,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.text.Html;
 import android.view.View;
+import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.webkit.JavascriptInterface;
+import android.webkit.WebSettings;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -25,8 +27,6 @@ import android.window.OnBackInvokedDispatcher;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
-import java.io.File;
-import java.io.FileReader;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -49,8 +49,6 @@ public class MainActivity extends Activity {
     private native boolean nativeShouldKeepAlive();
 
     private WebView webView;
-    private volatile boolean statusPolling = true;
-    private volatile boolean isConnected = false;
     private volatile boolean notifRequested = false;
     private volatile int serverPort = 0;
     private static final int VPN_PREP_REQUEST = 1;
@@ -69,12 +67,32 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public boolean ensureVpnPermission() {
+            // Ask for notification permission at connect time (user intent),
+            // not lazily after the tunnel is already up.
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                            != android.content.pm.PackageManager.PERMISSION_GRANTED
+                    && !notifRequested) {
+                notifRequested = true;
+                runOnUiThread(() -> {
+                    if (!isFinishing()) {
+                        requestPermissions(new String[]{
+                                android.Manifest.permission.POST_NOTIFICATIONS},
+                                NOTIF_PERM_REQUEST);
+                    }
+                });
+            }
             Intent intent = VpnService.prepare(MainActivity.this);
             if (intent != null) {
                 runOnUiThread(() -> startActivityForResult(intent, VPN_PREP_REQUEST));
                 return false;
             }
-            startService(new Intent(MainActivity.this, TodnetVpnService.class));
+            try {
+                startService(new Intent(MainActivity.this, TodnetVpnService.class));
+            } catch (IllegalStateException | SecurityException e) {
+                android.util.Log.w("Todnet", "could not start VpnService from bridge", e);
+                return false;
+            }
             return true;
         }
 
@@ -94,12 +112,29 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
 
         webView = new WebView(this);
-        webView.setBackgroundColor(0xFF0E0E11);
+        // Match the boot theme to the system night mode so a light-mode
+        // launch doesn't flash the dark pre-paint color before JS loads.
+        boolean night = (getResources().getConfiguration().uiMode
+                & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+        webView.setBackgroundColor(night ? 0xFF0E0E11 : 0xFFF6F6F8);
         boolean debuggable = (getApplicationInfo().flags
                 & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         WebView.setWebContentsDebuggingEnabled(debuggable);
         webView.getSettings().setJavaScriptEnabled(true);
         webView.getSettings().setDomStorageEnabled(true);
+        // The UI is served only from loopback http; lock down every other
+        // content/file vector in the shell.
+        WebSettings ws = webView.getSettings();
+        ws.setAllowFileAccess(false);
+        ws.setAllowContentAccess(false);
+        ws.setAllowFileAccessFromFileURLs(false);
+        ws.setAllowUniversalAccessFromFileURLs(false);
+        ws.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        ws.setSupportZoom(false);
+        ws.setBuiltInZoomControls(false);
+        ws.setDisplayZoomControls(false);
+        webView.setOverScrollMode(android.view.View.OVER_SCROLL_NEVER);
         webView.addJavascriptInterface(new TodnetBridge(), "TodnetAndroid");
         final WebView view = webView;
         webView.setWebViewClient(new WebViewClient() {
@@ -127,7 +162,7 @@ public class MainActivity extends Activity {
                 String host = uri.getHost();
                 int port = uri.getPort();
                 boolean local = "http".equalsIgnoreCase(scheme)
-                        && ("127.0.0.1".equals(host) || "localhost".equals(host))
+                        && "127.0.0.1".equals(host)
                         && (serverPort > 0 && port == serverPort);
                 if (!local) {
                     // Only launch external http(s) navigations from the main frame.
@@ -187,7 +222,7 @@ public class MainActivity extends Activity {
                             android.util.Log.w("Todnet", "could not start VPN service while backgrounded", e);
                         }
                     }
-                    startStatusNotifications(port);
+                    // Status notifications are owned by TodnetVpnService now.
                 } else {
                     view.loadData("<html><body style=\"background:#0e0e11;color:#f3f4f6;"
                                     + "font-family:sans-serif;padding:24px\">"
@@ -208,12 +243,19 @@ public class MainActivity extends Activity {
     private void applySystemBarInsets() {
         View decor = getWindow().getDecorView();
         if (Build.VERSION.SDK_INT >= 30) {
-            getWindow().setDecorFitsSystemWindows(false);
+            if (Build.VERSION.SDK_INT < 35) {
+                @SuppressWarnings("deprecation")
+                Window tmp = getWindow();
+                tmp.setDecorFitsSystemWindows(false);
+            }
             decor.setOnApplyWindowInsetsListener((v, insets) -> {
+                // IME insets excluded on purpose: the activity uses
+                // adjustResize, so the WebView already shrinks for the
+                // keyboard; adding IME padding here double-counts and
+                // breaks edge-to-edge (pushing the tab bar up too).
                 android.graphics.Insets bars = insets.getInsets(
                         WindowInsets.Type.systemBars()
-                                | WindowInsets.Type.displayCutout()
-                                | WindowInsets.Type.ime());
+                                | WindowInsets.Type.displayCutout());
                 v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
                 return insets;
             });
@@ -238,8 +280,13 @@ public class MainActivity extends Activity {
     private void applySystemBarAppearance(boolean light) {
         int bg = light ? Color.parseColor("#f6f6f8") : Color.parseColor("#0e0e11");
         getWindow().getDecorView().setBackgroundColor(bg);
-        getWindow().setStatusBarColor(bg);
-        getWindow().setNavigationBarColor(bg);
+        if (Build.VERSION.SDK_INT < 35) {
+            // Deprecated/no-op under enforced edge-to-edge on API 35+.
+            @SuppressWarnings("deprecation")
+            Window w = getWindow();
+            w.setStatusBarColor(bg);
+            w.setNavigationBarColor(bg);
+        }
         if (webView != null) {
             webView.setBackgroundColor(bg);
         }
@@ -272,11 +319,32 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions,
+            int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == NOTIF_PERM_REQUEST) {
+            boolean granted = grantResults.length > 0
+                    && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            // Either way, don't re-prompt on every status poll; a denial can
+            // be revisited next launch (the VPN works without notifications,
+            // they become status-bar only via the service channel defaults).
+            notifRequested = true;
+            if (!granted) {
+                android.util.Log.w("Todnet", "POST_NOTIFICATIONS denied; continuing without tray notifications");
+            }
+        }
+    }
+
+    @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == VPN_PREP_REQUEST) {
             if (resultCode == RESULT_OK) {
-                startService(new Intent(this, TodnetVpnService.class));
+                try {
+                    startService(new Intent(this, TodnetVpnService.class));
+                } catch (IllegalStateException | SecurityException e) {
+                    android.util.Log.w("Todnet", "could not start VpnService after consent", e);
+                }
                 if (webView != null) {
                     webView.evaluateJavascript(
                             "window.__todnetOnVpnPermission && window.__todnetOnVpnPermission(true)",
@@ -284,7 +352,7 @@ public class MainActivity extends Activity {
                 }
             } else {
                 Toast.makeText(this,
-                        "VPN permission denied — system-wide tunnel unavailable",
+                        getString(R.string.vpn_denied),
                         Toast.LENGTH_LONG).show();
                 if (webView != null) {
                     webView.evaluateJavascript(
@@ -295,132 +363,10 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Ongoing "Todnet connected" notification driven by the engine's
-     *  own state endpoint. Notification permission is requested lazily
-     *  once connected so it doesn't collide with startup dialogs. */
-    private void startStatusNotifications(int port) {
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        if (nm != null) {
-            NotificationChannel ch = new NotificationChannel(
-                    CHANNEL_ID, "VPN status", NotificationManager.IMPORTANCE_LOW);
-            ch.setShowBadge(false);
-            nm.createNotificationChannel(ch);
-        }
-        new Thread(() -> {
-            boolean notified = false;
-            String lastText = "";
-            while (statusPolling) {
-                String country = null;
-                boolean connected = false;
-                HttpURLConnection conn = null;
-                try {
-                    String token = nativeApiToken();
-                    conn = (HttpURLConnection) new URL(
-                            "http://127.0.0.1:" + port + "/api/status").openConnection();
-                    conn.setConnectTimeout(3000);
-                    conn.setReadTimeout(3000);
-                    if (token != null && !token.isEmpty()) {
-                        conn.setRequestProperty("X-Todnet-Token", token);
-                    }
-                    StringBuilder body = new StringBuilder();
-                    try (BufferedReader reader = new BufferedReader(
-                            new InputStreamReader(conn.getInputStream()))) {
-                        String line;
-                        while ((line = reader.readLine()) != null) {
-                            body.append(line);
-                        }
-                    }
-                    JSONObject status = new JSONObject(body.toString());
-                    connected = "connected".equals(status.optString("state"));
-                    JSONObject loc = status.optJSONObject("location");
-                    if (loc != null) {
-                        country = loc.optString("countryName", null);
-                    }
-                } catch (Exception ignored) {
-                    // Poll again next round; notification keeps last state.
-                } finally {
-                    if (conn != null) {
-                        conn.disconnect();
-                    }
-                }
-                isConnected = connected;
-                if (!statusPolling) {
-                    break;
-                }
-                if (connected && !notifRequested && Build.VERSION.SDK_INT >= 33) {
-                    notifRequested = true;
-                    runOnUiThread(() -> {
-                        if (!isFinishing()) {
-                            requestPermissions(new String[]{
-                                    android.Manifest.permission.POST_NOTIFICATIONS},
-                                    NOTIF_PERM_REQUEST);
-                        }
-                    });
-                }
-                NotificationManager mgr = getSystemService(NotificationManager.class);
-                if (mgr != null) {
-                    if (connected) {
-                        String text = (country != null && !country.isEmpty()) ? country : "Protected";
-                        if (!notified || !text.equals(lastText)) {
-                            Intent open = new Intent(this, MainActivity.class);
-                            open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-                            PendingIntent pi = PendingIntent.getActivity(this, 0, open,
-                                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-                            int iconRes = getResources().getIdentifier(
-                                    "ic_vpn_notification", "drawable", getPackageName());
-                            if (iconRes == 0) {
-                                iconRes = android.R.drawable.ic_lock_lock;
-                            }
-                            Notification n = new Notification.Builder(this, CHANNEL_ID)
-                                    .setContentTitle("Todnet connected")
-                                    .setContentText(text)
-                                    .setSmallIcon(iconRes)
-                                    .setOngoing(true)
-                                    .setOnlyAlertOnce(true)
-                                    .setContentIntent(pi)
-                                    .build();
-                            mgr.notify(NOTIFICATION_ID, n);
-                            notified = true;
-                            lastText = text;
-                        }
-                    } else if (notified) {
-                        Intent stopFg = new Intent(this, TodnetVpnService.class);
-                        stopFg.setAction(TodnetVpnService.ACTION_STOP_FOREGROUND);
-                        try {
-                            startService(stopFg);
-                        } catch (Exception ignored) {
-                        }
-                        mgr.cancel(NOTIFICATION_ID);
-                        notified = false;
-                        lastText = "";
-                    }
-                }
-                try {
-                    Thread.sleep(5000);
-                } catch (InterruptedException e) {
-                    break;
-                }
-            }
-        }).start();
-    }
-
-    private String readTokenFile() {
-        try {
-            File f = new File(getFilesDir(), "todnet/api-token");
-            StringBuilder sb = new StringBuilder();
-            try (BufferedReader r = new BufferedReader(new FileReader(f))) {
-                String line;
-                while ((line = r.readLine()) != null) {
-                    sb.append(line.trim());
-                }
-            }
-            return sb.length() > 0 ? sb.toString() : null;
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
     private void handleBackNavigation() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
         if (webView == null) {
             moveTaskToBack(true);
             return;
@@ -430,6 +376,9 @@ public class MainActivity extends Activity {
         webView.evaluateJavascript(
                 "(function(){return !!(window.__todnetHandleBack && window.__todnetHandleBack());})()",
                 value -> {
+                    if (isFinishing() || isDestroyed()) {
+                        return;
+                    }
                     if ("true".equals(value)) {
                         return;
                     }
@@ -449,7 +398,6 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        statusPolling = false;
         if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
             backCallback = null;

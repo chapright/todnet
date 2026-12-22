@@ -199,6 +199,10 @@ struct H2Handle {
     sender: h2::client::SendRequest<Bytes>,
     alive: Arc<AtomicBool>,
     token: Arc<parking_lot::Mutex<String>>,
+    /// Cached `Bearer <token>` header value, keyed by the token string so a
+    /// renewed pass invalidates it automatically. Avoids a format! +
+    /// HeaderValue conversion + token clone on every CONNECT.
+    auth_cache: parking_lot::Mutex<Option<(String, http::HeaderValue)>>,
     in_flight: Arc<AtomicI64>,
     /// Hard cap on simultaneously open CONNECT streams. A hostile local
     /// client could otherwise open unlimited streams, each with a 1 MB H2
@@ -213,6 +217,10 @@ struct H2Handle {
     /// silently wedged HTTP/2 session is probed and replaced promptly instead
     /// of waiting for the next periodic tick.
     probe_notify: Arc<tokio::sync::Notify>,
+    /// Set by forced probes (OS wake / network change): bypasses the
+    /// keepalive loop's PROBE_DEBOUNCE so a handover probe is never silently
+    /// dropped because a ping succeeded on the old network moments earlier.
+    probe_force: Arc<AtomicBool>,
     /// Android: raw fd of the underlying edge TCP socket, so it can be
     /// (re-)protected after the VpnService TUN comes up — protecting
     /// before any VPN exists does not stick when routes later change.
@@ -221,8 +229,18 @@ struct H2Handle {
 }
 
 impl H2Handle {
-    pub fn token(&self) -> String {
-        self.token.lock().clone()
+    pub fn auth_header(&self) -> http::HeaderValue {
+        let token = self.token.lock();
+        let mut cache = self.auth_cache.lock();
+        if let Some((cached_token, value)) = cache.as_ref() {
+            if *cached_token == *token {
+                return value.clone();
+            }
+        }
+        let value = http::HeaderValue::from_str(&format!("Bearer {token}"))
+            .unwrap_or_else(|_| http::HeaderValue::from_static("Bearer "));
+        *cache = Some((token.clone(), value.clone()));
+        value
     }
     pub fn set_token(&self, t: String) {
         *self.token.lock() = t;
@@ -275,12 +293,19 @@ pub struct MasqueSession {
 /// "active" but transferring nothing. Advertise a window sized for a
 /// high-BDP path; total in-flight receive buffering stays bounded by it.
 fn client_builder() -> h2::client::Builder {
+    // Android phones have far less RAM headroom for in-flight buffering:
+    // advertise a smaller window there (1MiB stream / 8MiB connection).
+    let (stream_window, conn_window) = if cfg!(target_os = "android") {
+        (1024 * 1024, 8 * 1024 * 1024)
+    } else {
+        (4 * 1024 * 1024, 32 * 1024 * 1024)
+    };
     let mut builder = h2::client::Builder::new();
     builder
-        .initial_window_size(4 * 1024 * 1024)
-        .initial_connection_window_size(32 * 1024 * 1024)
+        .initial_window_size(stream_window)
+        .initial_connection_window_size(conn_window)
         .max_header_list_size(16 * 1024)
-        .max_frame_size(16_384);
+        .max_frame_size(64 * 1024);
     builder
 }
 
@@ -293,32 +318,57 @@ async fn connect_edge_tcp(
     timeout: Duration,
 ) -> anyhow::Result<tokio::net::TcpStream> {
     use std::os::fd::AsRawFd;
-    let task = tokio::task::spawn_blocking(move || -> std::io::Result<std::net::TcpStream> {
-        let domain = if addr.is_ipv6() {
-            socket2::Domain::IPV6
-        } else {
-            socket2::Domain::IPV4
-        };
-        let sock =
-            socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-        // When a VpnService is registered, an unprotected edge socket
-        // would loop into our own TUN: fail instead of connecting.
-        if crate::process_bypass::protect_registered()
-            && !crate::process_bypass::protect_socket(sock.as_raw_fd())
-        {
-            return Err(std::io::Error::other(
-                "edge socket could not be protected from the VPN tunnel",
-            ));
-        }
-        sock.connect_timeout(&socket2::SockAddr::from(addr), timeout)?;
-        Ok(std::net::TcpStream::from(sock))
-    });
-    match tokio::time::timeout(timeout, task).await {
-        Ok(Ok(Ok(stream))) => Ok(tokio::net::TcpStream::from_std(stream)?),
-        Ok(Ok(Err(e))) => Err(e.into()),
-        Ok(Err(e)) => Err(anyhow::anyhow!("edge connect task failed: {e}")),
-        Err(_) => Err(anyhow::anyhow!("tcp connect to {addr} timed out")),
+    // Non-blocking connect: no spawn_blocking thread left holding the fd
+    // after the outer timeout fires. protect() runs on the bare socket
+    // before connect so the SYN itself egresses physically.
+    let domain = if addr.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    sock.set_nonblocking(true)?;
+    // When a VpnService is registered, an unprotected edge socket
+    // would loop into our own TUN: fail instead of connecting.
+    if crate::process_bypass::protect_registered()
+        && !crate::process_bypass::protect_socket(sock.as_raw_fd())
+    {
+        return Err(anyhow::anyhow!(
+            "edge socket could not be protected from the VPN tunnel"
+        ));
     }
+    // Non-blocking connect: WouldBlock/EINPROGRESS here means "in flight";
+    // completion (or failure) is reported via writable + take_error below.
+    match sock.connect(&socket2::SockAddr::from(addr)) {
+        Ok(()) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) =>
+        {
+            // in progress
+        }
+        Err(e) => {
+            // EINPROGRESS can surface as Uncategorized on some libcs; treat
+            // any connect error as in-flight and let take_error decide —
+            // except errors that are certainly final would still surface
+            // immediately there. Fall through only for WouldBlock-like raw
+            // OS errors (115 = EINPROGRESS on Linux/Android).
+            if e.raw_os_error() != Some(115) {
+                return Err(e.into());
+            }
+        }
+    }
+    let std_stream = std::net::TcpStream::from(sock);
+    let stream = tokio::net::TcpStream::from_std(std_stream)?;
+    tokio::time::timeout(timeout, stream.writable())
+        .await
+        .map_err(|_| anyhow::anyhow!("tcp connect to {addr} timed out"))??;
+    if let Some(e) = stream.take_error()? {
+        return Err(e.into());
+    }
+    Ok(stream)
 }
 
 fn h2_tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
@@ -340,6 +390,72 @@ fn h2_tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
     let arc = Arc::new(cfg);
     let _ = CFG.set(arc.clone());
     Ok(arc)
+}
+
+type TlsTcpStream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+
+/// One TCP+TLS connect attempt to a single edge address, bounded by
+/// `attempt_timeout` (and the overall `deadline` for the TLS leg).
+async fn connect_tls_attempt(
+    connector: tokio_rustls::client::TlsConnector,
+    server_name: rustls::pki_types::ServerName<'static>,
+    addr: std::net::SocketAddr,
+    host: &str,
+    attempt_timeout: Duration,
+    deadline: std::time::Instant,
+) -> anyhow::Result<TlsTcpStream> {
+    tod_core::log::debug_at(
+        tod_core::log::Layer::Transport,
+        format!("edge TCP connecting peer={addr} host={host}"),
+    );
+    #[cfg(target_os = "android")]
+    let tcp = connect_edge_tcp(addr, attempt_timeout).await?;
+    #[cfg(not(target_os = "android"))]
+    let tcp = tokio::time::timeout(attempt_timeout, tokio::net::TcpStream::connect(addr))
+        .await
+        .map_err(|_| anyhow::anyhow!("tcp connect to {addr} timed out"))??;
+    let _ = tcp.set_nodelay(true);
+    {
+        let sock_ref = socket2::SockRef::from(&tcp);
+        let keepalive = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(30))
+            .with_interval(Duration::from_secs(10));
+        let _ = sock_ref.set_tcp_keepalive(&keepalive);
+        // 1 MiB socket buffers: the H2 connection window advertises 32 MiB
+        // (8 MiB Android), but the kernel socket queue was the default
+        // (~64-256 KiB), throttling bursts. Large enough to stay above the
+        // autotuning knee without pinning excessive memory per session
+        // (only one edge socket exists at a time).
+        let _ = sock_ref.set_recv_buffer_size(1024 * 1024);
+        let _ = sock_ref.set_send_buffer_size(1024 * 1024);
+    }
+    let tls_started = std::time::Instant::now();
+    tod_core::log::debug_at(
+        tod_core::log::Layer::Presentation,
+        format!("TLS handshake starting host={host} peer={addr}"),
+    );
+    let tls_remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let tls = tokio::time::timeout(
+        tls_remaining.min(attempt_timeout),
+        connector.connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("TLS handshake to {host} timed out"))?
+    .map_err(|e| anyhow::anyhow!("TLS handshake: {e}"))?;
+    let negotiated = tls.get_ref().1.alpn_protocol().map(|p| p.to_vec());
+    tod_core::log::debug_at(
+        tod_core::log::Layer::Presentation,
+        format!(
+            "TLS handshake complete host={} alpn={} duration_ms={}",
+            host,
+            negotiated
+                .as_ref()
+                .map(|p| String::from_utf8_lossy(p).to_string())
+                .unwrap_or_else(|| "none".into()),
+            tls_started.elapsed().as_millis()
+        ),
+    );
+    Ok(tls)
 }
 
 pub async fn dial_h2(
@@ -381,83 +497,109 @@ pub async fn dial_h2(
         timeout
     };
     let mut last_err: Option<anyhow::Error> = None;
-    let mut tls_stream: Option<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> = None;
-    for addr in &addrs {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            break;
+    let mut tls_stream: Option<TlsTcpStream> = None;
+    // Happy Eyeballs: race the top addresses with a 250ms stagger instead of
+    // waiting out a blackholed first IP's full per-address cap (was up to 5s
+    // of stall on every connect/reconnect). First success wins; the rest of
+    // the list is then tried sequentially as before.
+    let race_count = addrs.len().min(3);
+    if race_count > 1 {
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, addr) in addrs[..race_count].iter().enumerate() {
+            let connector = connector.clone();
+            let server_name = server_name.clone();
+            let host = edge.host.clone();
+            let addr = *addr;
+            let started = std::time::Instant::now();
+            set.spawn(async move {
+                if idx > 0 {
+                    tokio::time::sleep(Duration::from_millis(250 * idx as u64)).await;
+                }
+                let result = connect_tls_attempt(
+                    connector,
+                    server_name,
+                    addr,
+                    &host,
+                    per_addr_cap,
+                    deadline,
+                )
+                .await;
+                (addr, started, result)
+            });
         }
-        let attempt_timeout = per_addr_cap.min(remaining);
-        let tcp_started = std::time::Instant::now();
-        tod_core::log::debug_at(
-            tod_core::log::Layer::Transport,
-            format!("edge TCP connecting peer={addr} host={}", edge.host),
-        );
-        let attempt = async {
-            #[cfg(target_os = "android")]
-            let tcp = connect_edge_tcp(*addr, attempt_timeout).await?;
-            #[cfg(not(target_os = "android"))]
-            let tcp = tokio::time::timeout(attempt_timeout, tokio::net::TcpStream::connect(addr))
-                .await
-                .map_err(|_| anyhow::anyhow!("tcp connect to {addr} timed out"))??;
-            let _ = tcp.set_nodelay(true);
-            {
-                let sock_ref = socket2::SockRef::from(&tcp);
-                let keepalive = socket2::TcpKeepalive::new()
-                    .with_time(Duration::from_secs(30))
-                    .with_interval(Duration::from_secs(10));
-                let _ = sock_ref.set_tcp_keepalive(&keepalive);
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((addr, started, Ok(t))) => {
+                    tod_core::log::info_at(
+                        tod_core::log::Layer::Transport,
+                        format!(
+                            "edge TCP connected host={} peer={addr} connect_ms={}",
+                            edge.host,
+                            started.elapsed().as_millis()
+                        ),
+                    );
+                    tls_stream = Some(t);
+                    break;
+                }
+                Ok((addr, started, Err(e))) => {
+                    tod_core::log::warn_at(
+                        tod_core::log::Layer::Transport,
+                        format!(
+                            "edge TCP failed peer={addr} after_ms={} error={e}",
+                            started.elapsed().as_millis()
+                        ),
+                    );
+                    last_err = Some(e);
+                }
+                Err(e) => {
+                    last_err = Some(anyhow::anyhow!("edge connect task failed: {e}"));
+                }
             }
-            let tls_started = std::time::Instant::now();
-            tod_core::log::debug_at(
-                tod_core::log::Layer::Presentation,
-                format!("TLS handshake starting host={} peer={addr}", edge.host),
-            );
-            let tls_remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            let tls = tokio::time::timeout(
-                tls_remaining.min(attempt_timeout),
-                connector.clone().connect(server_name.clone(), tcp),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("TLS handshake to {} timed out", edge.host))?
-            .map_err(|e| anyhow::anyhow!("TLS handshake: {e}"))?;
-            let negotiated = tls.get_ref().1.alpn_protocol().map(|p| p.to_vec());
-            tod_core::log::debug_at(
-                tod_core::log::Layer::Presentation,
-                format!(
-                    "TLS handshake complete host={} alpn={} duration_ms={}",
-                    edge.host,
-                    negotiated
-                        .as_ref()
-                        .map(|p| String::from_utf8_lossy(p).to_string())
-                        .unwrap_or_else(|| "none".into()),
-                    tls_started.elapsed().as_millis()
-                ),
-            );
-            Ok::<_, anyhow::Error>(tls)
-        };
-        match attempt.await {
-            Ok(t) => {
-                tod_core::log::info_at(
-                    tod_core::log::Layer::Transport,
-                    format!(
-                        "edge TCP connected host={} peer={addr} connect_ms={}",
-                        edge.host,
-                        tcp_started.elapsed().as_millis()
-                    ),
-                );
-                tls_stream = Some(t);
+        }
+        set.abort_all();
+        while set.join_next().await.is_some() {}
+    }
+    if tls_stream.is_none() {
+        let seq_start = if race_count > 1 { race_count } else { 0 };
+        for addr in &addrs[seq_start..] {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
                 break;
             }
-            Err(e) => {
-                tod_core::log::warn_at(
-                    tod_core::log::Layer::Transport,
-                    format!(
-                        "edge TCP failed peer={addr} after_ms={} error={e}",
-                        tcp_started.elapsed().as_millis()
-                    ),
-                );
-                last_err = Some(e)
+            let attempt_timeout = per_addr_cap.min(remaining);
+            let tcp_started = std::time::Instant::now();
+            match connect_tls_attempt(
+                connector.clone(),
+                server_name.clone(),
+                *addr,
+                &edge.host,
+                attempt_timeout,
+                deadline,
+            )
+            .await
+            {
+                Ok(t) => {
+                    tod_core::log::info_at(
+                        tod_core::log::Layer::Transport,
+                        format!(
+                            "edge TCP connected host={} peer={addr} connect_ms={}",
+                            edge.host,
+                            tcp_started.elapsed().as_millis()
+                        ),
+                    );
+                    tls_stream = Some(t);
+                    break;
+                }
+                Err(e) => {
+                    tod_core::log::warn_at(
+                        tod_core::log::Layer::Transport,
+                        format!(
+                            "edge TCP failed peer={addr} after_ms={} error={e}",
+                            tcp_started.elapsed().as_millis()
+                        ),
+                    );
+                    last_err = Some(e)
+                }
             }
         }
     }
@@ -529,6 +671,8 @@ pub async fn dial_h2(
     let keepalive_conn_abort = conn_abort.clone();
     let probe_notify = Arc::new(tokio::sync::Notify::new());
     let keepalive_probe = probe_notify.clone();
+    let probe_force = Arc::new(AtomicBool::new(false));
+    let keepalive_probe_force = probe_force.clone();
     let token = Arc::new(parking_lot::Mutex::new(bearer_token.to_string()));
     let in_flight = Arc::new(AtomicI64::new(0));
     let keepalive_in_flight = in_flight.clone();
@@ -544,6 +688,7 @@ pub async fn dial_h2(
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         let mut last_ping_ok: Option<std::time::Instant> = None;
+        let mut forced_probe_retried = false;
         while keepalive_alive.load(Ordering::Relaxed) {
             let mut is_probe = tokio::select! {
                 _ = interval.tick() => false,
@@ -552,7 +697,11 @@ pub async fn dial_h2(
             if !keepalive_alive.load(Ordering::Relaxed) {
                 break;
             }
-            if is_probe && last_ping_ok.is_some_and(|at| at.elapsed() < PROBE_DEBOUNCE) {
+            // Forced probes (wake/network-change) bypass the debounce: a ping
+            // that succeeded just before a handover says nothing about the
+            // new network, and Instant may not advance across S3 sleep.
+            let forced = keepalive_probe_force.swap(false, Ordering::Relaxed);
+            if is_probe && !forced && last_ping_ok.is_some_and(|at| at.elapsed() < PROBE_DEBOUNCE) {
                 continue;
             }
             let ping_started = std::time::Instant::now();
@@ -608,6 +757,7 @@ pub async fn dial_h2(
             let rtt_ms = ping_started.elapsed().as_millis();
             match outcome {
                 Ok(Ok(_)) => {
+                    forced_probe_retried = false;
                     last_ping_ok = Some(std::time::Instant::now());
                     if is_probe || rtt_ms >= 1000 {
                         tod_core::log::info_at(
@@ -638,6 +788,20 @@ pub async fn dial_h2(
                     break;
                 }
                 Err(()) => {
+                    // A forced wake/handover probe can race WLAN
+                    // re-association/DHCP (often 2-10s): retry once after a
+                    // brief pause before tearing down a healthy session.
+                    if forced && !forced_probe_retried {
+                        forced_probe_retried = true;
+                        tod_core::log::warn_at(
+                            tod_core::log::Layer::Presentation,
+                            format!(
+                                "HTTP/2 forced liveness probe timed out host={keepalive_host}; retrying once after wake grace"
+                            ),
+                        );
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
                     tod_core::log::warn_at(
                         tod_core::log::Layer::Presentation,
                         format!(
@@ -660,6 +824,7 @@ pub async fn dial_h2(
             sender,
             alive,
             token,
+            auth_cache: parking_lot::Mutex::new(None),
             in_flight,
             capacity: Arc::new(tokio::sync::Semaphore::new(128)),
             next_stream: AtomicU64::new(1),
@@ -672,6 +837,7 @@ pub async fn dial_h2(
             conn_abort,
             keepalive_abort,
             probe_notify,
+            probe_force,
             #[cfg(target_os = "android")]
             edge_fd,
         }),
@@ -698,6 +864,21 @@ impl MasqueSession {
     /// re-routed into our own TUN on its next idle/retransmit, blackholing
     /// the session (keepalive ping times out). No-op elsewhere.
     pub fn protect_edge_socket(&self) {
+        #[cfg(target_os = "android")]
+        {
+            // The stored fd is a raw integer copied from the TCP stream at
+            // connect time. If the H2 driver already died and dropped that
+            // stream, the kernel may have recycled the fd number for an
+            // unrelated socket — protecting it would be wrong. Never touch
+            // a dead session's fd.
+            if !self.handle.is_alive() {
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Session,
+                    "edge socket re-protect skipped: session is no longer alive (fd may be recycled)",
+                );
+                return;
+            }
+        }
         #[cfg(target_os = "android")]
         if let Some(fd) = self.handle.edge_fd {
             if !crate::process_bypass::protect_registered() {
@@ -753,6 +934,14 @@ impl MasqueSession {
     /// Wake the keepalive loop promptly to verify the upstream HTTP/2 session
     /// with a short debounced PING instead of waiting for the next 30s tick.
     pub fn request_liveness_probe(&self) {
+        self.handle.probe_notify.notify_one();
+    }
+
+    /// Like `request_liveness_probe`, but bypasses the debounce and retries
+    /// once on timeout — for OS wake-from-sleep and network handovers, where
+    /// a just-succeeded ping on the old network proves nothing.
+    pub fn request_forced_liveness_probe(&self) {
+        self.handle.probe_force.store(true, Ordering::Relaxed);
         self.handle.probe_notify.notify_one();
     }
 
@@ -816,7 +1005,7 @@ impl MasqueSession {
         permit: tokio::sync::OwnedSemaphorePermit,
         deadline: tokio::time::Instant,
     ) -> Result<TunnelConn, MasqueError> {
-        let token = self.handle.token();
+        let auth_header = self.handle.auth_header();
         let started = std::time::Instant::now();
         tod_core::log::debug_at(
             tod_core::log::Layer::Session,
@@ -850,7 +1039,7 @@ impl MasqueSession {
             .method("CONNECT")
             .version(http::Version::HTTP_2)
             .uri(format!("http://{authority}"))
-            .header("Proxy-Authorization", format!("Bearer {token}"))
+            .header("Proxy-Authorization", auth_header)
             .body(())
             .map_err(|e| MasqueError::Other(anyhow::anyhow!("build CONNECT: {e}")))?;
 
@@ -1263,6 +1452,7 @@ mod tests {
                 sender,
                 alive: Arc::new(AtomicBool::new(true)),
                 token: Arc::new(parking_lot::Mutex::new("old".to_string())),
+                auth_cache: parking_lot::Mutex::new(None),
                 in_flight: Arc::new(AtomicI64::new(0)),
                 capacity: Arc::new(tokio::sync::Semaphore::new(128)),
                 next_stream: AtomicU64::new(1),
@@ -1271,6 +1461,7 @@ mod tests {
                 conn_abort: conn.abort_handle(),
                 keepalive_abort: keepalive.abort_handle(),
                 probe_notify: Arc::new(tokio::sync::Notify::new()),
+                probe_force: Arc::new(AtomicBool::new(false)),
             }),
             conn,
             keepalive,
@@ -1410,6 +1601,7 @@ mod tests {
                 sender,
                 alive: Arc::new(AtomicBool::new(true)),
                 token: Arc::new(parking_lot::Mutex::new("tok".to_string())),
+                auth_cache: parking_lot::Mutex::new(None),
                 in_flight: Arc::new(AtomicI64::new(0)),
                 capacity: Arc::new(tokio::sync::Semaphore::new(128)),
                 next_stream: AtomicU64::new(1),
@@ -1418,6 +1610,7 @@ mod tests {
                 conn_abort,
                 keepalive_abort,
                 probe_notify: Arc::new(tokio::sync::Notify::new()),
+                probe_force: Arc::new(AtomicBool::new(false)),
             }),
             conn,
             keepalive,

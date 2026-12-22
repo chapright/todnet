@@ -24,7 +24,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
   web:
     name: Web UI regressions
@@ -51,6 +51,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+          components: clippy
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -74,7 +75,16 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
           cargo build --locked -p todnet-android --lib --target aarch64-linux-android
-          "$TC/llvm-readelf" -l target/aarch64-linux-android/debug/libtodnet_android.so | awk '/^\s*LOAD/ { align = strtonum($NF); if (align < 16384) { print "BAD ALIGN:", $0; exit 1 } }'
+          python3 -c "import subprocess,sys; out=subprocess.check_output(['$TC/llvm-readelf','-l','target/aarch64-linux-android/debug/libtodnet_android.so'],text=True); bad=[l for l in out.splitlines() if 'LOAD' in l and int(l.split()[-1],16)<16384]; print('BAD ALIGN:',bad) if bad else print('16K alignment OK'); sys.exit(1 if bad else 0)"
+      - name: Clippy for Android target
+        run: |
+          NDK="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export ANDROID_NDK_HOME="$NDK"
+          export CC_aarch64_linux_android="$TC/aarch64-linux-android26-clang"
+          export AR_aarch64_linux_android="$TC/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TC/aarch64-linux-android26-clang"
+          cargo clippy --locked -p todnet-android --lib --target aarch64-linux-android -- -D warnings
       - name: Compile Java sources (--release 11)
         run: |
           mkdir -p /tmp/todnet-classes
@@ -148,6 +158,33 @@ jobs:
       - name: Smoke test the signed executable
         shell: pwsh
         run: ./tools/smoke-test.ps1 -Exe ./dist/Todnet.exe
+      - name: Verify Authenticode signatures
+        shell: pwsh
+        run: |
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter signtool.exe -Recurse |
+            Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found" }
+          & $signtool.FullName verify /pa ./dist/Todnet.exe
+          if ($LASTEXITCODE -ne 0) { throw "signtool verify failed for Todnet.exe" }
+          $setup = Get-ChildItem ./dist/Todnet-*-setup.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($setup) {
+            & $signtool.FullName verify /pa $setup.FullName
+            if ($LASTEXITCODE -ne 0) { throw "signtool verify failed for installer" }
+          }
+      - name: Silent install/uninstall smoke test
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem ./dist/Todnet-*-setup.exe | Select-Object -First 1
+          if (-not $setup) { throw "installer not found for smoke test" }
+          $proc = Start-Process $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "silent install failed with exit code $($proc.ExitCode)" }
+          $installedExe = "${env:ProgramFiles}\Todnet\Todnet.exe"
+          if (-not (Test-Path $installedExe)) { throw "installed Todnet.exe not found after silent install" }
+          $uninstaller = "${env:ProgramFiles}\Todnet\unins000.exe"
+          $uproc = Start-Process $uninstaller -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($uproc.ExitCode -ne 0) { throw "silent uninstall failed with exit code $($uproc.ExitCode)" }
+          if (Test-Path $installedExe) { throw "Todnet.exe still present after silent uninstall" }
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -158,3 +195,58 @@ jobs:
             foxy-rust/dist/Todnet-*-setup.exe
             foxy-rust/dist/SHA256SUMS.txt
           if-no-files-found: error
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            foxy-rust/dist/Todnet.exe
+            foxy-rust/dist/Todnet-*-windows-x64.zip
+            foxy-rust/dist/Todnet-*-setup.exe
+            foxy-rust/dist/SHA256SUMS.txt
+
+  android-release:
+    name: Signed Android release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    needs: release
+    defaults:
+      run:
+        working-directory: foxy-rust
+    env:
+      TODNET_ANDROID_STORE_PASS: ${{ secrets.TODNET_ANDROID_STORE_PASS }}
+      TODNET_ANDROID_KEY_PASS: ${{ secrets.TODNET_ANDROID_KEY_PASS }}
+      TODNET_ANDROID_KEYSTORE_BASE64: ${{ secrets.TODNET_ANDROID_KEYSTORE_BASE64 }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: foxy-rust
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+      - name: Install Android platform 35 & NDK
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+      - name: Decode Android keystore
+        shell: pwsh
+        run: |
+          if (-not $env:TODNET_ANDROID_KEYSTORE_BASE64 -or -not $env:TODNET_ANDROID_STORE_PASS) {
+            throw "TODNET_ANDROID_KEYSTORE_BASE64 and TODNET_ANDROID_STORE_PASS secrets are required"
+          }
+          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\todnet-release.keystore", [Convert]::FromBase64String($env:TODNET_ANDROID_KEYSTORE_BASE64))
+      - name: Build signed APK
+        shell: pwsh
+        run: ./tools/build-apk.ps1 -Keystore "$env:RUNNER_TEMP\todnet-release.keystore"
+      - name: Hash APK into SHA256SUMS and upload to release
+        shell: pwsh
+        run: |
+          $apk = Get-ChildItem ./dist/Todnet-*-android-*.apk | Select-Object -First 1
+          $hash = (Get-FileHash $apk.FullName -Algorithm SHA256).Hash.ToLower()
+          "$hash  $($apk.Name)" | Out-File -Append -Encoding utf8 ./dist/SHA256SUMS.txt
+          gh release upload "${{ github.ref_name }}" $apk.FullName ./dist/SHA256SUMS.txt --clobber

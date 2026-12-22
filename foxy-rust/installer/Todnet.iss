@@ -24,6 +24,10 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64compatible
 ArchitecturesAllowed=x64compatible
+AppMutex=Local\Todnet.SingleInstance.9f2c
+; Authenticode: uncomment once a signing cert is configured in the release
+; environment, e.g. SignTool=$CL$... (build-release.ps1 passes the cert).
+;SignTool=signtool
 CloseApplications=yes
 UninstallDisplayIcon={app}\{#MyAppExeName}
 
@@ -36,7 +40,6 @@ Name: "autostart"; Description: "Start Todnet when Windows starts"; GroupDescrip
 
 [Files]
 Source: "..\dist\Todnet.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\ui\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
@@ -45,8 +48,6 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; \
     ValueName: "Todnet"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; \
     Flags: uninsdeletevalue; Tasks: autostart
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; \
-    ValueName: "Todnet"; Flags: uninsdeletevalue
 
 [Code]
 // WebView2 is a runtime dependency. The app detects it at startup, but a
@@ -61,6 +62,22 @@ begin
     RegKeyExists(HKLM, WebView2KeyWow64) or
     RegKeyExists(HKCU, WebView2Key) or
     RegKeyExists(HKCU, WebView2KeyWow64);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  // Ask a running copy to quit gracefully (via its authenticated local
+  // API) so its files can be replaced; CloseApplications remains the
+  // fallback if it does not answer.
+  if FileExists(ExpandConstant('{app}\{#MyAppExeName}')) then
+  begin
+    if Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--quit', '', SW_HIDE,
+            ewWaitUntilTerminated, ResultCode) then
+      Sleep(1000);
+  end;
+  Result := '';
 end;
 
 function InitializeSetup: Boolean;

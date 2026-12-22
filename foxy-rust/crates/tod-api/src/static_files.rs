@@ -6,7 +6,7 @@ use rust_embed::RustEmbed;
 #[folder = "../../ui"]
 pub struct WebAssets;
 
-pub fn lookup(path: &str) -> Option<(Vec<u8>, &'static str)> {
+pub fn lookup(path: &str) -> Option<(std::borrow::Cow<'static, [u8]>, &'static str)> {
     let p = path.trim_start_matches('/');
     let p = if p.is_empty() { "index.html" } else { p };
     // The interface lives at icon.ico; browsers look for favicon.ico.
@@ -22,7 +22,9 @@ pub fn lookup(path: &str) -> Option<(Vec<u8>, &'static str)> {
         .or_else(|| fallback(p).and_then(|alt| WebAssets::get(alt).map(|f| (f, alt))));
     let (file, p) = file?;
     let mime = mime_for(p);
-    Some((file.data.into_owned(), mime))
+    // Borrowed straight from the embedded bundle: requesting a static asset
+    // no longer copies its bytes on every hit.
+    Some((file.data, mime))
 }
 
 pub fn mime_for(path: &str) -> &'static str {

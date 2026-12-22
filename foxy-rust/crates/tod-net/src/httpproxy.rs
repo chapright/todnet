@@ -177,7 +177,13 @@ async fn handle_client(
 
     let head = match tokio::time::timeout(HEADER_TIMEOUT, read_request_head(&mut reader)).await {
         Ok(Ok(head)) => head,
-        Ok(Err(_)) => {
+        Ok(Err(e)) => {
+            // Empty EOF (browser speculative preconnect / WinINET probe that
+            // connects and closes): the peer is gone, so don't waste a 400
+            // write on a dead socket.
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                return Ok(());
+            }
             reject(&mut reader, "400 Bad Request", "malformed HTTP request").await?;
             return Ok(());
         }

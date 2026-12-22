@@ -143,7 +143,9 @@ impl Dialer {
             if entry.0.elapsed() > EGRESS_TIMEOUT_WINDOW {
                 *entry = (now, 0);
             }
-            entry.0 = now;
+            // Do NOT refresh entry.0 here: it is the window start. Refreshing
+            // it on every timeout lets spaced-out timeouts accumulate forever
+            // (4 hits 9 minutes apart would still rotate after 27+ minutes).
             entry.1 += 1;
             if entry.1 >= EGRESS_TIMEOUT_THRESHOLD {
                 entry.1 = 0;
@@ -223,7 +225,7 @@ impl Dialer {
         flow_id: u64,
         exe_path: &str,
     ) -> Result<AnyStream, String> {
-        tod_core::log::info_at(
+        tod_core::log::debug_at(
             tod_core::log::Layer::Network,
             format!("flow={flow_id} route=direct-process-bypass target={authority} exe={exe_path}"),
         );
@@ -347,7 +349,7 @@ impl Dialer {
             return Err("blocked by kill switch".to_string());
         }
         if self.bypass.matches(&authority) {
-            tod_core::log::info_at(
+            tod_core::log::debug_at(
                 tod_core::log::Layer::Network,
                 format!("flow={flow_id} route=direct-bypass target={authority}"),
             );
@@ -368,7 +370,7 @@ impl Dialer {
                     self.record("blocked", flow_id, &authority, "kill switch active");
                     return Err("blocked by kill switch".to_string());
                 }
-                tod_core::log::info_at(
+                tod_core::log::debug_at(
                     tod_core::log::Layer::Network,
                     format!(
                         "flow={flow_id} route=direct-process-bypass target={authority} exe={exe_path}"
@@ -672,6 +674,10 @@ pub struct Engine {
     /// session that lives for longer than [`RAPID_DEATH_WINDOW`] so a single
     /// unlucky reconnect cannot exhaust the budget.
     rapid_deaths: AtomicU32,
+    /// False while the OS reports no default network (Android onLost):
+    /// session rebuilds pause instead of burning their whole budget
+    /// against a dead network (airplane mode, prolonged outage).
+    network_available: AtomicBool,
     /// The proxy pass of the live connection. Keeping it lets a rebuild
     /// re-dial the edge without a Guardian round trip, which matters because
     /// that control-plane request must not be routed into the dead tunnel.
@@ -718,7 +724,34 @@ impl Engine {
                 engine.request_edge_rotation(authority);
             }
         }));
+        #[cfg(target_os = "windows")]
+        register_network_watcher(engine.clone());
         engine
+    }
+
+    /// OS reported a network change (Wi-Fi/Ethernet switch, DHCP renewal):
+    /// re-pin TUN routes through the current physical gateway and force a
+    /// liveness probe. Debounced inside (DHCP can burst several events).
+    #[cfg(target_os = "windows")]
+    fn on_network_changed(&self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_CHANGE_MS: AtomicU64 = AtomicU64::new(0);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let last = LAST_CHANGE_MS.swap(now_ms, Ordering::Relaxed);
+        if now_ms.saturating_sub(last) < 1000 {
+            return;
+        }
+        tod_core::log::info_at(
+            tod_core::log::Layer::Network,
+            "OS network changed; refreshing TUN routes and probing the edge session",
+        );
+        if let Some(tun) = self.tun.lock().as_ref() {
+            tun.refresh_physical_routes();
+        }
+        self.request_probe();
     }
 
     /// Rotate the live session onto a different edge after repeated
@@ -781,6 +814,22 @@ impl Engine {
                     }
                 }
             }
+            // Abort if the alternate could not be resolved to any global IP:
+            // closing the live session here would strand the rebuild dialling
+            // through the dead tunnel's DNS relay with an empty cache.
+            if !ips
+                .iter()
+                .any(|ip| ip.is_ipv4() && crate::addressing::is_global(*ip))
+            {
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Session,
+                    format!(
+                        "egress rotation to {} aborted: no global IPv4 resolved; staying on the current edge",
+                        alternate.host
+                    ),
+                );
+                return;
+            }
             *engine.next_rebuild_ips.lock() = Some((alternate.host.clone(), ips));
             *engine.next_rebuild_location.lock() = Some(alternate);
             if let Some(session) = engine.session.lock().clone() {
@@ -825,6 +874,7 @@ impl Engine {
             last_edge_ips: Mutex::new(None),
             last_rotation: Mutex::new(None),
             rapid_deaths: AtomicU32::new(0),
+            network_available: AtomicBool::new(true),
             last_pass: Mutex::new(None),
             pass_renewal: Mutex::new(None),
             quota_anchor: Mutex::new(None),
@@ -1231,6 +1281,11 @@ impl Engine {
         if !edge.ips.is_empty() {
             *self.last_edge_ips.lock() = Some((location.host.clone(), edge.ips.clone()));
         }
+        // Cache control-plane IPs now, while DNS still resolves normally, so
+        // a future kill-switch reconnect can pin them offline (see
+        // pin_control_plane_hosts).
+        #[cfg(target_os = "windows")]
+        warm_control_plane_cache().await;
         tod_core::log::info_at(
             tod_core::log::Layer::Network,
             format!(
@@ -1383,6 +1438,10 @@ impl Engine {
             }
             *self.session.lock() = Some(session.clone());
             self.dialer.note_session_published();
+            // Android: let a self-inflicted packet-pump death transition the
+            // engine out of Connected instead of blackholing silently.
+            #[cfg(target_os = "android")]
+            crate::tun::set_tunnel_lost_hook(std::sync::Arc::downgrade(self));
             match crate::tun::start_tun(
                 self.dialer.clone(),
                 self.stats.clone(),
@@ -1604,7 +1663,11 @@ impl Engine {
                 .and_then(|a| a.rsplit(':').next().map(|p| p.to_string()))
                 .and_then(|p| p.parse::<u16>().ok())
                 .unwrap_or(cfg.http_port);
-            if let Err(e) = self.sysproxy.lock().apply("127.0.0.1", http_port) {
+            if let Err(e) =
+                self.sysproxy
+                    .lock()
+                    .apply_with_bypass("127.0.0.1", http_port, &cfg.bypass_domains)
+            {
                 tod_core::log::warn_at(
                     tod_core::log::Layer::Platform,
                     format!("setting system proxy failed: {e}"),
@@ -1647,9 +1710,34 @@ impl Engine {
         }
         let eng = self.clone();
         let proxy_addr = self.status.lock().http_addr.clone().unwrap_or_default();
+        // Windows TUN mode: probe directly (no local proxy) so the check
+        // exercises the real OS routing/DNS path through the adapter —
+        // the proxy probe only proves the MASQUE session. On Android our
+        // process is excluded from the TUN, so a direct probe would show
+        // the physical exit; keep the (skipped) proxy path there.
+        let tun_mode = self.last_config.lock().as_ref().is_some_and(|c| c.tun_mode);
+        let use_direct = cfg!(target_os = "windows") && tun_mode;
+        if proxy_addr.is_empty() && !use_direct {
+            // Android TUN mode runs no local HTTP proxy, so there is nothing
+            // to probe through: skip cleanly instead of recording a spurious
+            // "local HTTP proxy is not available" exit_error on every connect.
+            self.update_status(|st| {
+                st.verifying = false;
+                st.exit_error = None;
+            });
+            tod_core::log::debug_at(
+                tod_core::log::Layer::Network,
+                "exit verification skipped: no local HTTP proxy (TUN mode)",
+            );
+            return;
+        }
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let result = verify_exit_through_proxy(&proxy_addr).await;
+            let result = if use_direct {
+                verify_exit_direct().await
+            } else {
+                verify_exit_through_proxy(&proxy_addr).await
+            };
             // Generation-guarded below: if the tunnel was disconnected or
             // replaced while the probe was in flight, its answer belongs to
             // an old session and must not overwrite the current status.
@@ -1912,23 +2000,31 @@ impl Engine {
             return false;
         }
         // Egress-timeout rotation: this rebuild goes to a different edge.
-        // Persist it as the live location so later rebuilds stay there.
-        let location = match self.next_rebuild_location.lock().take() {
-            Some(alternate) => {
-                let mut stored = self.last_config.lock();
-                if let Some(stored_cfg) = stored.as_mut() {
-                    // Move the just-rotated-away host to the back of the
-                    // alternates so a further rotation tries a third edge.
-                    if let Some(previous) = stored_cfg.location.replace(alternate.clone()) {
-                        if previous.host != alternate.host {
-                            stored_cfg.alternate_locations.push(previous);
-                        }
-                    }
-                }
+        // The alternate is only persisted as the live location once it has
+        // actually connected (below); until then the previous location stays
+        // stored and is the first fallback after 2 failed attempts, followed
+        // by the remaining alternates — never burn the whole budget on one
+        // unreachable host.
+        let mut fallbacks: std::collections::VecDeque<Location> = cfg
+            .alternate_locations
+            .iter()
+            .filter(|alt| alt.host != location.host)
+            .cloned()
+            .collect();
+        let mut location = match self.next_rebuild_location.lock().take() {
+            Some(alternate) if alternate.host != location.host => {
+                fallbacks.push_front(location.clone());
                 alternate
             }
-            None => location,
+            other => {
+                if let Some(alternate) = other {
+                    alternate
+                } else {
+                    location
+                }
+            }
         };
+        let mut attempts_on_location = 0u32;
 
         // Re-use the pass of the live connection while it still has time
         // left. The pass is valid for about ten minutes and the edge closes
@@ -1941,10 +2037,21 @@ impl Engine {
                 pass.expires_at() > chrono::Utc::now() + chrono::Duration::seconds(20)
             });
 
-        let budget_end = std::time::Instant::now() + REBUILD_BUDGET;
+        let mut budget_end = std::time::Instant::now() + REBUILD_BUDGET;
         let mut delay = REBUILD_FIRST_DELAY;
         let mut attempt = 0u32;
         loop {
+            // Offline (OS reports no default network): pause instead of
+            // burning the rebuild budget; the budget end is pushed out by
+            // the paused time so reconnect resumes with a fresh-ish budget
+            // when connectivity returns.
+            while !self.network_available.load(Ordering::Relaxed) {
+                if *self.generation.lock() != gen {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                budget_end += Duration::from_millis(250);
+            }
             // The edge needs a moment before it accepts a replacement; a
             // dial fired the instant the old socket died is answered with an
             // immediate TLS EOF. Back off exponentially inside the budget.
@@ -1991,6 +2098,24 @@ impl Engine {
                         return false;
                     }
                     *self.last_pass.lock() = Some(pass.clone());
+                    // The chosen edge connected: only now persist it as the
+                    // live location (pushing the previous one to alternates).
+                    {
+                        let mut stored = self.last_config.lock();
+                        let differs = stored
+                            .as_ref()
+                            .and_then(|c| c.location.as_ref())
+                            .is_some_and(|prev| prev.host != location.host);
+                        if differs {
+                            if let Some(stored_cfg) = stored.as_mut() {
+                                if let Some(previous) =
+                                    stored_cfg.location.replace(location.clone())
+                                {
+                                    stored_cfg.alternate_locations.push(previous);
+                                }
+                            }
+                        }
+                    }
                     let effective_left =
                         self.anchor_quota(tod_core::parse_quota(&pass.quota_left), None);
                     let applied = self.update_status_if_gen(gen, |status| {
@@ -2045,6 +2170,23 @@ impl Engine {
                             "session={gen} upstream replacement attempt={attempt} failed: {error}"
                         ),
                     );
+                    attempts_on_location += 1;
+                    let next = if attempts_on_location >= 2 {
+                        fallbacks.pop_front()
+                    } else {
+                        None
+                    };
+                    if let Some(next) = next.filter(|next| next.host != location.host) {
+                        tod_core::log::warn_at(
+                            tod_core::log::Layer::Session,
+                            format!(
+                                "session={gen} upstream replacement switching from {} to {} after {attempts_on_location} failures",
+                                location.host, next.host
+                            ),
+                        );
+                        location = next;
+                        attempts_on_location = 0;
+                    }
                 }
             }
             let now = std::time::Instant::now();
@@ -2113,7 +2255,8 @@ impl Engine {
         // Reuse pinned IPs for this edge host (rotation target first, then
         // the active edge's last resolved IPs) so a TUN rebuild does not
         // re-resolve through the dead tunnel's DNS relay and deadlock.
-        let cached_ips = {
+        #[allow(unused_mut)]
+        let mut cached_ips = {
             let rot = self.next_rebuild_ips.lock();
             match rot.as_ref() {
                 Some((host, ips)) if *host == location.host && !ips.is_empty() => Some(ips.clone()),
@@ -2129,21 +2272,38 @@ impl Engine {
                 }
             }
         };
+        // On Android our own process is excluded from the TUN
+        // (addDisallowedApplication), so OS DNS always resolves via the
+        // physical network: re-resolve instead of trusting IPs cached on a
+        // previous network (Wi-Fi -> IPv6-only carrier would otherwise retry
+        // unroutable literals for the whole rebuild budget). The cached IPs
+        // remain as a fallback if resolution fails.
+        let fallback_ips = cached_ips.clone();
+        #[cfg(target_os = "android")]
+        {
+            cached_ips = None;
+        }
         let edge = match cached_ips {
             Some(ips) => {
                 let (host, port) = split_host_port(&location.host);
                 crate::masque::EdgeAddr { host, port, ips }
             }
-            None => {
-                let resolved = crate::masque::normalize_proxy_url(&location.host)
-                    .await
-                    .map_err(|e| format!("invalid edge address: {e}"))?;
-                if !resolved.ips.is_empty() && *self.generation.lock() == gen {
-                    *self.last_edge_ips.lock() =
-                        Some((location.host.clone(), resolved.ips.clone()));
+            None => match crate::masque::normalize_proxy_url(&location.host).await {
+                Ok(resolved) => {
+                    if !resolved.ips.is_empty() && *self.generation.lock() == gen {
+                        *self.last_edge_ips.lock() =
+                            Some((location.host.clone(), resolved.ips.clone()));
+                    }
+                    resolved
                 }
-                resolved
-            }
+                Err(e) => match fallback_ips {
+                    Some(ips) if !ips.is_empty() => {
+                        let (host, port) = split_host_port(&location.host);
+                        crate::masque::EdgeAddr { host, port, ips }
+                    }
+                    _ => return Err(format!("invalid edge address: {e}")),
+                },
+            },
         };
         match tokio::time::timeout(
             Duration::from_secs(20),
@@ -2363,17 +2523,45 @@ impl Engine {
     }
 
     /// Trigger an immediate liveness probe on the live edge session (e.g.
-    /// after an OS network handover or wake from sleep).
+    /// after an OS network handover or wake from sleep). Forced: bypasses
+    /// the keepalive debounce so the probe is never silently dropped.
+    /// OS connectivity state (Android NetworkCallback): while unavailable,
+    /// session rebuilds pause instead of expiring their budget offline.
+    pub fn set_network_available(&self, available: bool) {
+        self.network_available.store(available, Ordering::Relaxed);
+        if available {
+            self.request_probe();
+        }
+    }
+
     pub fn request_probe(&self) {
         if let Some(session) = self.session.lock().as_ref() {
-            session.request_liveness_probe();
+            session.request_forced_liveness_probe();
         }
+    }
+
+    /// Whether a TUN handle is currently installed (Android service teardown
+    /// uses this to decide if the engine needs a tunnel_lost transition).
+    pub fn is_tun_active(&self) -> bool {
+        self.tun.lock().is_some()
     }
 
     /// Called when the OS revokes or closes the TUN interface (e.g. Android
     /// `VpnService.onRevoke` or TUN reader EOF). Transitions the engine out
     /// of `Connected` so the UI and notification never lie about protection.
     pub async fn tunnel_lost(&self, reason: &str) {
+        self.tunnel_lost_inner(reason, false).await;
+    }
+
+    /// The OS tore the TUN interface and its routes down itself (Android
+    /// `VpnService.onRevoke`). Unlike a self-initiated kill-switch block,
+    /// there is no adapter left to drain packets in, so claiming
+    /// `blocked = true` would lie: traffic flows on the physical network.
+    pub async fn tunnel_revoked_by_os(&self, reason: &str) {
+        self.tunnel_lost_inner(reason, true).await;
+    }
+
+    async fn tunnel_lost_inner(&self, reason: &str, revoked_by_os: bool) {
         let gen = {
             let mut generation = self.generation.lock();
             *generation += 1;
@@ -2383,12 +2571,22 @@ impl Engine {
             .last_config
             .lock()
             .as_ref()
-            .is_some_and(|c| c.kill_switch);
+            .is_some_and(|c| c.kill_switch && !revoked_by_os);
         let session = self.session.lock().take();
         if let Some(session) = &session {
             session.close();
         }
         drop(session);
+        if revoked_by_os {
+            // A previously blocked handle is just as dead as the live one:
+            // close it rather than retaining a corpse as "protection".
+            // Bind first so the mutex guard drops before the await (the
+            // tunnel_lost future must stay Send for the Android spawn).
+            let old_blocked = self.blocked_tun.lock().take();
+            if let Some(old) = old_blocked {
+                old.close().await;
+            }
+        }
         let tun = self.tun.lock().take();
         if let Some(t) = tun {
             if kill_switch {
@@ -2435,6 +2633,69 @@ impl Engine {
     }
 }
 
+/// Windows network-change watcher: `NotifyIpInterfaceChange` callback (on an
+/// OS thread) refreshes TUN route pins and forces a liveness probe when the
+/// physical gateway/interface changes. The context (a leaked Weak<Engine>)
+/// lives for the process; the registration thread parks forever.
+#[cfg(target_os = "windows")]
+fn register_network_watcher(engine: Arc<Engine>) {
+    use std::ffi::c_void;
+    use std::sync::Weak;
+    use windows::Win32::NetworkManagement::IpHelper::{
+        NotifyIpInterfaceChange, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
+    };
+    use windows::Win32::Networking::WinSock::ADDRESS_FAMILY;
+
+    unsafe extern "system" fn on_change(
+        ctx: *const c_void,
+        _row: *const MIB_IPINTERFACE_ROW,
+        _kind: MIB_NOTIFICATION_TYPE,
+    ) {
+        if ctx.is_null() {
+            return;
+        }
+        let weak = unsafe { &*(ctx as *const Weak<Engine>) };
+        if let Some(engine) = weak.upgrade() {
+            engine.on_network_changed();
+        }
+    }
+
+    std::thread::Builder::new()
+        .name("todnet-netwatch".to_string())
+        .spawn(move || {
+            let weak = Arc::downgrade(&engine);
+            drop(engine);
+            // Intentionally leaked: the OS holds this pointer for the
+            // registration's lifetime (the process's).
+            let ctx = Box::into_raw(Box::new(weak)).cast::<c_void>();
+            let mut handle = windows::Win32::Foundation::HANDLE::default();
+            let rc = unsafe {
+                NotifyIpInterfaceChange(
+                    ADDRESS_FAMILY(0),
+                    Some(on_change),
+                    Some(ctx),
+                    false,
+                    &mut handle,
+                )
+            };
+            if rc.0 != 0 {
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Network,
+                    format!("could not register OS network-change watcher: {}", rc.0),
+                );
+                return;
+            }
+            tod_core::log::debug_at(
+                tod_core::log::Layer::Network,
+                "OS network-change watcher registered",
+            );
+            loop {
+                std::thread::park();
+            }
+        })
+        .ok();
+}
+
 impl Default for Engine {
     fn default() -> Self {
         Self::new_inner()
@@ -2479,19 +2740,16 @@ fn pin_edge_ips(ips: &[std::net::IpAddr]) -> HostPins {
 /// likely time out — failing closed with the block preserved, which is the
 /// correct outcome for a kill switch.
 #[cfg(target_os = "windows")]
-async fn pin_control_plane_hosts() -> HostPins {
-    use std::net::IpAddr;
+fn control_plane_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<std::net::Ipv4Addr>>> {
+    static CONTROL_PLANE_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Vec<std::net::Ipv4Addr>>>,
+    > = std::sync::OnceLock::new();
+    CONTROL_PLANE_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()))
+}
 
-    let mut pins = Vec::new();
-    let Ok((gateway, gw_idx)) =
-        crate::tun::netcfg::physical_gateway(crate::tun::netcfg::ADAPTER_NAME)
-    else {
-        tod_core::log::warn_at(
-            tod_core::log::Layer::Network,
-            "kill switch: no physical gateway found to pin control-plane hosts for reconnect",
-        );
-        return HostPins(pins);
-    };
+#[cfg(target_os = "windows")]
+fn control_plane_host_names() -> Vec<String> {
     let mut hosts: Vec<String> = Vec::new();
     for url in [
         tod_auth::endpoints::guardian_endpoint(),
@@ -2505,13 +2763,81 @@ async fn pin_control_plane_hosts() -> HostPins {
         }
     }
     hosts.dedup();
+    hosts
+}
+
+/// Resolve and cache the control-plane hosts' IPs while DNS still works
+/// (healthy tunnel / pre-connect), so a later kill-switch reconnect can pin
+/// them from cache when lookups are routed into the draining blocked TUN.
+#[cfg(target_os = "windows")]
+async fn warm_control_plane_cache() {
+    use std::net::IpAddr;
+    let cache = control_plane_cache();
+    for host in control_plane_host_names() {
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::lookup_host(format!("{host}:443")),
+        )
+        .await;
+        if let Ok(Ok(addrs)) = resolved {
+            let fresh: Vec<std::net::Ipv4Addr> = addrs
+                .into_iter()
+                .filter_map(|addr| match addr.ip() {
+                    IpAddr::V4(v) => Some(v),
+                    IpAddr::V6(v) => v.to_ipv4_mapped(),
+                })
+                .collect();
+            if !fresh.is_empty() {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(host, fresh);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn pin_control_plane_hosts() -> HostPins {
+    use std::net::IpAddr;
+
+    let mut pins = Vec::new();
+    let Ok((gateway, gw_idx)) =
+        crate::tun::netcfg::physical_gateway(crate::tun::netcfg::ADAPTER_NAME)
+    else {
+        tod_core::log::warn_at(
+            tod_core::log::Layer::Network,
+            "kill switch: no physical gateway found to pin control-plane hosts for reconnect",
+        );
+        return HostPins(pins);
+    };
+    let hosts = control_plane_host_names();
+    // Cache the last successfully resolved IPs per host (warmed while the
+    // tunnel is healthy via warm_control_plane_cache): during a kill-switch
+    // reconnect the blocked TUN owns DNS and lookup_host() times out, so the
+    // cached literals are the only way recovery can pin these hosts.
+    let cache = control_plane_cache();
     for host in hosts {
         let resolved = tokio::time::timeout(
             Duration::from_secs(3),
             tokio::net::lookup_host(format!("{host}:443")),
         )
         .await;
-        let Ok(Ok(addrs)) = resolved else {
+        let fresh: Vec<std::net::Ipv4Addr> = match resolved {
+            Ok(Ok(addrs)) => addrs
+                .into_iter()
+                .filter_map(|addr| match addr.ip() {
+                    IpAddr::V4(v) => Some(v),
+                    IpAddr::V6(v) => v.to_ipv4_mapped(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let cached: Vec<std::net::Ipv4Addr> = cache
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&host).cloned())
+            .unwrap_or_default();
+        if fresh.is_empty() && cached.is_empty() {
             tod_core::log::warn_at(
                 tod_core::log::Layer::Network,
                 format!(
@@ -2519,15 +2845,14 @@ async fn pin_control_plane_hosts() -> HostPins {
                 ),
             );
             continue;
-        };
-        for addr in addrs {
-            let v4 = match addr.ip() {
-                IpAddr::V4(v) => v,
-                IpAddr::V6(v) => match v.to_ipv4_mapped() {
-                    Some(v) => v,
-                    None => continue,
-                },
-            };
+        }
+        if !fresh.is_empty() {
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(host.clone(), fresh.clone());
+            }
+        }
+        let addrs: Vec<std::net::Ipv4Addr> = if fresh.is_empty() { cached } else { fresh };
+        for v4 in addrs {
             match crate::tun::netcfg::add_host_route(v4, gateway, gw_idx) {
                 Ok(route) => pins.push(route),
                 Err(e) => tod_core::log::warn_at(
@@ -2580,19 +2905,40 @@ fn quota_hint_current(saved_at: Option<&str>, reset: &str) -> bool {
 }
 
 async fn fetch_pass_with_retry(access: &str) -> Result<tod_auth::ProxyPassInfo, String> {
-    match guardian::fetch_proxy_pass(access).await {
-        Ok(p) => Ok(p),
-        Err(guardian::GuardianError::TokenInvalid(_, _)) => {
-            tod_core::log::info_at(
-                tod_core::log::Layer::Security,
-                "Guardian rejected the access token; activating the account".to_string(),
-            );
-            let _ = guardian::activate_guardian(access).await;
-            guardian::fetch_proxy_pass(access)
-                .await
-                .map_err(map_guardian_err)
+    let mut activated = false;
+    let mut transient_retries = 0u32;
+    loop {
+        match guardian::fetch_proxy_pass(access).await {
+            Ok(p) => return Ok(p),
+            Err(guardian::GuardianError::TokenInvalid(_, _)) if !activated => {
+                activated = true;
+                tod_core::log::info_at(
+                    tod_core::log::Layer::Security,
+                    "Guardian rejected the access token; activating the account".to_string(),
+                );
+                let _ = guardian::activate_guardian(access).await;
+            }
+            Err(e) => {
+                // Transient failures (5xx, network errors) get a couple of
+                // bounded retries with backoff; auth/quota/rate-limit errors
+                // are terminal and surface immediately.
+                let transient = matches!(
+                    &e,
+                    guardian::GuardianError::Http { status, .. } if *status >= 500
+                ) || matches!(&e, guardian::GuardianError::Other(_));
+                if transient && transient_retries < 2 {
+                    transient_retries += 1;
+                    let backoff = Duration::from_millis(500 * 2u64.pow(transient_retries - 1));
+                    tod_core::log::warn_at(
+                        tod_core::log::Layer::Transport,
+                        format!("Guardian fetch failed transiently ({e}); retrying in {backoff:?}"),
+                    );
+                    tokio::time::sleep(backoff).await;
+                    continue;
+                }
+                return Err(map_guardian_err(e));
+            }
         }
-        Err(e) => Err(map_guardian_err(e)),
     }
 }
 
@@ -2724,6 +3070,57 @@ async fn bind_http(
     Err("starting HTTP proxy: no port available".to_string())
 }
 
+/// Cached exit-probe HTTP clients. A fresh Client per probe (connects +
+/// rebuilds on every connect/rebuild) wasted seconds of handshake the probe
+/// is supposed to measure.
+fn exit_probe_client(proxy_addr: Option<&str>) -> Result<reqwest::Client, String> {
+    type ExitClientCache =
+        std::sync::OnceLock<std::sync::Mutex<Option<(Option<String>, reqwest::Client)>>>;
+    static CACHE: ExitClientCache = std::sync::OnceLock::new();
+    let slot = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let key = proxy_addr.map(str::to_string);
+    if let Ok(guard) = slot.lock() {
+        if let Some((cached_key, client)) = guard.as_ref() {
+            if *cached_key == key {
+                return Ok(client.clone());
+            }
+        }
+    }
+    let mut builder = reqwest::Client::builder()
+        // The probe terminates TLS on this side of the local proxy, so it must
+        // use the same in-process roots as the control plane: the platform
+        // verifier adds seconds to the connect it is supposed to measure.
+        .use_preconfigured_tls(
+            tod_auth::tls::verified_config()
+                .map_err(|e| format!("could not prepare the exit probe TLS config: {e}"))?,
+        )
+        .timeout(Duration::from_secs(12));
+    builder = match proxy_addr {
+        Some(addr) => {
+            let proxy = reqwest::Proxy::all(format!("http://{addr}"))
+                .map_err(|e| format!("could not configure the exit probe proxy: {e}"))?;
+            builder.proxy(proxy)
+        }
+        None => builder.no_proxy(),
+    };
+    let client = builder
+        .build()
+        .map_err(|e| format!("could not create the exit probe client: {e}"))?;
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some((key, client.clone()));
+    }
+    Ok(client)
+}
+
+/// Probe the public exit directly (Windows TUN mode). No proxy: the direct
+/// connection follows the OS default route into the TUN adapter, so this
+/// verifies actual TUN routing + DNS (198.18.0.2), not just the MASQUE
+/// session the way the proxy probe does.
+async fn verify_exit_direct() -> Result<(String, Option<String>, Option<i64>), String> {
+    let client = exit_probe_client(None)?;
+    probe_exit_via_client(&client).await
+}
+
 /// Probe the public exit through the local HTTP proxy. The proxy's CONNECT
 /// path opens the destination inside the live MASQUE session, so this proves
 /// the data path rather than the machine's direct connection.
@@ -2733,21 +3130,14 @@ async fn verify_exit_through_proxy(
     if proxy_addr.is_empty() {
         return Err("the local HTTP proxy is not available".to_string());
     }
+    let client = exit_probe_client(Some(proxy_addr))?;
+    probe_exit_via_client(&client).await
+}
+
+async fn probe_exit_via_client(
+    client: &reqwest::Client,
+) -> Result<(String, Option<String>, Option<i64>), String> {
     let started = std::time::Instant::now();
-    let proxy = reqwest::Proxy::all(format!("http://{proxy_addr}"))
-        .map_err(|e| format!("could not configure the exit probe proxy: {e}"))?;
-    let client = reqwest::Client::builder()
-        .proxy(proxy)
-        // The probe terminates TLS on this side of the local proxy, so it must
-        // use the same in-process roots as the control plane: the platform
-        // verifier adds seconds to the connect it is supposed to measure.
-        .use_preconfigured_tls(
-            tod_auth::tls::verified_config()
-                .map_err(|e| format!("could not prepare the exit probe TLS config: {e}"))?,
-        )
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("could not create the exit probe client: {e}"))?;
     let response = client
         .get("https://www.cloudflare.com/cdn-cgi/trace")
         .header("User-Agent", "Mozilla/5.0")

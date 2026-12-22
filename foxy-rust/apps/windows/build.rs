@@ -24,9 +24,12 @@ fn main() {
     res.set("FileVersion", &version);
     res.set("ProductVersion", &version);
     if let Err(e) = res.compile() {
-        // A missing rc.exe should not break the build, but an exe without
-        // its icon/VERSIONINFO is exactly the shape AV heuristics distrust,
-        // so make the omission impossible to miss in the build output.
+        // A missing rc.exe should not break a dev build, but an exe without
+        // its icon/VERSIONINFO is exactly the shape AV heuristics distrust —
+        // a release binary must never ship resource-less, so fail the build.
+        if std::env::var("PROFILE").as_deref() == Ok("release") {
+            panic!("could not compile Windows resources for release build (rc.exe missing?): {e}");
+        }
         println!("cargo:warning=could not compile Windows resources (icon/VERSIONINFO): {e}");
     }
 }

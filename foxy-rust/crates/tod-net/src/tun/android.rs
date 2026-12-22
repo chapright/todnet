@@ -26,6 +26,10 @@ type EstablishHook = Arc<dyn Fn() -> Option<RawFd> + Send + Sync>;
 
 static TUN_FILE: Mutex<Option<File>> = Mutex::new(None);
 static ESTABLISH_HOOK: Mutex<Option<EstablishHook>> = Mutex::new(None);
+/// Woken when a TUN fd is parked or the establish hook registers, so
+/// `acquire_tun_file` waits on a Notify instead of 250ms polling.
+static TUN_FILE_READY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
 
 /// Called from JNI (`TodnetVpnService`): park an established TUN fd for
 /// the next `start_tun`. Ownership transfers to Rust; replacing a parked
@@ -37,6 +41,7 @@ pub fn provide_tun_fd(fd: i32) {
     // SAFETY: fd from VpnService establish().detachFd(), ownership ours.
     let file = unsafe { File::from_raw_fd(fd) };
     *TUN_FILE.lock() = Some(file);
+    TUN_FILE_READY.notify_one();
 }
 
 /// Drop any parked fd (revoked tunnel / runtime stop). Closing it ends
@@ -49,7 +54,11 @@ pub fn clear_tun_fd() {
 /// the Java service to establish a fresh one (each connect after a
 /// disconnect closed the previous fd).
 pub fn set_establish_hook(hook: Option<EstablishHook>) {
+    let notify = hook.is_some();
     *ESTABLISH_HOOK.lock() = hook;
+    if notify {
+        TUN_FILE_READY.notify_one();
+    }
 }
 
 fn parked_file() -> Option<File> {
@@ -77,10 +86,13 @@ async fn acquire_tun_file() -> Option<File> {
                 }
             }
         }
-        if std::time::Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
             return None;
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        // Sleep until provide_tun_fd/set_establish_hook wakes us (or the
+        // deadline), instead of polling every 250ms.
+        let _ = tokio::time::timeout(remaining, TUN_FILE_READY.notified()).await;
     }
 }
 
@@ -93,63 +105,62 @@ impl std::os::unix::io::AsRawFd for WriteFd {
     }
 }
 
+/// Owning wrapper for the read end of the TUN fd (a dup'd File), registered
+/// with AsyncFd for readable readiness.
+struct ReadFd(File);
+
+impl std::os::unix::io::AsRawFd for ReadFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
 struct AndroidDevice {
-    rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
-    cur: Vec<u8>,
-    pos: usize,
     writer: Arc<Mutex<File>>,
     write_ready: Option<tokio::io::unix::AsyncFd<WriteFd>>,
-    reader_alive: Arc<AtomicBool>,
-    wake_wr: RawFd,
-    reader_handle: Option<std::thread::JoinHandle<()>>,
+    reader_ready: Option<tokio::io::unix::AsyncFd<ReadFd>>,
 }
 
 impl Drop for AndroidDevice {
     fn drop(&mut self) {
-        self.reader_alive.store(false, Ordering::SeqCst);
-        // Drop the receiver BEFORE joining the reader thread so a reader
-        // blocked in `blocking_send` on a full channel exits immediately
-        // instead of deadlocking.
-        drop(self.rx.take());
-        // Deregister epoll fd before the underlying File can be closed.
+        // Deregister epoll fds before the underlying Files can be closed.
         drop(self.write_ready.take());
-        if self.wake_wr >= 0 {
-            let b = [1u8];
-            unsafe { libc::write(self.wake_wr, b.as_ptr().cast(), 1) };
-        }
-        if let Some(handle) = self.reader_handle.take() {
-            let _ = handle.join();
-        }
-        if self.wake_wr >= 0 {
-            unsafe { libc::close(self.wake_wr) };
-            self.wake_wr = -1;
-        }
+        drop(self.reader_ready.take());
     }
 }
 
 impl AsyncRead for AndroidDevice {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         out: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if self.pos >= self.cur.len() {
-            let Some(rx) = self.rx.as_mut() else {
-                return Poll::Ready(Ok(()));
-            };
-            match rx.poll_recv(cx) {
-                Poll::Ready(Some(packet)) => {
-                    self.cur = packet;
-                    self.pos = 0;
+        let Some(reader) = self.reader_ready.as_ref() else {
+            return Poll::Ready(Ok(()));
+        };
+        // Read straight into the caller's buffer on readable readiness: no
+        // reader thread, channel, or per-packet heap copy (the TUN fd is
+        // datagram-like, so one read returns exactly one packet).
+        loop {
+            match reader.poll_read_ready(cx) {
+                Poll::Ready(Ok(mut guard)) => {
+                    guard.clear_ready();
+                    let mut file_ref = &reader.get_ref().0;
+                    let filled = out.initialize_unfilled();
+                    match file_ref.read(filled) {
+                        Ok(n) => {
+                            out.advance(n);
+                            return Poll::Ready(Ok(()));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                        Err(e) => return Poll::Ready(Err(e)),
+                    }
                 }
-                Poll::Ready(None) => return Poll::Ready(Ok(())), // EOF
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
         }
-        let n = (self.cur.len() - self.pos).min(out.remaining());
-        out.put_slice(&self.cur[self.pos..self.pos + n]);
-        self.pos += n;
-        Poll::Ready(Ok(()))
     }
 }
 
@@ -205,11 +216,49 @@ struct AndroidEmitter {
 
 impl AndroidEmitter {
     fn emit(&self, packet: &[u8]) {
-        let mut guard = self.writer.lock();
-        if let Err(e) = guard.write_all(packet) {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        // The TUN fd is O_NONBLOCK: a plain write_all drops the packet on
+        // WouldBlock under load. Retry a few times, waiting for POLLOUT
+        // *outside* the writer lock so the hot ipstack path is not stalled.
+        let fd = self.writer.lock().as_raw_fd();
+        let mut written = 0usize;
+        for _ in 0..5 {
+            match self.writer.lock().write(&packet[written..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    written += n;
+                    if written >= packet.len() {
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 20) };
+                    if rc < 0
+                        && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                    {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tod_core::log::debug_at(
+                        tod_core::log::Layer::DataLink,
+                        format!("tun(android): could not write a raw packet: {e}"),
+                    );
+                    return;
+                }
+            }
+        }
+        if written < packet.len() {
             tod_core::log::debug_at(
                 tod_core::log::Layer::DataLink,
-                format!("tun(android): could not write a raw packet: {e}"),
+                "tun(android): dropped a raw packet after WouldBlock retries",
             );
         }
     }
@@ -234,8 +283,8 @@ pub async fn start(
     let file = acquire_tun_file()
         .await
         .ok_or_else(|| "Android VPN service is not ready yet; reconnect in a moment".to_string())?;
-    // Non-blocking so the reader thread can poll its alive flag and exit
-    // deterministically on drop instead of blocking in read() forever.
+    // Non-blocking: readiness is driven by AsyncFd (epoll) for both the
+    // reader and writer ends, so no thread ever blocks in read().
     {
         use std::os::fd::AsFd;
         let flags = unsafe { libc::fcntl(file.as_fd().as_raw_fd(), libc::F_GETFL) };
@@ -254,100 +303,32 @@ pub async fn start(
         .map_err(|e| format!("cloning the TUN fd: {e}"))?;
     let writer = Arc::new(Mutex::new(file));
 
-    // Self-pipe so Drop wakes the blocking poll() reader immediately
-    // with zero idle wakeups (saving battery on Android).
-    let mut wake_fds = [-1i32; 2];
-    if unsafe { libc::pipe(wake_fds.as_mut_ptr()) } != 0 {
-        return Err(format!(
-            "creating TUN wakeup pipe: {}",
-            std::io::Error::last_os_error()
-        ));
+    // SAFETY: ReadFd owns its File for the AsyncFd's lifetime; WriteFd's raw
+    // fd is borrowed from the writer File kept alive by AndroidDevice until
+    // the AsyncFd is dropped in Drop (deregistered before the File closes).
+    let reader_ready = unsafe {
+        tokio::io::unix::AsyncFd::register_with_interest(
+            ReadFd(reader_file),
+            tokio::io::Interest::READABLE,
+        )
     }
-    let wake_rd = wake_fds[0];
-    let wake_wr = wake_fds[1];
-    unsafe {
-        for fd in [wake_rd, wake_wr] {
-            let f = libc::fcntl(fd, libc::F_GETFL);
-            if f >= 0 {
-                libc::fcntl(fd, libc::F_SETFL, f | libc::O_NONBLOCK);
-            }
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-    }
-
-    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(128);
-    let reader_alive = Arc::new(AtomicBool::new(true));
-    let reader_alive_thread = reader_alive.clone();
-    let reader_handle = std::thread::spawn(move || {
-        let mut reader = reader_file;
-        let tun_fd = reader.as_raw_fd();
-        let mut buf = vec![0u8; 65535];
-        let mut pfds = [
-            libc::pollfd {
-                fd: tun_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake_rd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        while reader_alive_thread.load(Ordering::SeqCst) {
-            pfds[0].revents = 0;
-            pfds[1].revents = 0;
-            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break;
-            }
-            if (pfds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
-                break;
-            }
-            if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-                break;
-            }
-            if (pfds[0].revents & libc::POLLIN) == 0 {
-                continue;
-            }
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if tx.blocking_send(buf[..n].to_vec()).is_err() {
-                            unsafe { libc::close(wake_rd) };
-                            return;
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        unsafe { libc::close(wake_rd) };
-                        return;
-                    }
-                }
-            }
-        }
-        unsafe { libc::close(wake_rd) };
-    });
+    .ok();
 
     let write_ready = {
         let fd = writer.lock().as_raw_fd();
-        tokio::io::unix::AsyncFd::with_interest(WriteFd(fd), tokio::io::Interest::WRITABLE).ok()
+        // SAFETY: see above — writer Arc outlives write_ready in the device.
+        unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(
+                WriteFd(fd),
+                tokio::io::Interest::WRITABLE,
+            )
+        }
+        .ok()
     };
     let device = AndroidDevice {
-        rx: Some(rx),
-        cur: Vec::new(),
-        pos: 0,
         writer: writer.clone(),
         write_ready,
-        reader_alive,
-        wake_wr,
-        reader_handle: Some(reader_handle),
+        reader_ready,
     };
     let emitter = Arc::new(AndroidEmitter {
         writer: writer.clone(),
@@ -391,6 +372,7 @@ pub async fn start(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_loop_android(
     mut stack: ipstack::IpStack,
     dialer: Arc<Dialer>,
@@ -425,6 +407,9 @@ async fn forward_loop_android(
                         tod_core::log::error_at(
                             tod_core::log::Layer::Network,
                             "tun(android): packet pump ended while draining",
+                        );
+                        crate::tun::notify_tunnel_lost(
+                            "packet pump ended while draining (TUN reader closed)",
                         );
                         break;
                     }
@@ -462,6 +447,9 @@ async fn forward_loop_android(
                         tod_core::log::error_at(
                             tod_core::log::Layer::Network,
                             format!("tun(android): packet pump ended: {e}"),
+                        );
+                        crate::tun::notify_tunnel_lost(
+                            "packet pump ended (TUN reader closed)",
                         );
                         break;
                     }
@@ -611,18 +599,19 @@ async fn handle_udp_android(
         if let (std::net::IpAddr::V6(client_ip), std::net::IpAddr::V6(server_ip)) =
             (client.ip(), dest.ip())
         {
-            let mut original = Vec::with_capacity(48);
-            original.push(0x60);
-            original.extend_from_slice(&[0, 0, 0]);
-            original.extend_from_slice(&8u16.to_be_bytes());
-            original.push(17);
-            original.push(64);
-            original.extend_from_slice(&client_ip.octets());
-            original.extend_from_slice(&server_ip.octets());
-            original.extend_from_slice(&client.port().to_be_bytes());
-            original.extend_from_slice(&dest.port().to_be_bytes());
-            original.extend_from_slice(&8u16.to_be_bytes());
-            original.extend_from_slice(&0u16.to_be_bytes());
+            // Stack-built synthetic IPv6/UDP header (48 bytes): no heap
+            // allocation on this refusal path.
+            let mut original = [0u8; 48];
+            original[0] = 0x60;
+            original[4..6].copy_from_slice(&8u16.to_be_bytes());
+            original[6] = 17;
+            original[7] = 64;
+            original[8..24].copy_from_slice(&client_ip.octets());
+            original[24..40].copy_from_slice(&server_ip.octets());
+            original[40..42].copy_from_slice(&client.port().to_be_bytes());
+            original[42..44].copy_from_slice(&dest.port().to_be_bytes());
+            original[44..46].copy_from_slice(&8u16.to_be_bytes());
+            original[46..48].copy_from_slice(&0u16.to_be_bytes());
             if let Some(packet) = icmp::destination_unreachable_v6(&original) {
                 raw.emit(&packet);
             }

@@ -187,6 +187,18 @@ pub fn file_error() -> Option<String> {
 }
 
 fn open_log_file(path: &str) -> std::io::Result<std::fs::File> {
+    // The log can contain connection metadata; on Unix/Android create it
+    // owner-only (0o600) from the start, and tighten pre-existing files too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = std::fs::OpenOptions::new();
+        let file = opts.create(true).append(true).mode(0o600).open(path)?;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        Ok(file)
+    }
+    #[cfg(not(unix))]
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)

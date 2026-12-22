@@ -39,6 +39,9 @@ pub struct AdapterInfo {
     pub if_index: u32,
     pub metric: u32,
     pub up: bool,
+    /// IANA IF_TYPE of the adapter (6 = Ethernet, 71 = IEEE 802.11,
+    /// 131 = tunnel, 24 = loopback, ...).
+    pub if_type: u32,
     pub gateway: Option<Ipv4Addr>,
     pub ipv4_addrs: Vec<Ipv4Addr>,
     pub dns: Vec<IpAddr>,
@@ -53,9 +56,166 @@ pub struct Route {
     pub if_index: u32,
 }
 
+/// Native IpHelper route primitives — replacing `route.exe` subprocesses
+/// (spawn-per-route, AV-scanned, locale-sensitive) with direct APIs:
+/// <1ms per call, no child processes to hang on teardown.
+fn sock4(ip: Ipv4Addr) -> windows::Win32::Networking::WinSock::SOCKADDR_INET {
+    use windows::Win32::Networking::WinSock::{
+        ADDRESS_FAMILY, IN_ADDR, IN_ADDR_0, SOCKADDR_IN, SOCKADDR_INET,
+    };
+    SOCKADDR_INET {
+        Ipv4: SOCKADDR_IN {
+            sin_family: ADDRESS_FAMILY(2),
+            sin_port: 0,
+            sin_addr: IN_ADDR {
+                S_un: IN_ADDR_0 {
+                    S_addr: u32::from_ne_bytes(ip.octets()),
+                },
+            },
+            sin_zero: [0; 8],
+        },
+    }
+}
+
+fn sock6(ip: Ipv6Addr) -> windows::Win32::Networking::WinSock::SOCKADDR_INET {
+    use windows::Win32::Networking::WinSock::{
+        ADDRESS_FAMILY, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN6, SOCKADDR_IN6_0, SOCKADDR_INET,
+    };
+    SOCKADDR_INET {
+        Ipv6: SOCKADDR_IN6 {
+            sin6_family: ADDRESS_FAMILY(23),
+            sin6_port: 0,
+            sin6_flowinfo: 0,
+            sin6_addr: IN6_ADDR {
+                u: IN6_ADDR_0 { Byte: ip.octets() },
+            },
+            Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
+        },
+    }
+}
+
+fn sock4_of(s: &windows::Win32::Networking::WinSock::SOCKADDR_INET) -> Option<Ipv4Addr> {
+    unsafe {
+        if s.si_family.0 != 2 {
+            return None;
+        }
+        Some(Ipv4Addr::from(s.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()))
+    }
+}
+
+fn ipforward_row(
+    dest: Ipv4Addr,
+    prefix_len: u8,
+    gateway: Ipv4Addr,
+    if_index: u32,
+    metric: u32,
+) -> windows::Win32::NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2 {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceIndexToLuid, MIB_IPFORWARD_ROW2,
+    };
+    use windows::Win32::Networking::WinSock::MIB_IPPROTO_NETMGMT;
+    let mut luid = windows::Win32::NetworkManagement::Ndis::NET_LUID_LH::default();
+    let _ = unsafe { ConvertInterfaceIndexToLuid(if_index, &mut luid) };
+    MIB_IPFORWARD_ROW2 {
+        InterfaceLuid: luid,
+        InterfaceIndex: if_index,
+        DestinationPrefix: windows::Win32::NetworkManagement::IpHelper::IP_ADDRESS_PREFIX {
+            Prefix: sock4(dest),
+            PrefixLength: prefix_len,
+        },
+        NextHop: sock4(gateway),
+        ValidLifetime: u32::MAX,
+        PreferredLifetime: u32::MAX,
+        Metric: metric,
+        Protocol: MIB_IPPROTO_NETMGMT,
+        Immortal: true,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn add_ip_forward(
+    dest: Ipv4Addr,
+    prefix_len: u8,
+    gateway: Ipv4Addr,
+    if_index: u32,
+    metric: u32,
+) -> Result<(), String> {
+    use windows::Win32::NetworkManagement::IpHelper::CreateIpForwardEntry2;
+    let row = ipforward_row(dest, prefix_len, gateway, if_index, metric);
+    let rc = unsafe { CreateIpForwardEntry2(&row) };
+    if rc.0 == 0 || rc.0 == 5010 {
+        // 5010 = ERROR_OBJECT_ALREADY_EXISTS: pinning is idempotent.
+        Ok(())
+    } else {
+        Err(format!(
+            "CreateIpForwardEntry2({dest}/{prefix_len} via {gateway} if {if_index}) failed: {}",
+            rc.0
+        ))
+    }
+}
+
+fn delete_ip_forward(
+    dest: Ipv4Addr,
+    prefix_len: u8,
+    gateway: Ipv4Addr,
+    if_index: u32,
+) -> Result<(), String> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        DeleteIpForwardEntry2, FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2,
+    };
+    use windows::Win32::Networking::WinSock::ADDRESS_FAMILY;
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    let rc = unsafe { GetIpForwardTable2(ADDRESS_FAMILY(2), &mut table) };
+    if rc.0 != 0 || table.is_null() {
+        return Err(format!("GetIpForwardTable2 failed: {}", rc.0));
+    }
+    let do_delete = |table: *mut MIB_IPFORWARD_TABLE2| -> Result<(), String> {
+        unsafe {
+            let count = (*table).NumEntries as usize;
+            let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
+            for row in rows {
+                if row.InterfaceIndex == if_index
+                    && row.DestinationPrefix.PrefixLength == prefix_len
+                    && sock4_of(&row.DestinationPrefix.Prefix) == Some(dest)
+                    && sock4_of(&row.NextHop) == Some(gateway)
+                {
+                    let rc = DeleteIpForwardEntry2(row);
+                    if rc.0 == 0 || rc.0 == 1168 {
+                        return Ok(());
+                    }
+                    return Err(format!("DeleteIpForwardEntry2 failed: {}", rc.0));
+                }
+            }
+            Ok(()) // already gone: removal is idempotent
+        }
+    };
+    let result = do_delete(table);
+    unsafe {
+        FreeMibTable(table.cast());
+    }
+    result
+}
+
+pub(crate) fn prefix_len_of(mask: &str) -> Option<u8> {
+    mask.parse::<Ipv4Addr>()
+        .ok()
+        .map(|m| u32::from(m).count_ones() as u8)
+}
+
 impl Route {
     /// Best-effort removal; a route that is already gone is not an error.
+    /// Native IpHelper delete first, `route.exe` only as a fallback.
     pub fn remove(&self) {
+        let parsed = (
+            self.dest.parse::<Ipv4Addr>(),
+            prefix_len_of(&self.mask),
+            self.gateway.parse::<Ipv4Addr>(),
+        );
+        if let (Ok(dest), Some(len), Ok(gw)) = parsed {
+            if delete_ip_forward(dest, len, gw, self.if_index).is_ok() {
+                return;
+            }
+        }
         let idx = self.if_index.to_string();
         let _ = run_hidden(
             "route",
@@ -73,11 +233,12 @@ impl Route {
 }
 
 /// Local address ranges that belong to the machine's own network, not to the
-/// internet: RFC 1918, link-local, CGNAT, multicast and broadcast. A VPN
-/// must never send these to the exit node — the edge refuses them ("Destination
-/// IP Prohibited") and the user loses their NAS, printer or router admin page
-/// while connected.
-const LOCAL_PREFIXES: [(&str, &str); 8] = [
+/// internet: RFC 1918, link-local, CGNAT and multicast. A VPN must never send
+/// these to the exit node — the edge refuses them ("Destination IP
+/// Prohibited") and the user loses their NAS, printer or router admin page
+/// while connected. Limited broadcast (255.255.255.255/32) is deliberately
+/// excluded: Windows rejects gateway-routing it, and it is on-link by nature.
+const LOCAL_PREFIXES: [(&str, &str); 7] = [
     ("10.0.0.0", "255.0.0.0"),
     ("172.16.0.0", "255.240.0.0"),
     ("192.168.0.0", "255.255.0.0"),
@@ -85,7 +246,6 @@ const LOCAL_PREFIXES: [(&str, &str); 8] = [
     ("100.64.0.0", "255.192.0.0"),
     ("192.0.0.0", "255.255.255.0"),
     ("224.0.0.0", "240.0.0.0"),
-    ("255.255.255.255", "255.255.255.255"),
 ];
 
 /// A default route on another adapter that could carry traffic around the
@@ -122,6 +282,9 @@ pub fn competing_default_routes(keep_if_index: u32) -> Vec<DefaultRoute> {
 impl DefaultRoute {
     /// Remove this default route while the kill switch is active.
     pub fn suppress(&self) {
+        if delete_ip_forward(Ipv4Addr::UNSPECIFIED, 0, self.gateway, self.if_index).is_ok() {
+            return;
+        }
         let idx = self.if_index.to_string();
         let _ = run_hidden(
             "netsh",
@@ -138,6 +301,17 @@ impl DefaultRoute {
 
     /// Put the route back when the block is lifted.
     pub fn restore(&self) {
+        if add_ip_forward(
+            Ipv4Addr::UNSPECIFIED,
+            0,
+            self.gateway,
+            self.if_index,
+            self.metric,
+        )
+        .is_ok()
+        {
+            return;
+        }
         let idx = self.if_index.to_string();
         let gw = self.gateway.to_string();
         let metric = self.metric.to_string();
@@ -192,11 +366,16 @@ pub const IPV6_BLOCK_RULE: &str = "Todnet Block IPv6 (TUN)";
 /// PATH. TUN mode runs elevated: a hijacked PATH would execute arbitrary code
 /// as administrator.
 fn system_program(name: &str) -> PathBuf {
+    use std::sync::OnceLock;
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
-    let mut buf = [0u16; 260];
-    let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
-    let dir = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
-    PathBuf::from(dir).join(name)
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        let mut buf = [0u16; 260];
+        let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+        let dir = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
+        PathBuf::from(dir)
+    });
+    dir.join(name)
 }
 
 /// Runs a command with no console window, the way the Go build does.
@@ -209,11 +388,49 @@ fn run_hidden(program: &str, args: &[&str]) -> Result<(), String> {
     // runtime, block_in_place moves the worker off the executor while this
     // synchronous subprocess runs, so proxy traffic is not stalled by route
     // setup. Outside a runtime (tests, Drop during shutdown) run it directly.
-    let spawn = || {
-        std::process::Command::new(&exe)
+    // Bounded wait: netsh/route normally finish in tens of ms, but a wedged
+    // Windows service must not hang teardown past the app's quit timeout.
+    // Kill the child on expiry and report it as a failure.
+    const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+    let spawn = || -> std::io::Result<std::process::Output> {
+        let mut child = std::process::Command::new(&exe)
             .args(args)
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let started = std::time::Instant::now();
+        let status = loop {
+            match child.try_wait()? {
+                Some(status) => break status,
+                None => {
+                    if started.elapsed() >= COMMAND_TIMEOUT {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("{program} timed out after {COMMAND_TIMEOUT:?}"),
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        if let Some(mut pipe) = child.stdout.take() {
+            use std::io::Read;
+            let _ = pipe.read_to_end(&mut stdout);
+        }
+        if let Some(mut pipe) = child.stderr.take() {
+            use std::io::Read;
+            let _ = pipe.read_to_end(&mut stderr);
+        }
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
     };
     let output = match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
@@ -287,6 +504,7 @@ fn parse_adapters(buf: &[u64]) -> Vec<AdapterInfo> {
                 if_index: a.Anonymous1.Anonymous.IfIndex,
                 metric: a.Ipv4Metric,
                 up: a.OperStatus == IfOperStatusUp,
+                if_type: a.IfType,
                 gateway: None,
                 ipv4_addrs: Vec::new(),
                 dns: Vec::new(),
@@ -359,21 +577,88 @@ fn sockaddr_any(sa: &windows::Win32::Networking::WinSock::SOCKET_ADDRESS) -> Opt
     }
 }
 
+/// Last gateway/interface that was successfully identified while the tunnel
+/// was healthy. Kill-switch reconnects happen while competing default routes
+/// are suppressed, when `FirstGatewayAddress` may stop being reported;
+/// falling back to this keeps recovery possible instead of failing forever.
+static LAST_PHYSICAL_GATEWAY: std::sync::OnceLock<std::sync::Mutex<Option<(Ipv4Addr, u32)>>> =
+    std::sync::OnceLock::new();
+
+fn is_virtual_adapter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "vethernet",
+        "hyper-v",
+        "vmware",
+        "virtualbox",
+        "docker",
+        "wsl",
+        "tap",
+        "tun",
+        "vpn",
+        "loopback",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 /// Finds the interface that currently carries the default route, leaving out
-/// the tunnel's own adapter.
+/// the tunnel's own adapter. Non-tunnel interface types are preferred and
+/// known virtual adapters (WSL/Hyper-V/Docker/VMware) sort last, so a
+/// developer machine's `vEthernet` does not win over real Wi-Fi/Ethernet
+/// merely by having a lower metric.
 pub fn physical_gateway(exclude: &str) -> Result<(Ipv4Addr, u32), String> {
-    let adapters = list_adapters()?;
+    const IF_TYPE_TUNNEL: u32 = 131;
+    const IF_TYPE_LOOPBACK: u32 = 24;
+    const IF_TYPE_PPP: u32 = 23;
+    let cache = || {
+        LAST_PHYSICAL_GATEWAY
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    };
+    let adapters = match list_adapters() {
+        Ok(adapters) => adapters,
+        Err(e) => {
+            return match cache() {
+                Some(cached) => Ok(cached),
+                None => Err(e),
+            };
+        }
+    };
     let mut best: Option<&AdapterInfo> = None;
+    let mut best_key: Option<(bool, bool, u32)> = None;
     for a in &adapters {
         if a.name == exclude || !a.up || a.gateway.is_none() {
             continue;
         }
-        if best.is_none() || a.metric < best.unwrap().metric {
+        if a.if_type == IF_TYPE_LOOPBACK {
+            continue;
+        }
+        let tunnelish = a.if_type == IF_TYPE_TUNNEL || a.if_type == IF_TYPE_PPP;
+        let key = (tunnelish, is_virtual_adapter_name(&a.name), a.metric);
+        if best_key.is_none_or(|current| key < current) {
             best = Some(a);
+            best_key = Some(key);
         }
     }
-    let best = best.ok_or_else(|| "no interface with a default gateway was found".to_string())?;
-    Ok((best.gateway.unwrap(), best.if_index))
+    match best {
+        Some(best) => {
+            let found = (best.gateway.unwrap(), best.if_index);
+            if let Ok(mut guard) = LAST_PHYSICAL_GATEWAY
+                .get_or_init(|| std::sync::Mutex::new(None))
+                .lock()
+            {
+                *guard = Some(found);
+            }
+            Ok(found)
+        }
+        None => match cache() {
+            Some(cached) => Ok(cached),
+            None => Err("no interface with a default gateway was found".to_string()),
+        },
+    }
 }
 
 /// Finds one adapter by its friendly name.
@@ -427,6 +712,123 @@ pub fn dns_servers_of_index(if_index: u32) -> Vec<IpAddr> {
 /// Windows can take a while to list it, which makes `netsh` answer "no
 /// interface with that name" for the first attempt or two.
 pub async fn set_address(
+    if_index: u32,
+    address: Ipv4Addr,
+    mask: Ipv4Addr,
+    mtu: u16,
+    dns: Ipv4Addr,
+) -> Result<(), String> {
+    // Native IpHelper first (no netsh subprocesses); fall back to netsh by
+    // interface index, then by friendly name, if the native path is
+    // rejected on this Windows build.
+    match set_address_native(if_index, address, mask, mtu, dns) {
+        Ok(()) => Ok(()),
+        Err(native_err) => {
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Network,
+                format!(
+                    "native adapter configuration failed ({native_err}); falling back to netsh"
+                ),
+            );
+            match set_address_netsh(&if_index.to_string(), address, mask, mtu, dns).await {
+                Ok(()) => Ok(()),
+                Err(_) => set_address_netsh(ADAPTER_NAME, address, mask, mtu, dns).await,
+            }
+        }
+    }
+}
+
+/// Native adapter configuration: unicast address entry, interface
+/// metric/MTU entry, and DNS settings — no subprocesses.
+fn set_address_native(
+    if_index: u32,
+    address: Ipv4Addr,
+    mask: Ipv4Addr,
+    mtu: u16,
+    dns: Ipv4Addr,
+) -> Result<(), String> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceIndexToLuid, CreateUnicastIpAddressEntry, GetIpInterfaceEntry,
+        SetInterfaceDnsSettings, SetIpInterfaceEntry, DNS_INTERFACE_SETTINGS,
+        DNS_INTERFACE_SETTINGS_VERSION1, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
+    };
+    use windows::Win32::Networking::WinSock::IpPrefixOriginManual;
+
+    let mut luid = windows::Win32::NetworkManagement::Ndis::NET_LUID_LH::default();
+    let rc = unsafe { ConvertInterfaceIndexToLuid(if_index, &mut luid) };
+    if rc.0 != 0 {
+        return Err(format!("ConvertInterfaceIndexToLuid: {}", rc.0));
+    }
+    let prefix_len = prefix_len_of(&mask.to_string()).unwrap_or(32);
+    let row = MIB_UNICASTIPADDRESS_ROW {
+        Address: sock4(address),
+        InterfaceLuid: luid,
+        InterfaceIndex: if_index,
+        PrefixOrigin: IpPrefixOriginManual,
+        ValidLifetime: u32::MAX,
+        PreferredLifetime: u32::MAX,
+        OnLinkPrefixLength: prefix_len,
+        ..Default::default()
+    };
+    let rc = unsafe { CreateUnicastIpAddressEntry(&row) };
+    if rc.0 != 0 && rc.0 != 183 {
+        // 183 = ERROR_ALREADY_EXISTS (address already assigned).
+        return Err(format!("CreateUnicastIpAddressEntry: {}", rc.0));
+    }
+
+    let mut iface = MIB_IPINTERFACE_ROW {
+        Family: windows::Win32::Networking::WinSock::ADDRESS_FAMILY(2),
+        InterfaceLuid: luid,
+        InterfaceIndex: if_index,
+        ..Default::default()
+    };
+    let rc = unsafe { GetIpInterfaceEntry(&mut iface) };
+    if rc.0 != 0 {
+        return Err(format!("GetIpInterfaceEntry: {}", rc.0));
+    }
+    iface.NlMtu = mtu as u32;
+    iface.Metric = 1;
+    iface.UseAutomaticMetric = false;
+    let rc = unsafe { SetIpInterfaceEntry(&mut iface) };
+    if rc.0 != 0 {
+        return Err(format!("SetIpInterfaceEntry: {}", rc.0));
+    }
+
+    // DNS settings need the interface GUID. (ConvertInterfaceIndexToGuid is
+    // not actually exported by iphlpapi — importing it kills the process at
+    // load with STATUS_ENTRYPOINT_NOT_FOUND — so go via the LUID we already
+    // resolved, whose conversion IS exported.)
+    windows::core::link!(
+        "iphlpapi.dll" "system"
+        fn ConvertInterfaceLuidToGuid(interfaceluid: *const windows::Win32::NetworkManagement::Ndis::NET_LUID_LH, interfaceguid: *mut windows::core::GUID) -> u32
+    );
+    let mut guid = windows::core::GUID::default();
+    let rc = unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) };
+    if rc != 0 {
+        return Err(format!("ConvertInterfaceLuidToGuid: {rc}"));
+    }
+    let dns_text = dns.to_string();
+    let dns_wide: Vec<u16> = dns_text.encode_utf16().chain(std::iter::once(0)).collect();
+    let settings = DNS_INTERFACE_SETTINGS {
+        Version: DNS_INTERFACE_SETTINGS_VERSION1,
+        Flags: 0,
+        Domain: windows::core::PWSTR::null(),
+        NameServer: windows::core::PWSTR(dns_wide.as_ptr().cast_mut()),
+        SearchList: windows::core::PWSTR::null(),
+        RegistrationEnabled: 0,
+        RegisterAdapterName: 0,
+        EnableLLMNR: 0,
+        QueryAdapterName: 0,
+        ProfileNameServer: windows::core::PWSTR::null(),
+    };
+    let rc = unsafe { SetInterfaceDnsSettings(guid, &settings) };
+    if rc.0 != 0 {
+        return Err(format!("SetInterfaceDnsSettings: {}", rc.0));
+    }
+    Ok(())
+}
+
+async fn set_address_netsh(
     name: &str,
     address: Ipv4Addr,
     mask: Ipv4Addr,
@@ -531,6 +933,9 @@ pub fn add_default_route(if_index: u32) -> Result<Route, String> {
         gateway: "0.0.0.0".to_string(),
         if_index,
     };
+    if add_ip_forward(Ipv4Addr::UNSPECIFIED, 0, Ipv4Addr::UNSPECIFIED, if_index, 1).is_ok() {
+        return Ok(r);
+    }
     if run_hidden(
         "route",
         &[
@@ -572,22 +977,30 @@ pub fn add_host_route(ip: Ipv4Addr, gateway: Ipv4Addr, if_index: u32) -> Result<
         gateway: gw.clone(),
         if_index,
     };
-    run_hidden(
-        "route",
-        &[
-            "add",
-            &dest,
-            "mask",
-            "255.255.255.255",
-            &gw,
-            "metric",
-            "1",
-            "if",
-            &idx,
-        ],
-    )
-    .map_err(|e| format!("pinning {dest} to the physical gateway: {e}"))?;
-    Ok(r)
+    match add_ip_forward(ip, 32, gateway, if_index, 1) {
+        Ok(()) => Ok(r),
+        Err(native_err) => {
+            // Fall back to route.exe if the native call is rejected.
+            run_hidden(
+                "route",
+                &[
+                    "add",
+                    &dest,
+                    "mask",
+                    "255.255.255.255",
+                    &gw,
+                    "metric",
+                    "1",
+                    "if",
+                    &idx,
+                ],
+            )
+            .map_err(|e| {
+                format!("pinning {dest} to the physical gateway: {native_err} (fallback: {e})")
+            })?;
+            Ok(r)
+        }
+    }
 }
 
 /// Pins every local range to the physical gateway. Failures are collected
@@ -597,19 +1010,32 @@ pub fn add_bypass_routes(gateway: Ipv4Addr, if_index: u32) -> (Vec<Route>, Vec<S
     let mut added = Vec::new();
     let mut errs: Vec<String> = Vec::new();
     for (dest, mask) in LOCAL_PREFIXES {
-        let idx = if_index.to_string();
         let gw = gateway.to_string();
-        match run_hidden(
-            "route",
-            &["add", dest, "mask", mask, &gw, "metric", "1", "if", &idx],
-        ) {
-            Ok(()) => added.push(Route {
+        let native = dest
+            .parse::<Ipv4Addr>()
+            .ok()
+            .zip(prefix_len_of(mask))
+            .map(|(d, len)| add_ip_forward(d, len, gateway, if_index, 1));
+        let ok = match native {
+            Some(Ok(())) => true,
+            _ => {
+                let idx = if_index.to_string();
+                run_hidden(
+                    "route",
+                    &["add", dest, "mask", mask, &gw, "metric", "1", "if", &idx],
+                )
+                .is_ok()
+            }
+        };
+        if ok {
+            added.push(Route {
                 dest: dest.to_string(),
                 mask: mask.to_string(),
                 gateway: gw,
                 if_index,
-            }),
-            Err(e) => errs.push(format!("{dest}/{mask}: {e}")),
+            });
+        } else {
+            errs.push(format!("{dest}/{mask}: could not add bypass route"));
         }
     }
     // Return the routes that did get installed even when some failed: on
@@ -649,39 +1075,171 @@ pub fn unblock_ipv6() {
 /// default IPv6 route through the adapter. Removal (or process death, which
 /// deletes the adapter and everything scoped to it) undoes it; an explicit
 /// remove at teardown keeps clean disconnects tidy too.
-pub fn add_ipv6_sinkhole() -> Result<(), String> {
-    let iface = format!("interface={ADAPTER_NAME}");
-    run_hidden(
-        "netsh",
-        &[
-            "interface",
-            "ipv6",
-            "add",
-            "address",
-            &iface,
-            &format!("address={IPV6_SINKHOLE_ADDR}/64"),
-            "type=unicast",
-        ],
+/// Native sinkhole: ULA unicast address + ::/0 forward entry via IpHelper.
+/// Returns Err for the caller to fall back to the netsh path.
+fn add_ipv6_sinkhole_native(if_index: u32) -> Result<(), String> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceIndexToLuid, CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
+        MIB_IPFORWARD_ROW2, MIB_UNICASTIPADDRESS_ROW,
+    };
+    use windows::Win32::Networking::WinSock::{IpPrefixOriginManual, MIB_IPPROTO_NETMGMT};
+    let mut luid = windows::Win32::NetworkManagement::Ndis::NET_LUID_LH::default();
+    let rc = unsafe { ConvertInterfaceIndexToLuid(if_index, &mut luid) };
+    if rc.0 != 0 {
+        return Err(format!("ConvertInterfaceIndexToLuid: {}", rc.0));
+    }
+    let addr_row = MIB_UNICASTIPADDRESS_ROW {
+        Address: sock6(IPV6_SINKHOLE_ADDR),
+        InterfaceLuid: luid,
+        InterfaceIndex: if_index,
+        PrefixOrigin: IpPrefixOriginManual,
+        ValidLifetime: u32::MAX,
+        PreferredLifetime: u32::MAX,
+        OnLinkPrefixLength: 64,
+        ..Default::default()
+    };
+    let rc = unsafe { CreateUnicastIpAddressEntry(&addr_row) };
+    if rc.0 != 0 && rc.0 != 183 {
+        return Err(format!("CreateUnicastIpAddressEntry(v6): {}", rc.0));
+    }
+    let fwd = MIB_IPFORWARD_ROW2 {
+        InterfaceLuid: luid,
+        InterfaceIndex: if_index,
+        DestinationPrefix: windows::Win32::NetworkManagement::IpHelper::IP_ADDRESS_PREFIX {
+            Prefix: sock6(Ipv6Addr::UNSPECIFIED),
+            PrefixLength: 0,
+        },
+        NextHop: sock6(Ipv6Addr::UNSPECIFIED),
+        ValidLifetime: u32::MAX,
+        PreferredLifetime: u32::MAX,
+        Metric: 1,
+        Protocol: MIB_IPPROTO_NETMGMT,
+        Immortal: true,
+        ..Default::default()
+    };
+    let rc = unsafe { CreateIpForwardEntry2(&fwd) };
+    if rc.0 != 0 && rc.0 != 5010 {
+        return Err(format!("CreateIpForwardEntry2(v6 ::/0): {}", rc.0));
+    }
+    Ok(())
+}
+
+pub fn add_ipv6_sinkhole(if_index: u32) -> Result<(), String> {
+    if let Ok(()) = add_ipv6_sinkhole_native(if_index) {
+        return Ok(());
+    }
+    // Prefer the exact interface index; fall back to the friendly name if
+    // this netsh build rejects an index here (keeps the sinkhole — and thus
+    // IPv6 leak protection — from depending on one form).
+    let by_index = format!("interface={if_index}");
+    let by_name = format!("interface={ADAPTER_NAME}");
+    for iface in [&by_index, &by_name] {
+        let addr = run_hidden(
+            "netsh",
+            &[
+                "interface",
+                "ipv6",
+                "add",
+                "address",
+                iface,
+                &format!("address={IPV6_SINKHOLE_ADDR}/64"),
+                "type=unicast",
+            ],
+        );
+        if addr.is_err() {
+            continue;
+        }
+        let route = run_hidden(
+            "netsh",
+            &[
+                "interface",
+                "ipv6",
+                "add",
+                "route",
+                "prefix=::/0",
+                iface,
+                "metric=1",
+            ],
+        );
+        return route.map_err(|e| format!("adding the IPv6 sinkhole route: {e}"));
+    }
+    Err(
+        "adding the IPv6 sinkhole address: both interface index and adapter name were rejected"
+            .to_string(),
     )
-    .map_err(|e| format!("adding the IPv6 sinkhole address: {e}"))?;
-    run_hidden(
-        "netsh",
-        &[
-            "interface",
-            "ipv6",
-            "add",
-            "route",
-            "prefix=::/0",
-            &iface,
-            "metric=1",
-        ],
-    )
-    .map_err(|e| format!("adding the IPv6 sinkhole route: {e}"))
+}
+
+fn sock6_of(s: &windows::Win32::Networking::WinSock::SOCKADDR_INET) -> Option<Ipv6Addr> {
+    unsafe {
+        if s.si_family.0 != 23 {
+            return None;
+        }
+        Some(Ipv6Addr::from(s.Ipv6.sin6_addr.u.Byte))
+    }
+}
+
+/// Native sinkhole removal; Err → caller falls back to netsh-by-name.
+fn remove_ipv6_sinkhole_native(if_index: u32) -> Result<(), String> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceIndexToLuid, DeleteIpForwardEntry2, DeleteUnicastIpAddressEntry,
+        FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2, MIB_UNICASTIPADDRESS_ROW,
+    };
+    use windows::Win32::Networking::WinSock::{IpPrefixOriginManual, ADDRESS_FAMILY};
+    let mut luid = windows::Win32::NetworkManagement::Ndis::NET_LUID_LH::default();
+    let rc = unsafe { ConvertInterfaceIndexToLuid(if_index, &mut luid) };
+    if rc.0 != 0 {
+        return Err(format!("ConvertInterfaceIndexToLuid: {}", rc.0));
+    }
+    let addr_row = MIB_UNICASTIPADDRESS_ROW {
+        Address: sock6(IPV6_SINKHOLE_ADDR),
+        InterfaceLuid: luid,
+        InterfaceIndex: if_index,
+        PrefixOrigin: IpPrefixOriginManual,
+        ValidLifetime: u32::MAX,
+        PreferredLifetime: u32::MAX,
+        OnLinkPrefixLength: 64,
+        ..Default::default()
+    };
+    let rc = unsafe { DeleteUnicastIpAddressEntry(&addr_row) };
+    if rc.0 != 0 && rc.0 != 1168 {
+        return Err(format!("DeleteUnicastIpAddressEntry(v6): {}", rc.0));
+    }
+    // Forward entry: find the exact row in the v6 table and delete it.
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    let rc = unsafe { GetIpForwardTable2(ADDRESS_FAMILY(23), &mut table) };
+    if rc.0 != 0 || table.is_null() {
+        return Err(format!("GetIpForwardTable2(v6): {}", rc.0));
+    }
+    let mut result = Ok(());
+    unsafe {
+        let count = (*table).NumEntries as usize;
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
+        for row in rows {
+            if row.InterfaceIndex == if_index
+                && row.DestinationPrefix.PrefixLength == 0
+                && sock6_of(&row.DestinationPrefix.Prefix) == Some(Ipv6Addr::UNSPECIFIED)
+                && sock6_of(&row.NextHop) == Some(Ipv6Addr::UNSPECIFIED)
+            {
+                let rc = DeleteIpForwardEntry2(row);
+                if rc.0 != 0 && rc.0 != 1168 {
+                    result = Err(format!("DeleteIpForwardEntry2(v6): {}", rc.0));
+                }
+                break;
+            }
+        }
+        FreeMibTable(table.cast());
+    }
+    result
 }
 
 /// Removes the sinkhole address and route. Best-effort: after a crash the
 /// adapter (and therefore both) is already gone.
 pub fn remove_ipv6_sinkhole() {
+    if let Some(adapter) = find_interface(ADAPTER_NAME) {
+        if remove_ipv6_sinkhole_native(adapter.if_index).is_ok() {
+            return;
+        }
+    }
     let iface = format!("interface={ADAPTER_NAME}");
     let _ = run_hidden(
         "netsh",
@@ -766,11 +1324,49 @@ fn adapters_have_global_ipv6(buf: &[u64]) -> bool {
     false
 }
 
+/// NRPT rule forcing every DNS query through the tunnel resolver. Without
+/// it, Windows Smart Multi-Homed Name Resolution races queries across all
+/// interfaces (including physical DHCP DNS) and leaks names off-tunnel.
+/// Best-effort: installed while TUN is up, removed on teardown and at
+/// startup recovery (`recover_block_rules`).
+pub const NRPT_RULE_NAME: &str = "TodnetDnsAll";
+
+pub fn add_nrpt_rule() -> Result<(), String> {
+    // Delete first so a leftover rule from a crashed run cannot make the
+    // add fail with "already exists".
+    remove_nrpt_rule();
+    run_hidden(
+        "netsh",
+        &[
+            "namespace",
+            "add",
+            "rule",
+            &format!("name={NRPT_RULE_NAME}"),
+            "ndnssubnet=.",
+            &format!("dnsserver={DNS_ADDRESS}"),
+            "comment=Todnet TUN DNS (removed on disconnect)",
+        ],
+    )
+}
+
+pub fn remove_nrpt_rule() {
+    let _ = run_hidden(
+        "netsh",
+        &[
+            "namespace",
+            "delete",
+            "rule",
+            &format!("name={NRPT_RULE_NAME}"),
+        ],
+    );
+}
+
 /// Remove block rules left behind by a previous crashed process, and restore
 /// any physical default routes suppressed by a kill-switch block.
 pub fn recover_block_rules() {
     unblock_ipv6();
     remove_ipv6_sinkhole();
+    remove_nrpt_rule();
     let path = tod_core::appdir::path(KILLSWITCH_RESTORE_FILE);
     if let Ok(bytes) = std::fs::read(&path) {
         if let Ok(saved) = serde_json::from_slice::<Vec<PersistedRoute>>(&bytes) {
@@ -863,7 +1459,16 @@ pub async fn pin_bypass_hosts(hosts: &[String], gateway: Ipv4Addr, if_index: u32
 /// Clears the resolver cache so stale answers stop pointing at addresses that
 /// only existed while the tunnel was up.
 pub fn flush_dns() {
-    let _ = run_hidden("ipconfig", &["/flushdns"]);
+    // Native dnsapi flush (linked directly: the windows crate does not
+    // surface DnsFlushResolverCache); ipconfig.exe only as fallback.
+    windows::core::link!(
+        "dnsapi.dll" "system"
+        fn DnsFlushResolverCache() -> u32
+    );
+    let rc = unsafe { DnsFlushResolverCache() };
+    if rc != 0 {
+        let _ = run_hidden("ipconfig", &["/flushdns"]);
+    }
 }
 
 /// The short form logged at connect time.

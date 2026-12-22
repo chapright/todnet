@@ -88,18 +88,31 @@ impl SystemProxy {
     }
 
     pub fn apply(&self, host: &str, port: u16) -> std::io::Result<()> {
+        self.apply_with_bypass(host, port, &[])
+    }
+
+    /// Apply the system proxy, mirroring the user's bypass domains into
+    /// WinINET's `ProxyOverride` so bypassed hosts skip the proxy at the OS
+    /// level too (previously hardcoded to just `<local>`).
+    pub fn apply_with_bypass(
+        &self,
+        host: &str,
+        port: u16,
+        bypass_domains: &[String],
+    ) -> std::io::Result<()> {
+        let proxy_override = build_proxy_override(bypass_domains);
         // Non-Windows has no system-proxy concept here: succeed as a no-op
         // WITHOUT snapshot/applied bookkeeping (callers must not conclude
         // proxy protection exists — the engine also skips this off-Windows).
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (host, port);
+            let _ = (host, port, &proxy_override);
             return Ok(());
         }
         #[allow(unreachable_code)]
         let mut inner = self.inner.lock();
         if inner.applied {
-            write_proxy(host, port)?;
+            write_proxy(host, port, &proxy_override)?;
             tod_core::log::info_at(
                 tod_core::log::Layer::Platform,
                 format!("system proxy reapplied at {host}:{port}"),
@@ -133,7 +146,7 @@ impl SystemProxy {
             );
             std::io::Error::other(format!("{e}"))
         })?;
-        match write_proxy(host, port) {
+        match write_proxy(host, port, &proxy_override) {
             Ok(()) => {
                 inner.applied = true;
                 tod_core::log::info_at(
@@ -214,8 +227,28 @@ fn capture_proxy() -> std::io::Result<ProxySnapshot> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn write_proxy(_host: &str, _port: u16) -> std::io::Result<()> {
+fn write_proxy(_host: &str, _port: u16, _proxy_override: &str) -> std::io::Result<()> {
     Ok(())
+}
+
+/// Build the WinINET `ProxyOverride` value: `<local>` plus the bypass
+/// domains (a bare domain also gets a `*.` entry so subdomains bypass too,
+/// mirroring the proxy's own suffix matching).
+fn build_proxy_override(bypass_domains: &[String]) -> String {
+    let mut parts: Vec<String> = vec!["<local>".to_string()];
+    for domain in bypass_domains {
+        let domain = domain.trim().trim_end_matches('.');
+        if domain.is_empty() {
+            continue;
+        }
+        if let Some(bare) = domain.strip_prefix("*.") {
+            parts.push(format!("*.{bare}"));
+        } else {
+            parts.push(domain.to_string());
+            parts.push(format!("*.{domain}"));
+        }
+    }
+    parts.join(";")
 }
 
 #[cfg(target_os = "windows")]
@@ -308,13 +341,13 @@ fn capture_proxy() -> std::io::Result<ProxySnapshot> {
 }
 
 #[cfg(target_os = "windows")]
-fn write_proxy(host: &str, port: u16) -> std::io::Result<()> {
+fn write_proxy(host: &str, port: u16, proxy_override: &str) -> std::io::Result<()> {
     let key = open_key(true)?;
     with_key(&key, |k| {
         set_u32(k, "ProxyEnable", 1)?;
         let server = format!("{host}:{port}");
         set_str(k, "ProxyServer", &server)?;
-        set_str(k, "ProxyOverride", "<local>")?;
+        set_str(k, "ProxyOverride", proxy_override)?;
         delete_value(k, "AutoConfigURL");
         Ok(())
     })?;
@@ -492,3 +525,17 @@ mod winreg {
 use winreg::{
     broadcast_settings_change, delete_value, get_str, get_u32, open_key, set_str, set_u32, with_key,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::build_proxy_override;
+
+    #[test]
+    fn proxy_override_mirrors_bypass_domains() {
+        assert_eq!(build_proxy_override(&[]), "<local>");
+        assert_eq!(
+            build_proxy_override(&["example.com".to_string(), "*.wild.org".to_string()]),
+            "<local>;example.com;*.example.com;*.wild.org"
+        );
+    }
+}

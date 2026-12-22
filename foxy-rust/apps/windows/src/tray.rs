@@ -16,7 +16,24 @@ pub struct Tray {
     quit_id: muda::MenuId,
     toggle: MenuItem,
     last_state: (tod_core::ConnState, bool),
-    notice_until: std::sync::Mutex<Option<std::time::Instant>>,
+    notice_until: parking_lot::Mutex<Option<std::time::Instant>>,
+}
+
+/// Small-icon size in physical pixels for the current system DPI
+/// (SM_CXSMICON via GetSystemMetricsForDpi), falling back to 32px.
+fn tray_icon_size() -> u32 {
+    use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
+    use windows::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
+    unsafe {
+        let dpi = GetDpiForSystem();
+        if dpi > 0 {
+            let px = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+            if px > 0 {
+                return px as u32;
+            }
+        }
+    }
+    32
 }
 
 fn tray_label_and_tip(state: tod_core::ConnState, blocked: bool) -> (&'static str, &'static str) {
@@ -60,7 +77,7 @@ pub fn create_tray(engine: &Arc<Engine>, _url: &str) -> anyhow::Result<Tray> {
         } else {
             crate::icons::TRAY_OFF_ICON
         },
-        32,
+        tray_icon_size(),
     );
 
     let tray = TrayIconBuilder::new()
@@ -79,7 +96,7 @@ pub fn create_tray(engine: &Arc<Engine>, _url: &str) -> anyhow::Result<Tray> {
         quit_id,
         toggle,
         last_state: (st.state, st.blocked),
-        notice_until: std::sync::Mutex::new(None),
+        notice_until: parking_lot::Mutex::new(None),
     })
 }
 
@@ -88,8 +105,60 @@ use anyhow::Context;
 // make_icon is gone; the complete .ico files live in `assets/` and are
 // decoded in `crate::icons`.
 
+/// Handle one menu selection (dispatched via the muda event handler ->
+/// window proxy). Returns true when the app should quit.
+pub fn handle_menu_event(
+    tray: &Tray,
+    engine: &Arc<Engine>,
+    state: &Arc<AppState>,
+    rt: &tokio::runtime::Handle,
+    show: &dyn Fn(),
+    id: &muda::MenuId,
+) -> bool {
+    if *id == tray.show_id {
+        show();
+    } else if *id == tray.toggle_id {
+        let eng = engine.clone();
+        let st = state.clone();
+        // Spawn on the app's runtime: proxies live there, so a
+        // short-lived runtime would kill the tasks on drop.
+        rt.spawn(async move {
+            let st_now = eng.status();
+            if st_now.blocked || st_now.state == tod_core::ConnState::Connected {
+                eng.disconnect().await;
+            } else if st_now.state == tod_core::ConnState::Connecting {
+                eng.cancel().await;
+            } else if let Err(e) = tod_api::server::connect_default(&st).await {
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Application,
+                    format!("tray connect failed: {e}"),
+                );
+            }
+        });
+    } else if *id == tray.quit_id {
+        return true;
+    }
+    false
+}
+
+/// True when a tray icon event is a left-click release (surface window).
+pub fn is_show_click(ev: &TrayIconEvent) -> bool {
+    matches!(
+        ev,
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        }
+    )
+}
+
 /// Drain tray + menu events. `show` is called to surface the window.
 /// Returns true when the app should quit.
+///
+/// With muda/tray-icon event handlers registered (see win32.rs), menu and
+/// icon events arrive as window-proxy events instead of the receiver
+/// channels, so this only drains any stragglers and syncs icon state.
 pub fn poll_events(
     tray: &mut Tray,
     engine: &Arc<Engine>,
@@ -97,40 +166,15 @@ pub fn poll_events(
     rt: &tokio::runtime::Handle,
     show: &dyn Fn(),
 ) -> bool {
-    // Menu selections.
+    // Menu selections (fallback drain; primary path is handle_menu_event).
     while let Ok(ev) = MenuEvent::receiver().try_recv() {
-        if ev.id == tray.show_id {
-            show();
-        } else if ev.id == tray.toggle_id {
-            let eng = engine.clone();
-            let st = state.clone();
-            // Spawn on the app's runtime: proxies live there, so a
-            // short-lived runtime would kill the tasks on drop.
-            rt.spawn(async move {
-                let st_now = eng.status();
-                if st_now.blocked || st_now.state == tod_core::ConnState::Connected {
-                    eng.disconnect().await;
-                } else if st_now.state == tod_core::ConnState::Connecting {
-                    eng.cancel().await;
-                } else if let Err(e) = tod_api::server::connect_default(&st).await {
-                    tod_core::log::warn_at(
-                        tod_core::log::Layer::Application,
-                        format!("tray connect failed: {e}"),
-                    );
-                }
-            });
-        } else if ev.id == tray.quit_id {
+        if handle_menu_event(tray, engine, state, rt, show, &ev.id) {
             return true;
         }
     }
     // Icon clicks (left-click surfaces the window).
     while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-        if let TrayIconEvent::Click {
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            ..
-        } = ev
-        {
+        if is_show_click(&ev) {
             show();
         }
     }
@@ -148,21 +192,20 @@ pub fn poll_events(
             } else {
                 crate::icons::TRAY_OFF_ICON
             },
-            32,
+            tray_icon_size(),
         )));
         let (label, tooltip) = tray_label_and_tip(st.state, st.blocked);
         tray.toggle.set_text(label);
         let _ = tray._tray.set_tooltip(Some(tooltip));
-        *tray.notice_until.lock().unwrap() = None;
+        *tray.notice_until.lock() = None;
     }
     // Restore the normal tooltip after a transient notice.
     let expired = tray
         .notice_until
         .lock()
-        .unwrap()
         .is_some_and(|until| until <= std::time::Instant::now());
     if expired {
-        *tray.notice_until.lock().unwrap() = None;
+        *tray.notice_until.lock() = None;
         let (_, tooltip) = tray_label_and_tip(tray.last_state.0, tray.last_state.1);
         let _ = tray._tray.set_tooltip(Some(tooltip));
     }
@@ -179,9 +222,46 @@ pub fn notify(tray: &Tray, title: &str, text: &str) {
         format!("{title} — {text}")
     };
     let _ = tray._tray.set_tooltip(Some(&message));
-    *tray.notice_until.lock().unwrap() =
-        Some(std::time::Instant::now() + std::time::Duration::from_secs(6));
+    *tray.notice_until.lock() = Some(std::time::Instant::now() + std::time::Duration::from_secs(6));
 }
 
-#[allow(dead_code)]
-fn _unused(_t: Arc<()>) {}
+#[cfg(test)]
+mod tests {
+    use super::tray_label_and_tip;
+    use tod_core::ConnState;
+
+    #[test]
+    fn label_and_tip_per_state() {
+        assert_eq!(
+            tray_label_and_tip(ConnState::Connected, false),
+            ("Disconnect", "Todnet — Connected")
+        );
+        assert_eq!(
+            tray_label_and_tip(ConnState::Connected, true),
+            ("Disconnect", "Todnet — Kill switch blocking")
+        );
+        assert_eq!(tray_label_and_tip(ConnState::Connecting, false).0, "Cancel");
+        assert_eq!(
+            tray_label_and_tip(ConnState::Disconnected, false),
+            ("Connect", "Todnet — Disconnected")
+        );
+        assert_eq!(tray_label_and_tip(ConnState::Error, false).0, "Connect");
+    }
+
+    #[test]
+    fn blocked_wins_over_every_state() {
+        for state in [
+            ConnState::Connected,
+            ConnState::Connecting,
+            ConnState::Disconnecting,
+            ConnState::Error,
+            ConnState::Disconnected,
+        ] {
+            assert_eq!(
+                tray_label_and_tip(state, true),
+                ("Disconnect", "Todnet — Kill switch blocking"),
+                "state={state:?}"
+            );
+        }
+    }
+}

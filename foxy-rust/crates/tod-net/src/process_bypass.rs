@@ -54,17 +54,26 @@ impl SharedProcessBypass {
     /// True when `exe_path` is on the list. Todnet itself never matches.
     pub fn matches_exe(&self, exe_path: &str) -> bool {
         let normalized = normalize_exe_path(exe_path);
-        if normalized.is_empty() || normalized == normalize_exe_path(&self_exe_path()) {
+        if normalized.is_empty() || normalized == self_exe_normalized() {
             return false;
         }
         self.inner.lock().contains(&normalized)
     }
 }
 
-fn self_exe_path() -> String {
-    std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default()
+fn self_exe_path() -> &'static str {
+    static SELF_EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SELF_EXE.get_or_init(|| {
+        std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default()
+    })
+}
+
+/// Normalized self path, computed once (matches_exe runs on every flow).
+fn self_exe_normalized() -> &'static str {
+    static SELF_NORMALIZED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SELF_NORMALIZED.get_or_init(|| normalize_exe_path(self_exe_path()))
 }
 
 /// One owner-PID table row key.
@@ -75,11 +84,13 @@ pub type TupleKey = (Ipv4Addr, u16, Ipv4Addr, u16);
 /// flows must be protected so they egress physically instead of looping
 /// into our own TUN. Returns false on other platforms / when unset.
 #[cfg(target_os = "android")]
-static PROTECT_HOOK: Mutex<Option<Arc<dyn Fn(std::os::unix::io::RawFd) -> bool + Send + Sync>>> =
-    Mutex::new(None);
+pub type ProtectHookFn = Arc<dyn Fn(std::os::unix::io::RawFd) -> bool + Send + Sync>;
 
 #[cfg(target_os = "android")]
-pub fn set_protect_hook(hook: Option<Arc<dyn Fn(std::os::unix::io::RawFd) -> bool + Send + Sync>>) {
+static PROTECT_HOOK: Mutex<Option<ProtectHookFn>> = Mutex::new(None);
+
+#[cfg(target_os = "android")]
+pub fn set_protect_hook(hook: Option<ProtectHookFn>) {
     *PROTECT_HOOK.lock() = hook;
 }
 
@@ -175,20 +186,28 @@ fn snapshot_owner_pids() -> HashMap<TupleKey, u32> {
         if rc != 122 || size == 0 {
             return HashMap::new();
         }
-        let mut buf = vec![0u8; size as usize];
-        let rc = GetExtendedTcpTable(
-            buf.as_mut_ptr(),
-            &mut size,
-            0,
-            AF_INET,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        );
-        if rc != 0 {
-            return HashMap::new();
+        // The table can grow between the sizing call and this call under
+        // connection churn; retry a few times on ERROR_INSUFFICIENT_BUFFER
+        // instead of silently returning an empty attribution table.
+        for _ in 0..4 {
+            let mut buf = vec![0u8; size as usize];
+            let rc = GetExtendedTcpTable(
+                buf.as_mut_ptr(),
+                &mut size,
+                0,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            );
+            if rc == 0 {
+                buf.truncate(size as usize);
+                return parse_owner_pids(&buf);
+            }
+            if rc != 122 || size == 0 {
+                return HashMap::new();
+            }
         }
-        buf.truncate(size as usize);
-        parse_owner_pids(&buf)
+        HashMap::new()
     }
 }
 
@@ -257,11 +276,18 @@ impl ProcessResolver {
     }
 
     fn exe_for_pid(&self, pid: u32) -> Option<String> {
-        let (path, created) = exe_path_and_created(pid)?;
-        let mut cache = self.exe_cache.lock();
-        if let Some(cached) = cache.get(&(pid, created)) {
-            return Some(cached.clone());
+        // Check the cache before the image-name syscall: the creation stamp
+        // (cheap-ish) keys the cache, and only a miss pays for
+        // QueryFullProcessImageNameW.
+        let created = process_created_stamp(pid)?;
+        {
+            let cache = self.exe_cache.lock();
+            if let Some(cached) = cache.get(&(pid, created)) {
+                return Some(cached.clone());
+            }
         }
+        let path = process_image_path(pid)?;
+        let mut cache = self.exe_cache.lock();
         cache.insert((pid, created), path.clone());
         // Bound growth: a long session must not accumulate every dead PID.
         if cache.len() > 4096 {
@@ -279,43 +305,57 @@ fn ipv4_of(addr: SocketAddr) -> Option<Ipv4Addr> {
     }
 }
 
-/// Full exe path plus a creation stamp that distinguishes PID reuse.
+/// Process creation stamp distinguishing PID reuse (cache key).
 #[cfg(target_os = "windows")]
-fn exe_path_and_created(pid: u32) -> Option<(String, u64)> {
+fn process_created_stamp(pid: u32) -> Option<u64> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
-
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let result = (|| {
-            let mut creation = windows::Win32::Foundation::FILETIME::default();
-            let mut exit = windows::Win32::Foundation::FILETIME::default();
-            let mut kernel = windows::Win32::Foundation::FILETIME::default();
-            let mut user = windows::Win32::Foundation::FILETIME::default();
-            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).ok()?;
-            let created = ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
-            let mut buf = vec![0u16; 1024];
-            let mut len = buf.len() as u32;
-            QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_FORMAT(0),
-                windows::core::PWSTR(buf.as_mut_ptr()),
-                &mut len,
-            )
-            .ok()?;
-            let path = String::from_utf16_lossy(&buf[..len as usize]);
-            Some((path, created))
-        })();
+        let mut creation = windows::Win32::Foundation::FILETIME::default();
+        let mut exit = windows::Win32::Foundation::FILETIME::default();
+        let mut kernel = windows::Win32::Foundation::FILETIME::default();
+        let mut user = windows::Win32::Foundation::FILETIME::default();
+        let r = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
         let _ = CloseHandle(handle);
-        result
+        r.ok()?;
+        Some(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn exe_path_and_created(_pid: u32) -> Option<(String, u64)> {
+fn process_created_stamp(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Full exe image path for a PID.
+#[cfg(target_os = "windows")]
+fn process_image_path(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let r = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(handle);
+        r.ok()?;
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn process_image_path(_pid: u32) -> Option<String> {
     None
 }
 
@@ -393,13 +433,13 @@ mod tests {
             .expect("loopback socket should attribute to this process");
         assert_eq!(
             normalize_exe_path(&exe),
-            normalize_exe_path(&self_exe_path())
+            normalize_exe_path(self_exe_path())
         );
     }
 
     #[test]
     fn self_exe_never_matches() {
-        let own = self_exe_path();
+        let own = self_exe_path().to_string();
         if own.is_empty() {
             return;
         }

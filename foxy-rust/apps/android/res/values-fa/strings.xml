@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Todnet</string>
+    <string name="notif_channel_name">وضعیت VPN</string>
+    <string name="notif_title">Todnet متصل شد</string>
+    <string name="notif_text_protected">محافظت‌شده</string>
+    <string name="notif_text_connecting">در حال اتصال…</string>
+    <string name="vpn_denied">مجوز VPN رد شد — تونل سراسری در دسترس نیست. هر زمان می‌توانید آن را از تنظیمات سیستم &gt; VPN اعطا کنید.</string>
+</resources>

@@ -136,48 +136,9 @@ New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage "res") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage "gen") | Out-Null
 
-$Manifest = @"
-<?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="org.todnet.rust"
-    android:versionCode="$VersionCode"
-    android:versionName="$Version">
-    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
-    <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-    <application android:label="@string/app_name"
-        android:icon="@mipmap/ic_launcher"
-        android:allowBackup="false"
-        android:fullBackupContent="@xml/backup_rules"
-        android:dataExtractionRules="@xml/data_extraction_rules"
-        android:extractNativeLibs="false"
-        android:networkSecurityConfig="@xml/network_security_config"
-        android:debuggable="false"
-        android:theme="@android:style/Theme.Material.NoActionBar">
-        <activity android:name=".MainActivity"
-            android:exported="true"
-            android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|keyboardHidden|screenSize|smallestScreenSize|uiMode|density">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
-        <service android:name=".TodnetVpnService"
-            android:permission="android.permission.BIND_VPN_SERVICE"
-            android:foregroundServiceType="specialUse"
-            android:exported="false">
-            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="vpn_tunnel" />
-            <intent-filter>
-                <action android:name="android.net.VpnService" />
-            </intent-filter>
-        </service>
-    </application>
-</manifest>
-"@
+# Checked-in manifest; substitute version placeholders from Cargo.toml.
+$ManifestTemplate = Get-Content (Join-Path $Root "apps\android\AndroidManifest.xml") -Raw
+$Manifest = $ManifestTemplate.Replace('__VERSION_CODE__', $VersionCode.ToString()).Replace('__VERSION_NAME__', $Version)
 $Manifest | Set-Content (Join-Path $Stage "AndroidManifest.xml") -Encoding utf8
 
 $Apk = Join-Path $Dist "Todnet-$Version-android-$Abi.apk"
@@ -193,13 +154,21 @@ $ResZip = Join-Path $Stage "res.zip"
 & $aapt2 compile --dir (Join-Path $Root "apps\android\res") -o $ResZip
 if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed" }
 
+Write-Host "Linking APK..." -ForegroundColor Cyan
+$LibDir = Join-Path $Stage "lib\$Abi"
+New-Item -ItemType Directory -Force -Path $LibDir | Out-Null
+Copy-Item $SoSrc (Join-Path $LibDir "libtodnet_android.so") -Force
+& $aapt2 link -o $Unsigned -I $AndroidJar --manifest (Join-Path $Stage "AndroidManifest.xml") --java (Join-Path $Stage "gen") --min-sdk-version 26 --target-sdk-version $AndroidApi $ResZip
+if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
+
 Write-Host "Compiling the Java host activity..." -ForegroundColor Cyan
 if (-not (Get-Command javac -ErrorAction SilentlyContinue)) { throw "javac not found on PATH. Install JDK 17+." }
 $ClassesDir = Join-Path $Stage "classes"
 New-Item -ItemType Directory -Force -Path $ClassesDir | Out-Null
-& javac --release 11 -cp $AndroidJar -sourcepath (Join-Path $Root "apps\android\java") -d $ClassesDir `
+& javac --release 11 -Xlint:all -cp $AndroidJar -sourcepath "$(Join-Path $Root "apps\android\java");$(Join-Path $Stage "gen")" -d $ClassesDir `
     (Join-Path $Root "apps\android\java\org\todnet\rust\MainActivity.java") `
-    (Join-Path $Root "apps\android\java\org\todnet\rust\TodnetVpnService.java")
+    (Join-Path $Root "apps\android\java\org\todnet\rust\TodnetVpnService.java") `
+    (Join-Path $Root "apps\android\java\org\todnet\rust\TodnetTileService.java")
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 $DexDir = Join-Path $Stage "dex"
 New-Item -ItemType Directory -Force -Path $DexDir | Out-Null
@@ -207,13 +176,6 @@ $ClassFiles = Get-ChildItem $ClassesDir -Recurse -Filter *.class | ForEach-Objec
 & (Join-Path $BT "d8.bat") --min-api 26 --lib $AndroidJar --output $DexDir $ClassFiles
 if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 if (-not (Test-Path (Join-Path $DexDir "classes.dex"))) { throw "d8 produced no classes.dex" }
-
-Write-Host "Linking APK..." -ForegroundColor Cyan
-$LibDir = Join-Path $Stage "lib\$Abi"
-New-Item -ItemType Directory -Force -Path $LibDir | Out-Null
-Copy-Item $SoSrc (Join-Path $LibDir "libtodnet_android.so") -Force
-& $aapt2 link -o $Unsigned -I $AndroidJar --manifest (Join-Path $Stage "AndroidManifest.xml") --java (Join-Path $Stage "gen") --min-sdk-version 26 --target-sdk-version $AndroidApi $ResZip
-if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 Write-Host "Adding native lib (uncompressed STORED)..." -ForegroundColor Cyan
 if (-not (Get-Command jar -ErrorAction SilentlyContinue)) { throw "jar not found on PATH. Install JDK 17+." }
@@ -248,14 +210,19 @@ if ($UseP16) {
 if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
 
 Write-Host "Signing with the release keystore..." -ForegroundColor Cyan
-# Prefer env-var passwords (not visible in process listings) when set.
-if ($env:TODNET_ANDROID_STORE_PASS) {
-    $KeyPassEnv = if ($env:TODNET_ANDROID_KEY_PASS) { $env:TODNET_ANDROID_KEY_PASS } else { $env:TODNET_ANDROID_STORE_PASS }
-    $env:TODNET_ANDROID_KEY_PASS = $KeyPassEnv
-    & $apksigner sign --ks $Keystore --ks-key-alias $KeyAlias --ks-pass "env:TODNET_ANDROID_STORE_PASS" --key-pass "env:TODNET_ANDROID_KEY_PASS" $Aligned
-} else {
-    & $apksigner sign --ks $Keystore --ks-key-alias $KeyAlias --ks-pass "pass:$StorePass" --key-pass "pass:$KeyPass" $Aligned
+# Passwords go through the environment (env:), never "pass:" CLI args that
+# would expose them in process listings. Param values are copied into the
+# env vars first so apksigner only ever reads env:.
+if (-not $env:TODNET_ANDROID_STORE_PASS -and $StorePass) {
+    $env:TODNET_ANDROID_STORE_PASS = $StorePass
 }
+if (-not $env:TODNET_ANDROID_KEY_PASS) {
+    $env:TODNET_ANDROID_KEY_PASS = if ($KeyPass) { $KeyPass } else { $env:TODNET_ANDROID_STORE_PASS }
+}
+if (-not $env:TODNET_ANDROID_STORE_PASS) {
+    throw "Set TODNET_ANDROID_STORE_PASS (env) or pass -StorePass; signing passwords are never put on the apksigner command line."
+}
+& $apksigner sign --ks $Keystore --ks-key-alias $KeyAlias --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --ks-pass "env:TODNET_ANDROID_STORE_PASS" --key-pass "env:TODNET_ANDROID_KEY_PASS" $Aligned
 if ($LASTEXITCODE -ne 0) { throw "apksigner failed" }
 Copy-Item $Aligned $Apk -Force
 if (Test-Path "$Aligned.idsig") { Remove-Item "$Aligned.idsig" -Force }

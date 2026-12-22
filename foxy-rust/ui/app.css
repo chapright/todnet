@@ -134,6 +134,11 @@
     scrollbar-color: rgba(15, 23, 42, .2) transparent;
   }
 }
+/* WebKit fallback for pre-Chromium-121 WebView2 (no scrollbar-width). */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .18); border-radius: 4px; }
+::-webkit-scrollbar-track { background: transparent; }
+:root[data-theme="light"]::-webkit-scrollbar-thumb { background: rgba(15, 23, 42, .2); }
 
 html, body {
   height: 100%;
@@ -147,6 +152,14 @@ html, body {
   -webkit-tap-highlight-color: transparent;
   overflow: hidden;
   user-select: none;
+}
+/* Error copy must stay selectable/copyable even though the app chrome is not. */
+.notice.is-error,
+.banner.is-error,
+.toast.is-error,
+[role="alert"] {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 body {
@@ -382,15 +395,19 @@ body:not(.native-shell) .topbar { padding-inline: 12px; }
   margin-inline-start: 4px;
 }
 body.native-shell .win-controls { display: flex; }
+/* Windows 10 fallback (no DWM rounded corners): 1px hairline instead. */
+body.no-rounded { box-shadow: inset 0 0 0 1px var(--border-strong); }
 
 .win-btn {
-  width: 40px;
+  width: 46px;
   border: 0;
   background: transparent;
   color: var(--text-2);
   font-size: 15px;
   line-height: 1;
   cursor: pointer;
+  display: grid;
+  place-items: center;
 }
 .win-btn:hover { background: var(--surface-2); color: var(--text); }
 .win-btn.is-close:hover { background: var(--danger); color: #fff; }
@@ -1046,12 +1063,18 @@ body.is-android .win-only-block {
   background:
     linear-gradient(135deg, var(--glass-highlight) 0%, transparent 30%),
     var(--glass-tint);
-  -webkit-backdrop-filter: blur(22px) saturate(160%);
-  backdrop-filter: blur(22px) saturate(160%);
   border: 1px solid var(--glass-border);
   border-radius: 18px;
   box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-highlight);
   transition: background-color 180ms var(--ease), border-color 180ms var(--ease);
+}
+/* The expensive blur only pays off over the flag artwork; when disconnected
+   the panels sit on a flat background where blur buys nothing. */
+body.flag-active .card,
+body.flag-active .status-card,
+body.flag-active .modal {
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  backdrop-filter: blur(22px) saturate(160%);
 }
 .card:hover,
 .status-card:hover {
@@ -1179,7 +1202,7 @@ body.is-android .win-only-block {
   .switch[aria-checked="true"]::after { transform: translateX(20px); }
   [dir="rtl"] .switch[aria-checked="true"]::after { transform: translateX(-20px); }
   .star-btn { min-width: 44px; min-height: 44px; display: inline-grid; place-items: center; }
-  .chip button { min-width: 28px; min-height: 28px; display: inline-grid; place-items: center; }
+  .chip button { min-width: 44px; min-height: 44px; display: inline-grid; place-items: center; }
   .exit-pill { min-height: 36px; padding: 6px 12px; }
   .hero-title { font-size: 20px; }
   .status-card { padding: 16px; }
@@ -1188,7 +1211,7 @@ body.is-android .win-only-block {
   .log-row { font-size: 11px; }
   .logs-toolbar { gap: 6px; }
   .logs-toolbar .seg { width: 100%; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); }
-  .logs-toolbar .seg button { padding-inline: 4px; font-size: 11px; min-height: 36px; }
+  .logs-toolbar .seg button { padding-inline: 4px; font-size: 11px; min-height: 44px; }
 }
 
 @media (max-width: 480px) {
@@ -1221,3 +1244,13 @@ body.is-android .btn {
 body.is-android .input {
   font-size: 16px;
 }
+/* Touch targets on Android regardless of viewport width (tablets and
+   landscape phones exceed the 600px media query above). */
+body.is-android .switch { min-width: 48px; min-height: 28px; }
+body.is-android .seg button { min-height: 44px; }
+body.is-android .star-btn { min-width: 44px; min-height: 44px; }
+body.is-android .btn.is-sm { min-height: 44px; }
+body.is-android .chip button { min-width: 44px; min-height: 44px; }
+/* While typing, the tab bar would float above the soft keyboard
+   (adjustResize shrinks the WebView); hide it until focus leaves. */
+body.input-focused .tabs { display: none; }

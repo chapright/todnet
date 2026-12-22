@@ -44,6 +44,9 @@ pub struct HostHooks {
     pub on_show: Arc<Mutex<Option<SimpleHostHook>>>,
     pub on_ready: Arc<Mutex<Option<SimpleHostHook>>>,
     pub on_quit: Arc<Mutex<Option<SimpleHostHook>>>,
+    /// Fired when a tray notice is posted, so the shell can wake its event
+    /// loop instead of polling for the notice.
+    pub on_tray_notice: Arc<Mutex<Option<SimpleHostHook>>>,
     /// Elevation runs through this hook: `Ok` means the elevated copy is
     /// on its way (UAC accepted) and the caller may shut down, `Err` is
     /// what the interface shows (UAC declined, platform cannot raise).
@@ -136,6 +139,7 @@ impl Default for HostHooks {
             on_show: Arc::new(Mutex::new(None)),
             on_ready: Arc::new(Mutex::new(None)),
             on_quit: Arc::new(Mutex::new(None)),
+            on_tray_notice: Arc::new(Mutex::new(None)),
             on_elevate: Arc::new(Mutex::new(None)),
             on_window: Arc::new(Mutex::new(None)),
             on_launch_at_startup: Arc::new(Mutex::new(None)),
@@ -342,7 +346,13 @@ pub fn new_state(
         metrics_last_read: Mutex::new(None),
         started_at: std::time::Instant::now(),
         quota_saved: Mutex::new(None),
-        api_token: uuid::Uuid::new_v4().to_string(),
+        // Two independent v4 UUIDs: 244 bits of OS-CSPRNG entropy (64 hex
+        // chars) for the token that gates the whole local control plane.
+        api_token: format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        ),
         api_host: Mutex::new(String::new()),
     });
     // Nothing here touches the network on purpose. This runs before the native
@@ -423,12 +433,24 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+fn add_minor_security_headers(headers: &mut axum::http::HeaderMap) {
+    headers.insert(
+        axum::http::header::HeaderName::from_static("x-content-type-options"),
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        axum::http::header::HeaderName::from_static("referrer-policy"),
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+}
+
 fn api_json<T: Serialize>(v: T) -> Response {
     let mut res = Json(v).into_response();
     res.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
     );
+    add_minor_security_headers(res.headers_mut());
     res
 }
 
@@ -448,6 +470,7 @@ fn api_err_code(status: StatusCode, msg: impl Into<String>, code: &str) -> Respo
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
     );
+    add_minor_security_headers(res.headers_mut());
     res
 }
 
@@ -526,15 +549,23 @@ async fn handle_status(State(s): State<Arc<AppState>>) -> Response {
 async fn handle_state(State(s): State<Arc<AppState>>) -> Response {
     let status = s.engine.status();
     let settings = s.settings.get();
-    let (user, accounts_view) = {
+    let (user, accounts_view, quota_snapshot) = {
         let mut inner = s.inner.lock();
         // Keep the saved account in step with the pass the tunnel is using,
         // so the sidebar card, the account switcher and the Home tile all
         // show the same remaining allowance.
-        note_live_quota(&s, &mut inner, &status);
+        let snapshot = note_live_quota(&s, &mut inner, &status);
         let views = account_views(&inner.accounts, &status);
-        (inner.user.clone(), views)
+        (inner.user.clone(), views, snapshot)
     };
+    if let Some(snapshot) = quota_snapshot {
+        if let Err(e) = snapshot.save() {
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Application,
+                format!("saving the observed allowance failed: {e}"),
+            );
+        }
+    }
     let (locations, locations_revision) = {
         let snapshot = s.location_cache.lock();
         (snapshot.locations.clone(), snapshot.revision)
@@ -563,27 +594,31 @@ async fn handle_state(State(s): State<Arc<AppState>>) -> Response {
 /// carried (Guardian's per-pass remaining never moves), reconciled downward
 /// whenever Guardian reports less; the saved copy keeps the estimate honest
 /// after a disconnect and seeds the next session's anchor.
-fn note_live_quota(s: &AppState, inner: &mut ServerInner, status: &Status) {
+/// Returns a snapshot to persist when the live quota changed. The caller
+/// saves it *after* dropping the state lock: `save()` does synchronous file
+/// IO (accounts JSON + per-account secret files) and must not run under
+/// `s.inner` on the 1 Hz `/api/state` poll path.
+fn note_live_quota(s: &AppState, inner: &mut ServerInner, status: &Status) -> Option<AccountStore> {
     if status.state != tod_core::ConnState::Connected {
-        return;
+        return None;
     }
     let (Some(left), Some(max)) = (status.quota_left, status.quota_max) else {
-        return;
+        return None;
     };
     if max <= 0 {
-        return;
+        return None;
     }
     {
         let saved = s.quota_saved.lock();
         if saved.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60)) {
-            return;
+            return None;
         }
     }
     let active = inner.accounts.active.clone();
     let changed = {
         let Some(account) = inner.accounts.find_mut(&active) else {
             // No account to update: do not consume the 60 s window.
-            return;
+            return None;
         };
         if account.quota_left == left && account.quota_max == max {
             false
@@ -596,12 +631,9 @@ fn note_live_quota(s: &AppState, inner: &mut ServerInner, status: &Status) {
     };
     if changed {
         *s.quota_saved.lock() = Some(std::time::Instant::now());
-        if let Err(e) = inner.accounts.save() {
-            tod_core::log::warn_at(
-                tod_core::log::Layer::Application,
-                format!("saving the observed allowance failed: {e}"),
-            );
-        }
+        Some(inner.accounts.clone())
+    } else {
+        None
     }
 }
 
@@ -1433,8 +1465,11 @@ async fn handle_open_url(Json(req): Json<OpenUrlReq>) -> Response {
             "url must start with http:// or https://",
         );
     }
-    if url.chars().any(|c| c == '\0') {
-        return api_err(StatusCode::BAD_REQUEST, "url contains a NUL character");
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "url contains whitespace or control characters",
+        );
     }
     if url.len() > 2048 {
         return api_err(StatusCode::BAD_REQUEST, "url too long");
@@ -1449,7 +1484,10 @@ fn open_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::ffi::OsStrExt;
-        let wide: Vec<u16> = std::ffi::OsStr::new(url).encode_wide().collect();
+        let wide: Vec<u16> = std::ffi::OsStr::new(url)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         let r = unsafe {
             windows::Win32::UI::Shell::ShellExecuteW(
                 None,
@@ -1476,13 +1514,16 @@ fn open_url(url: &str) -> Result<(), String> {
 }
 
 /// Initialize the ndk-context globals (VM + Activity) used by
-/// Initializes `ndk_context` for `jni_open_url`. The Android host calls
-/// this once from JNI startup with a **global** reference to the Activity
-/// (never a local ref, which becomes invalid when the JNI call returns).
+/// `jni_open_url`. The Android host calls this once from JNI startup.
 /// Without it `android_context()` panics and, with panic=abort, kills the
 /// app the first time an external link is tapped.
+///
+/// # Safety
+/// `vm` must be the process-lifetime `JavaVM` pointer and `activity` a
+/// **global** reference (never a local ref, which becomes invalid when the
+/// JNI call returns) kept alive by the caller for the process lifetime.
 #[cfg(target_os = "android")]
-pub fn init_android_context(vm: *mut std::ffi::c_void, activity: *mut std::ffi::c_void) {
+pub unsafe fn init_android_context(vm: *mut std::ffi::c_void, activity: *mut std::ffi::c_void) {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         // SAFETY: `vm` is the process-lifetime JavaVM pointer and `activity`
@@ -2020,21 +2061,13 @@ fn save_location_snapshot(snapshot: &LocationSnapshot) {
             return;
         }
     };
-    // Write beside the target and rename, so a crash mid-write cannot leave a
-    // half file that the next launch would refuse to read.
-    let tmp = path.with_extension("json.tmp");
-    if let Err(e) = std::fs::write(&tmp, &bytes) {
+    // Reuse the shared atomic writer: plain std::fs::rename cannot replace an
+    // existing file on Windows, and a fixed ".tmp" name collided between
+    // writers. Backup-and-restore keeps the previous copy on failure.
+    if let Err(e) = tod_core::atomic::write(&path, &bytes) {
         tod_core::log::warn_at(
             tod_core::log::Layer::Application,
             format!("the server list could not be saved: {e}"),
-        );
-        return;
-    }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        tod_core::log::warn_at(
-            tod_core::log::Layer::Application,
-            format!("the server list could not be moved into place: {e}"),
         );
     }
 }
@@ -2311,6 +2344,9 @@ async fn handle_tray_notice(
     Json(req): Json<TrayNoticeReq>,
 ) -> Response {
     *s.tray_notice.lock() = (req.title.clone(), req.text.clone());
+    if let Some(f) = s.hooks.on_tray_notice.lock().as_ref() {
+        f();
+    }
     api_json(serde_json::json!({ "ok": true }))
 }
 
@@ -2360,16 +2396,23 @@ async fn serve_static(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
             if !constant_time_eq(boot.as_bytes(), s.api_token.as_bytes()) {
-                return api_err(StatusCode::FORBIDDEN, "missing or invalid boot token");
+                // Empty body: a distinctive JSON error would let any local
+                // app fingerprint that Todnet is running on this port.
+                let mut res = StatusCode::FORBIDDEN.into_response();
+                add_minor_security_headers(res.headers_mut());
+                return res;
             }
         }
         // The token is injected into the page we serve, not shipped in the
         // bundle: a script on another origin cannot read this response, so it
         // cannot learn the secret needed to use the control plane.
-        let data = if mime.starts_with("text/html") {
-            inject_api_token(data, &s.api_token)
+        let body: axum::body::Bytes = if mime.starts_with("text/html") {
+            axum::body::Bytes::from(inject_api_token(data, &s.api_token))
         } else {
-            data
+            match data {
+                std::borrow::Cow::Borrowed(bytes) => axum::body::Bytes::from_static(bytes),
+                std::borrow::Cow::Owned(vec) => axum::body::Bytes::from(vec),
+            }
         };
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -2378,10 +2421,21 @@ async fn serve_static(
                 axum::http::HeaderValue::from_static("application/octet-stream")
             }),
         );
+        // HTML (which carries the injected API token) is never cached.
+        // Immutable bundle assets (css/js/fonts/svg) get a day of caching —
+        // they only change when the binary is rebuilt, and browsers/WebView
+        // revalidate after that window. Previously everything was no-store,
+        // re-downloading the 133KB font and scripts on every launch.
+        let cache_control = if mime.starts_with("text/html") {
+            "no-store"
+        } else {
+            "public, max-age=86400"
+        };
         headers.insert(
             axum::http::header::CACHE_CONTROL,
-            axum::http::HeaderValue::from_static("no-store"),
+            axum::http::HeaderValue::from_static(cache_control),
         );
+        add_minor_security_headers(&mut headers);
         // Defense in depth: the page holds a localhost API token, so even an
         // injection should not be able to send it off-box. The bundled page
         // has no inline scripts (external module only), so script-src needs
@@ -2394,12 +2448,13 @@ async fn serve_static(
                 ),
             );
         }
-        return (StatusCode::OK, headers, data).into_response();
+        return (StatusCode::OK, headers, body).into_response();
     }
     api_err(StatusCode::NOT_FOUND, "not found")
 }
 
-fn inject_api_token(data: Vec<u8>, token: &str) -> Vec<u8> {
+fn inject_api_token(data: std::borrow::Cow<'_, [u8]>, token: &str) -> Vec<u8> {
+    let data = data.into_owned();
     fn escape(value: &str) -> String {
         value
             .replace('&', "&amp;")
@@ -2592,6 +2647,9 @@ pub async fn serve(
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let addr = listener.local_addr()?;
     *state.api_host.lock() = addr.to_string();
+    // On Android the token travels over JNI (nativeApiToken), never via a
+    // file other apps could read; only publish it on desktop.
+    #[cfg(not(target_os = "android"))]
     write_api_token_file(&state.api_token);
     let app = router(state);
     let handle = tokio::spawn(async move {
@@ -2603,7 +2661,8 @@ pub async fn serve(
 /// Published so a second copy of the app can ask the first one to show its
 /// window. The directory is under the user's profile, which already carries
 /// the profile's user-only ACL; the token itself is never logged or sent to
-/// any other origin.
+/// any other origin. Desktop-only: Android passes the token over JNI.
+#[cfg(not(target_os = "android"))]
 fn write_api_token_file(token: &str) {
     let path = tod_core::appdir::path(API_TOKEN_FILE);
     if let Some(dir) = path.parent() {
@@ -2714,7 +2773,8 @@ mod tests {
     #[test]
     fn token_injection_handles_head_attributes_and_escapes() {
         let page = b"<HTML><HEAD lang=\"en\"><title>x</title></HEAD><body></body></HTML>".to_vec();
-        let out = String::from_utf8(inject_api_token(page, "tok\"&<")).unwrap();
+        let out =
+            String::from_utf8(inject_api_token(std::borrow::Cow::Owned(page), "tok\"&<")).unwrap();
         assert!(out.contains("<meta name=\"todnet-api-token\" content=\"tok&quot;&amp;&lt;\">"));
         assert!(out.contains("<title>x</title>"));
         assert_eq!(out.matches("todnet-api-token").count(), 1);

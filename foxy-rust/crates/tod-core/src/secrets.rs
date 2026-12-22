@@ -8,20 +8,37 @@
 
 use std::path::{Path, PathBuf};
 
-/// Read the token pair for a stable key (an account's email address).
-pub fn load(key: &str) -> Option<(String, String)> {
-    let path = path(key);
-    let data = match std::fs::read(&path) {
-        Ok(data) => data,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+/// Read the raw secret blob: hashed filename first, then the legacy
+/// hex(email) filename so pre-upgrade secrets keep loading.
+fn read_secret_bytes(key: &str) -> Option<Vec<u8>> {
+    match std::fs::read(path(key)) {
+        Ok(data) => Some(data),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::read(legacy_path(key)) {
+                Ok(data) => Some(data),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    crate::log::error_at(
+                        crate::log::Layer::Security,
+                        format!("could not read the stored token: {e}"),
+                    );
+                    None
+                }
+            }
+        }
         Err(e) => {
             crate::log::error_at(
                 crate::log::Layer::Security,
                 format!("could not read the stored token: {e}"),
             );
-            return None;
+            None
         }
-    };
+    }
+}
+
+/// Read the token pair for a stable key (an account's email address).
+pub fn load(key: &str) -> Option<(String, String)> {
+    let data = read_secret_bytes(key)?;
     let plain = match unprotect(&data) {
         Some(plain) => plain,
         None => {
@@ -83,12 +100,25 @@ where
     Ok(())
 }
 
-/// Delete one key's secret.
+/// Delete one key's secret (both hashed and legacy filenames).
 pub fn remove(key: &str) {
     let _ = std::fs::remove_file(path(key));
+    let _ = std::fs::remove_file(legacy_path(key));
 }
 
+/// Secret filename: SHA-256 of the key, so the account email is not
+/// recoverable from directory listings (the old hex(email) names were).
 fn path(key: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(key.as_bytes());
+    let mut name = String::with_capacity(68);
+    for byte in digest {
+        name.push_str(&format!("{byte:02x}"));
+    }
+    crate::appdir::path("secrets").join(format!("{name}.bin"))
+}
+
+fn legacy_path(key: &str) -> PathBuf {
     crate::appdir::path("secrets").join(format!("{}.bin", hex_encode(key)))
 }
 
@@ -100,15 +130,67 @@ fn hex_encode(s: &str) -> String {
     out
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
 fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
-    // Android's files directory is app-private; there is no cross-user read.
     Ok(data.to_vec())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
 fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
     Some(data.to_vec())
+}
+
+/// Android Keystore hooks, registered by the app host (`TodnetVpnService`
+/// AES/GCM via AndroidKeyStore). Blobs written through the hook carry a
+/// `KS1` prefix; anything else is legacy plaintext (still readable).
+#[cfg(target_os = "android")]
+pub type SecretCryptoFn = std::sync::Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
+
+#[cfg(target_os = "android")]
+pub struct AndroidCryptoHooks {
+    pub encrypt: SecretCryptoFn,
+    pub decrypt: SecretCryptoFn,
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_HOOKS: parking_lot::Mutex<Option<AndroidCryptoHooks>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(target_os = "android")]
+pub fn set_android_crypto_hooks(hooks: Option<AndroidCryptoHooks>) {
+    *ANDROID_HOOKS.lock() = hooks;
+}
+
+#[cfg(target_os = "android")]
+const KEYSTORE_PREFIX: &[u8] = b"KS1";
+
+#[cfg(target_os = "android")]
+fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let hooks = ANDROID_HOOKS.lock();
+    if let Some(hooks) = hooks.as_ref() {
+        if let Some(ciphertext) = (hooks.encrypt)(data) {
+            let mut blob = Vec::with_capacity(KEYSTORE_PREFIX.len() + ciphertext.len());
+            blob.extend_from_slice(KEYSTORE_PREFIX);
+            blob.extend_from_slice(&ciphertext);
+            return Ok(blob);
+        }
+        crate::log::warn_at(
+            crate::log::Layer::Security,
+            "Android Keystore encryption failed; falling back to app-private plaintext secrets",
+        );
+    }
+    Ok(data.to_vec())
+}
+
+#[cfg(target_os = "android")]
+fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+    if let Some(ciphertext) = data.strip_prefix(KEYSTORE_PREFIX) {
+        let hooks = ANDROID_HOOKS.lock();
+        let hooks = hooks.as_ref()?;
+        (hooks.decrypt)(ciphertext)
+    } else {
+        Some(data.to_vec())
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -123,12 +205,19 @@ fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
         cbData: data.len() as u32,
         pbData: data.as_ptr().cast_mut(),
     };
+    // Optional entropy: other DPAPI consumers in this user profile cannot
+    // decrypt these blobs without knowing the app-specific entropy value.
+    let entropy_bytes = b"Todnet/secrets/v1";
+    let entropy = CRYPT_INTEGER_BLOB {
+        cbData: entropy_bytes.len() as u32,
+        pbData: entropy_bytes.as_ptr().cast_mut(),
+    };
     let mut output = CRYPT_INTEGER_BLOB::default();
     unsafe {
         CryptProtectData(
             &input,
             PCWSTR::null(),
-            None,
+            Some(std::ptr::addr_of!(entropy)),
             None,
             None,
             CRYPTPROTECT_UI_FORBIDDEN,
@@ -154,16 +243,35 @@ fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
     };
     let mut output = CRYPT_INTEGER_BLOB::default();
     unsafe {
-        CryptUnprotectData(
+        let entropy_bytes = b"Todnet/secrets/v1";
+        let entropy = CRYPT_INTEGER_BLOB {
+            cbData: entropy_bytes.len() as u32,
+            pbData: entropy_bytes.as_ptr().cast_mut(),
+        };
+        // Try with entropy (current format) first; fall back to no entropy
+        // so secrets written by older builds still load (and are re-saved
+        // with entropy on the next save).
+        let result = CryptUnprotectData(
             &input,
             None,
-            None,
+            Some(std::ptr::addr_of!(entropy)),
             None,
             None,
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut output,
         )
-        .ok()?;
+        .or_else(|_| {
+            CryptUnprotectData(
+                &input,
+                None,
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        });
+        result.ok()?;
         let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         LocalFree(Some(HLOCAL(output.pbData.cast())));
         Some(bytes)
@@ -173,6 +281,59 @@ fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn legacy_no_entropy_blob_still_unprotects() {
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        use windows::Win32::Security::Cryptography::{
+            CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+        };
+        let data = b"legacy-secret";
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: data.len() as u32,
+            pbData: data.as_ptr().cast_mut(),
+        };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        unsafe {
+            CryptProtectData(
+                &input,
+                windows::core::PCWSTR::null(),
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+            .unwrap();
+            let blob = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+            LocalFree(Some(HLOCAL(output.pbData.cast())));
+            assert_eq!(unprotect(&blob).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn legacy_hex_filename_still_loads() {
+        let key = format!("secret-test-{}", uuid::Uuid::new_v4());
+        let plain = serde_json::to_vec(&serde_json::json!({
+            "access_token": "legacy-access",
+            "refresh_token": "legacy-refresh",
+        }))
+        .unwrap();
+        let blob = protect(&plain).unwrap();
+        let legacy = legacy_path(&key);
+        if let Some(dir) = legacy.parent() {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(&legacy, &blob).unwrap();
+        assert_eq!(
+            load(&key),
+            Some(("legacy-access".into(), "legacy-refresh".into()))
+        );
+        remove(&key);
+        assert!(!legacy.exists());
+        assert!(load(&key).is_none());
+    }
 
     #[test]
     fn round_trip() {

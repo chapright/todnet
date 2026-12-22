@@ -1,6 +1,6 @@
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 use crate::appdir;
 
@@ -123,11 +123,33 @@ pub fn clean_bypass_processes(inp: &[String]) -> Vec<String> {
     out
 }
 
+/// RFC 1123 hostname: labels of letters/digits/hyphens (not starting or
+/// ending with a hyphen), dot-separated, each 1-63 chars, total <= 253.
+/// Rejects control characters, whitespace and every other punctuation —
+/// these values end up in DNS queries, log lines and proxy rules.
+fn is_rfc1123_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
 pub fn clean_bypass_domains(inp: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(inp.len().min(MAX_BYPASS_DOMAINS));
     for raw in inp {
         let p = raw.trim().to_string();
         if p.is_empty() || p.len() > MAX_BYPASS_DOMAIN_LEN {
+            continue;
+        }
+        // "*.example.com" wildcard patterns are supported by the matcher.
+        let bare = p.strip_prefix("*.").unwrap_or(&p);
+        if !is_rfc1123_hostname(bare.trim_end_matches('.')) {
             continue;
         }
         out.push(p);
@@ -178,7 +200,7 @@ impl Store {
                 // defaults in memory that a later save would write over the
                 // user's real settings.
                 let message = format!("reading {}: {e}", self.path.display());
-                *self.load_err.lock().unwrap() = Some(message.clone());
+                *self.load_err.lock() = Some(message.clone());
                 crate::log::error_at(crate::log::Layer::Application, message);
                 return;
             }
@@ -220,21 +242,20 @@ impl Store {
                     auto_connect: parsed.auto_connect,
                     doh_endpoint: clean_host(parsed.doh_endpoint),
                 };
-                *self.cur.lock().unwrap() = merged;
+                *self.cur.lock() = merged;
             }
             Err(e) => {
-                *self.load_err.lock().unwrap() =
-                    Some(format!("reading {}: {e}", self.path.display()));
+                *self.load_err.lock() = Some(format!("reading {}: {e}", self.path.display()));
             }
         }
     }
 
     pub fn get(&self) -> Settings {
-        self.cur.lock().unwrap().clone()
+        self.cur.lock().clone()
     }
 
     pub fn load_error(&self) -> Option<String> {
-        self.load_err.lock().unwrap().clone()
+        self.load_err.lock().clone()
     }
 
     pub fn dir(&self) -> PathBuf {
@@ -286,7 +307,7 @@ impl Store {
         let data = serde_json::to_string_pretty(&next)?;
         let data = format!("{data}\n");
         crate::atomic::write(&self.path, data.as_bytes())?;
-        *self.cur.lock().unwrap() = next;
+        *self.cur.lock() = next;
         Ok(())
     }
 }
@@ -307,7 +328,7 @@ fn pick_language(l: &str) -> String {
 /// path, so a scheme or extra path would make the request go somewhere else.
 fn clean_host(value: String) -> String {
     let host = value.trim().trim_end_matches('.').to_string();
-    if host.is_empty() || host.len() > 253 || host.contains(['/', ':', '@', ' ']) {
+    if !is_rfc1123_hostname(&host) {
         return String::new();
     }
     host
@@ -323,6 +344,24 @@ fn pick_transport(t: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_host_and_bypass_domains_reject_loose_syntax() {
+        assert_eq!(clean_host("dns.example.com".into()), "dns.example.com");
+        assert_eq!(clean_host("dns.example.com.".into()), "dns.example.com");
+        assert_eq!(clean_host("bad host".into()), "");
+        assert_eq!(clean_host("bad\thost".into()), "");
+        assert_eq!(clean_host("bad/host".into()), "");
+        assert_eq!(clean_host("-bad.example.com".into()), "");
+        assert_eq!(clean_host("bad..example.com".into()), "");
+        let cleaned = clean_bypass_domains(&[
+            "good.example.com".into(),
+            "*.wild.example.com".into(),
+            "bad\x01.example.com".into(),
+            "bad host".into(),
+        ]);
+        assert_eq!(cleaned, vec!["good.example.com", "*.wild.example.com"]);
+    }
 
     #[test]
     fn legacy_settings_without_save_logs_to_file_defaults_to_enabled() {

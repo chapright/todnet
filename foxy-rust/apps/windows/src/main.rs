@@ -30,6 +30,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 async fn main() -> anyhow::Result<()> {
     #[cfg(windows)]
     win32::enable_dpi_awareness();
+    #[cfg(windows)]
+    win32::set_app_user_model_id();
 
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
@@ -47,6 +49,12 @@ async fn main() -> anyhow::Result<()> {
         #[cfg(not(windows))]
         println!("{msg}");
         return Ok(());
+    }
+    // Graceful quit of the already-running copy (used by the installer
+    // before replacing files, and handy from scripts): ask the running
+    // instance to shut down through its own authenticated local API.
+    if args.iter().any(|a| a == "--quit") {
+        std::process::exit(if request_quit_via_api() { 0 } else { 1 });
     }
     let headless = args.iter().any(|a| a == "--headless" || a == "-headless");
     let minimized = args.iter().any(|a| a == "--minimized" || a == "-minimized");
@@ -84,6 +92,10 @@ async fn main() -> anyhow::Result<()> {
                 tod_core::log::Layer::Platform,
                 "another process holds the single-instance lock but its control API did not answer",
             );
+            win32::message_box(
+                "Todnet is already running, but its window could not be reached.\nCheck the system tray, or quit the running copy and start again.",
+                "Todnet",
+            );
             return Ok(());
         }
     };
@@ -93,7 +105,7 @@ async fn main() -> anyhow::Result<()> {
         Err(e) => {
             #[cfg(windows)]
             win32::message_box(&format!("Could not open settings:\n{e}"), "Todnet");
-            return Err(e.into());
+            return Err(e);
         }
     };
     configure_logging(&settings, verbose);
@@ -236,7 +248,7 @@ async fn run_headless(verbose: bool) -> anyhow::Result<()> {
         Err(e) => {
             #[cfg(windows)]
             win32::message_box(&format!("Could not open settings:\n{e}"), "Todnet");
-            return Err(e.into());
+            return Err(e);
         }
     };
     configure_logging(&settings, verbose);
@@ -293,6 +305,49 @@ async fn run_headless(verbose: bool) -> anyhow::Result<()> {
     let _ = handle.await;
     remove_port_file();
     Ok(())
+}
+
+/// Ask the running instance (identified by the published port/token files)
+/// to quit via its local API. Plain std TCP HTTP: this runs before any
+/// runtime exists and must stay dependency-light.
+fn request_quit_via_api() -> bool {
+    use std::io::{Read, Write};
+    let addr = match std::fs::read_to_string(tod_core::appdir::path("port")) {
+        Ok(a) => a.trim().to_string(),
+        Err(_) => return false,
+    };
+    let token =
+        match std::fs::read_to_string(tod_core::appdir::path(tod_api::server::API_TOKEN_FILE)) {
+            Ok(t) => t.trim().to_string(),
+            Err(_) => return false,
+        };
+    let socket_addr: std::net::SocketAddr = match addr.parse() {
+        Ok(a) => a,
+        Err(_) => return false,
+    };
+    let mut stream =
+        match std::net::TcpStream::connect_timeout(&socket_addr, std::time::Duration::from_secs(3))
+        {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(3)));
+    let request = format!(
+        "POST /api/quit HTTP/1.1\r\nHost: {addr}\r\n{}: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        tod_api::server::API_TOKEN_HEADER
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut response = String::new();
+    let mut buf = [0u8; 512];
+    // The quit handler may close the connection while responding; the
+    // status line is all we need.
+    if let Ok(n) = stream.read(&mut buf) {
+        response.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    response.contains(" 200")
 }
 
 fn write_port_file(addr: &std::net::SocketAddr) {

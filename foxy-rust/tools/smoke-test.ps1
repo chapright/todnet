@@ -6,6 +6,11 @@
 #
 #   cargo build -p todnet-windows
 #   powershell -ExecutionPolicy Bypass -File tools/smoke-test.ps1
+#
+# The app resolves its data dir via the Windows Known Folder API, so an
+# APPDATA redirect cannot isolate the test: instead the live port/token
+# files are backed up before the run and restored afterwards, so a running
+# Todnet instance keeps its files intact.
 
 param(
     [string]$Exe = (Join-Path $PSScriptRoot '..\target\debug\Todnet.exe'),
@@ -21,6 +26,10 @@ if (-not (Test-Path $Exe)) {
 $appDir = Join-Path $env:APPDATA 'Todnet'
 $portFile = Join-Path $appDir 'port'
 $tokenFile = Join-Path $appDir 'api-token'
+
+# Back up any live instance's port/token files; restored in `finally`.
+$portBackup = if (Test-Path $portFile) { [IO.File]::ReadAllBytes($portFile) } else { $null }
+$tokenBackup = if (Test-Path $tokenFile) { [IO.File]::ReadAllBytes($tokenFile) } else { $null }
 Remove-Item $portFile, $tokenFile -ErrorAction SilentlyContinue
 
 $proc = Start-Process -FilePath $Exe -ArgumentList '--headless' -PassThru
@@ -60,4 +69,10 @@ try {
 finally {
     if (-not $proc.HasExited) { $proc.Kill() }
     Remove-Item $portFile, $tokenFile -ErrorAction SilentlyContinue
+    if ($null -ne $portBackup) {
+        [IO.File]::WriteAllBytes($portFile, $portBackup)
+    }
+    if ($null -ne $tokenBackup) {
+        [IO.File]::WriteAllBytes($tokenFile, $tokenBackup)
+    }
 }

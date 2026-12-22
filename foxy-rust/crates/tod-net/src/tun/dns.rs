@@ -399,7 +399,16 @@ impl DnsRelay {
         }
         let n = self.queries.fetch_add(1, Ordering::Relaxed) + 1;
         let started = Instant::now();
-        let label = question_label(query);
+        // DNS names are browsing history: never persist them to the log
+        // unless the user explicitly enabled verbose logging. Compute the
+        // label lazily so the common path does not format it at all.
+        let label_for_log = |query: &[u8]| {
+            if tod_core::log::is_verbose() {
+                question_label(query)
+            } else {
+                "<redacted>".to_string()
+            }
+        };
         let result = if let Some(nodata) = Self::aaaa_nodata_response(query) {
             Ok((nodata, "v4-only-nodata".to_string()))
         } else {
@@ -423,17 +432,20 @@ impl DnsRelay {
                 }
                 if n == 1 {
                     // One unconditional line: proof the relay is on the path.
+                    // No query name: it would persist browsing history to
+                    // app.log by default.
                     tod_core::log::info_at(
                         tod_core::log::Layer::Network,
                         format!(
-                            "tun: dns relay is answering through the tunnel (first query: {label})"
+                            "tun: dns relay is answering through the tunnel (first query via {source})"
                         ),
                     );
                 }
                 tod_core::log::debug_at(
                     tod_core::log::Layer::Network,
                     format!(
-                        "dns query={n} name={label} response_bytes={} duration_ms={} via={source}",
+                        "dns query={n} name={} response_bytes={} duration_ms={} via={source}",
+                        label_for_log(query),
                         resp.len(),
                         started.elapsed().as_millis()
                     ),
@@ -445,7 +457,8 @@ impl DnsRelay {
                 tod_core::log::warn_at(
                     tod_core::log::Layer::Network,
                     format!(
-                        "dns query={n} name={label} failed duration_ms={} error={e}",
+                        "dns query={n} name={} failed duration_ms={} error={e}",
+                        label_for_log(query),
                         started.elapsed().as_millis()
                     ),
                 );
@@ -773,11 +786,18 @@ impl DnsRelay {
                 connect_started.elapsed().as_millis()
             ),
         );
+        // DoH answers are tiny: a 64KiB/256KiB window on Android (instead of
+        // desktop-class 4MiB/32MiB) frees mobile RAM without hurting queries.
+        let (stream_window, conn_window) = if cfg!(target_os = "android") {
+            (64 * 1024, 256 * 1024)
+        } else {
+            (4 * 1024 * 1024, 32 * 1024 * 1024)
+        };
         let (sender, connection) = h2::client::Builder::new()
-            .initial_window_size(4 * 1024 * 1024)
+            .initial_window_size(stream_window)
             // Connection window defaults to 64KB shared across streams
             // (see masque.rs); concurrent queries share it here too.
-            .initial_connection_window_size(32 * 1024 * 1024)
+            .initial_connection_window_size(conn_window)
             .max_header_list_size(16 * 1024)
             .handshake(tls)
             .await
@@ -942,7 +962,17 @@ impl DnsRelay {
         let expires = Instant::now() + Duration::from_secs(ttl as u64);
         let mut cache = self.cache.lock();
         if cache.len() >= DNS_MAX_CACHE_ENTRIES {
-            cache.clear();
+            // Evict expired entries first; if still full, drop only the
+            // quarter expiring soonest instead of wiping the whole cache
+            // (which caused a thundering re-lookup herd every 512 entries).
+            let now = Instant::now();
+            cache.retain(|_, (_, exp)| *exp > now);
+            if cache.len() >= DNS_MAX_CACHE_ENTRIES {
+                let mut by_expiry: Vec<Instant> = cache.values().map(|(_, exp)| *exp).collect();
+                by_expiry.sort();
+                let cutoff = by_expiry[DNS_MAX_CACHE_ENTRIES / 4];
+                cache.retain(|_, (_, exp)| *exp > cutoff);
+            }
         }
         cache.insert(key.to_vec(), (resp.to_vec(), expires));
     }

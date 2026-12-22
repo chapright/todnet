@@ -170,7 +170,13 @@ where
     // release_capacity/WINDOW_UPDATE traffic per 8KB chunk adds noticeable
     // overhead at high RTT. Counting still happens in the writer, after
     // successful writes only.
-    let mut buffer = vec![0u8; 64 * 1024];
+    // 16KiB on Android (128KiB->32KiB per flow pair on phones); 64KiB desktop.
+    const COPY_BUF: usize = if cfg!(target_os = "android") {
+        16 * 1024
+    } else {
+        64 * 1024
+    };
+    let mut buffer = vec![0u8; COPY_BUF];
     let mut total: u64 = 0;
     let result = loop {
         match reader.read(&mut buffer).await {
@@ -267,7 +273,12 @@ where
         stats,
         direction: ByteDirection::Up,
     };
-    tokio::io::copy_bidirectional_with_sizes(&mut local, &mut remote, 64 * 1024, 64 * 1024).await
+    const COPY_BUF: usize = if cfg!(target_os = "android") {
+        16 * 1024
+    } else {
+        64 * 1024
+    };
+    tokio::io::copy_bidirectional_with_sizes(&mut local, &mut remote, COPY_BUF, COPY_BUF).await
 }
 
 #[cfg(test)]

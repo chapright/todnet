@@ -16,12 +16,34 @@ const TRAY_KEY = 'todnet.trayHinted';
 const shellParams = new URLSearchParams(location.search);
 if (shellParams.has('native') || !!(window.chrome && window.chrome.webview)) {
   document.body.classList.add('native-shell');
+  // Windows 10 has no rounded-corner window shape; `?rounded=1` is only
+  // appended on builds that support it. Fall back to a 1px hairline border.
+  if (shellParams.get('rounded') !== '1') {
+    document.body.classList.add('no-rounded');
+  }
 }
-// Android WebView: mark from the UA at boot so phone rules (no window
-// chrome, touch targets) apply from first paint, not after the first poll.
-if (/android/i.test(navigator.userAgent || '')) {
+// Android WebView: mark from the UA (or the injected JS bridge) at boot so
+// phone rules (no window chrome, touch targets) apply from first paint.
+if (/android/i.test(navigator.userAgent || '') || !!window.TodnetAndroid) {
   document.body.classList.add('is-android');
 }
+
+// Hide the bottom tab bar while a text field is focused (Android soft
+// keyboard would otherwise push it above the IME with adjustResize).
+document.addEventListener('focusin', (e) => {
+  if (e.target && e.target.matches && e.target.matches('input, textarea, [contenteditable]')) {
+    document.body.classList.add('input-focused');
+  }
+});
+document.addEventListener('focusout', (e) => {
+  const next = e.relatedTarget;
+  if (!next || !next.matches || !next.matches('input, textarea, [contenteditable]')) {
+    document.body.classList.remove('input-focused');
+  }
+});
+
+// Direction-aware disclosure chevron (mirrored in RTL locales like fa).
+const chevron = () => (document.documentElement.dir === 'rtl' ? '‹' : '›');
 
 /* ---------------- safe DOM helpers ---------------- */
 
@@ -75,6 +97,7 @@ function seg(options, value, label, onChange) {
       text,
       onClick: () => {
         if (b.disabled) return;
+        haptic();
         for (const child of wrap.children) child.setAttribute('aria-pressed', String(child === b));
         onChange(val);
       },
@@ -259,9 +282,9 @@ function applyLang(code, { rebuild = false } = {}) {
   const prev = getLocale();
   setLocale(code || 'en');
   try { localStorage.setItem(LANG_KEY, getLocale()); } catch { /* ignore */ }
-  if (state.platform !== 'android') {
-    endpoints.trayNotice(t('common.trayTitle'), t('common.trayText')).catch(() => {});
-  }
+  // No tray notice here: applyLang runs on every boot/language change and
+  // would overwrite the tray tooltip each time. The one-time hint is posted
+  // from the CloseRequested path instead (gated by TRAY_KEY).
   updateTopbar();
   if (rebuild && prev !== getLocale()) {
     mountAllViews();
@@ -419,10 +442,24 @@ window.__todnetHandleBack = () => {
     modalStack[modalStack.length - 1].close();
     return true;
   }
+  // Inline pickers (process picker in Settings) are not modals: close the
+  // visible one instead of backgrounding the app.
+  const picker = document.querySelector('[data-proc-picker]:not([hidden])');
+  if (picker) {
+    picker.hidden = true;
+    return true;
+  }
+  // Any non-home tab goes back to the VPN tab first; only a back press on
+  // the home tab backgrounds the app.
+  if (activeView !== 'vpn') {
+    showView('vpn');
+    return true;
+  }
   return false;
 };
 
 async function doConnect() {
+  haptic();
   // Synchronous busy flag: the CTA only disables itself on the next poll,
   // so a double-click within that window would otherwise post two
   // connects (and stack two TUN dialogs on the admin path).
@@ -457,6 +494,7 @@ async function doConnect() {
 }
 
 async function doDisconnect() {
+  haptic();
   if (disconnectInFlight) return;
   disconnectInFlight = true;
   syncViews();
@@ -481,6 +519,7 @@ async function doCancel() {
 }
 
 async function selectLocation(loc) {
+  haptic();
   const raw = String((loc && loc.countryCode) || '').toUpperCase();
   const isRec = !raw || raw === 'REC';
   const cc = isRec ? '' : raw;
@@ -1006,7 +1045,7 @@ function buildVpnView() {
     if (connected && exitErr) {
       exitPill.hidden = false;
       exitPill.className = 'exit-pill is-error';
-      setText(exitPill, `${t('exit.failed')} · ${t('nav.locations')} ›`);
+      setText(exitPill, `${t('exit.failed')} · ${t('nav.locations')} ${chevron()}`);
       exitPill.onclick = openLocationModal;
     } else if (connected && st.exitIp) {
       exitPill.hidden = false;
@@ -1058,7 +1097,7 @@ function buildVpnView() {
     const cc = (loc && loc.countryCode) ? String(loc.countryCode).toUpperCase() : 'REC';
     setText(locBadge, cc === 'REC' ? 'AUTO' : cc);
     setText(locName, locTitle);
-    setText(locMeta, loc && loc.latencyMs ? `${loc.latencyMs}ms ›` : `${t('loc.change')} ›`);
+    setText(locMeta, loc && loc.latencyMs ? `${loc.latencyMs}ms ${chevron()}` : `${t('loc.change')} ${chevron()}`);
     const proxyBtn = modeSeg.querySelector('[data-value="proxy"]');
     if (proxyBtn) setText(proxyBtn, state.platform === 'android' ? t('mode.proxyAndroid') : t('mode.proxy'));
     segSet(modeSeg, cfg.tunMode ? 'tun' : 'proxy');
@@ -1340,7 +1379,7 @@ function buildSettingsView() {
   const procChips = el('div', { class: 'chips' });
   const procSearch = el('input', { class: 'input', type: 'search', placeholder: t('set.appSearch') });
   const procList = el('div', { style: 'max-height:240px;overflow:auto;margin-top:6px' });
-  const procPicker = el('div', { hidden: true, style: 'margin-top:6px' }, [procSearch, procList]);
+  const procPicker = el('div', { hidden: true, 'data-proc-picker': '', style: 'margin-top:6px' }, [procSearch, procList]);
   let procCache = [];
   const toggleProc = (path) => {
     const cur = [...((state.settings && state.settings.bypassProcesses) || [])];
@@ -1933,7 +1972,23 @@ function wireNativeWindow() {
 
   // Edge resize handles for borderless window.
   const border = 6;
+  // The right-edge zone overlaps the vertical scrollbar of scrollable
+  // panes: a mousedown there must scroll, not start a resize. (True native
+  // WM_NCHITTEST can't help here — the WebView child window eats the hit
+  // test before the top-level subclass proc ever sees it.)
+  const overScrollbar = (e) => {
+    let node = e.target;
+    for (let i = 0; node && i < 8; i++) {
+      if (node.scrollHeight > node.clientHeight + 4) {
+        const rect = node.getBoundingClientRect();
+        if (e.clientX >= rect.right - 16 && e.clientX <= rect.right) return true;
+      }
+      node = node.parentElement;
+    }
+    return false;
+  };
   const edgeAt = (e) => {
+    if (overScrollbar(e)) return '';
     if (state.maximized) return '';
     const l = e.clientX < border, r = e.clientX >= innerWidth - border;
     const tp = e.clientY < border, b = e.clientY >= innerHeight - border;

@@ -42,19 +42,39 @@ const WINTUN_DLL: &[u8] = include_bytes!("../../assets/wintun_amd64.dll");
 #[cfg(target_os = "windows")]
 fn wintun_sha256_matches(path: &std::path::Path) -> bool {
     use sha2::{Digest, Sha256};
-
+    // Hash the embedded DLL once per process instead of on every connect.
+    static EMBEDDED_DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    let expected = EMBEDDED_DIGEST.get_or_init(|| Sha256::digest(WINTUN_DLL).into());
     let Ok(existing) = std::fs::read(path) else {
         return false;
     };
-    Sha256::digest(&existing) == Sha256::digest(WINTUN_DLL)
+    Sha256::digest(&existing).as_slice() == expected.as_slice()
+}
+
+#[cfg(target_os = "windows")]
+fn program_data_wintun_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("PROGRAMDATA")?;
+    Some(
+        std::path::PathBuf::from(base)
+            .join("Todnet")
+            .join("wintun.dll"),
+    )
 }
 
 #[cfg(target_os = "windows")]
 fn ensure_wintun_dll() -> Result<std::path::PathBuf, String> {
-    // Verify the unpacked DLL against the embedded SHA-256 digest rather than
-    // trusting byte length alone, so a swapped/tampered file in a user-writable
-    // directory is replaced before loading (or fails closed if locked).
-    let path = tod_core::appdir::path("wintun.dll");
+    // Stage the DLL under %ProgramData%\Todnet (admin-owned ACLs: standard
+    // users can read/execute but not replace) instead of the user-writable
+    // profile dir, closing the verify->load TOCTOU window for unprivileged
+    // tampering. Fall back to the profile dir when ProgramData is not
+    // writable (non-elevated runs); the SHA-256 check below still applies.
+    let path = program_data_wintun_path()
+        .filter(|candidate| {
+            candidate
+                .parent()
+                .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+        })
+        .unwrap_or_else(|| tod_core::appdir::path("wintun.dll"));
     if wintun_sha256_matches(&path) {
         return Ok(path);
     }
@@ -105,6 +125,10 @@ pub struct TunHandle {
     shutdown: tokio::sync::watch::Sender<bool>,
     #[cfg(target_os = "windows")]
     routes: Arc<parking_lot::Mutex<Vec<netcfg::Route>>>,
+    /// Per-flow bypass pins; the network-change watcher refreshes their
+    /// cached gateway/routes when the physical network changes.
+    #[cfg(target_os = "windows")]
+    dest_pins: Arc<DestPins>,
     #[cfg(target_os = "windows")]
     if_index: u32,
     /// Default routes on other adapters, removed while the kill switch is
@@ -158,6 +182,66 @@ impl TunHandle {
         {
             false
         }
+    }
+
+    /// The physical network changed (new gateway/interface): re-pin every
+    /// non-default route (edge /32s, LOCAL_PREFIXES, bypass hosts, rotation
+    /// pins) through the new gateway and refresh per-flow bypass pins.
+    /// Called from the OS network-change watcher.
+    #[cfg(target_os = "windows")]
+    pub fn refresh_physical_routes(&self) {
+        let Ok((gw, gw_idx)) = netcfg::physical_gateway(netcfg::ADAPTER_NAME) else {
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Network,
+                "tun: network changed but no physical gateway found to re-pin routes",
+            );
+            return;
+        };
+        self.dest_pins.refresh_gateway(gw, gw_idx);
+        let mut routes = self.routes.lock();
+        let old = std::mem::take(&mut *routes);
+        for route in old {
+            if route.dest == "0.0.0.0"
+                || (route.gateway == gw.to_string() && route.if_index == gw_idx)
+            {
+                routes.push(route);
+                continue;
+            }
+            let repin = route
+                .dest
+                .parse::<std::net::Ipv4Addr>()
+                .ok()
+                .zip(netcfg::prefix_len_of(&route.mask));
+            route.remove();
+            match repin {
+                Some((dest, len)) => match netcfg::add_ip_forward(dest, len, gw, gw_idx, 1) {
+                    Ok(()) => routes.push(netcfg::Route {
+                        dest: route.dest.clone(),
+                        mask: route.mask.clone(),
+                        gateway: gw.to_string(),
+                        if_index: gw_idx,
+                    }),
+                    Err(e) => tod_core::log::warn_at(
+                        tod_core::log::Layer::Network,
+                        format!(
+                            "tun: could not re-pin {} after network change: {e}",
+                            route.dest
+                        ),
+                    ),
+                },
+                None => tod_core::log::warn_at(
+                    tod_core::log::Layer::Network,
+                    format!(
+                        "tun: dropping unparsable pinned route {} after network change",
+                        route.dest
+                    ),
+                ),
+            }
+        }
+        tod_core::log::info_at(
+            tod_core::log::Layer::Network,
+            format!("tun: physical network changed; routes re-pinned via {gw} (if {gw_idx})"),
+        );
     }
 
     pub fn name(&self) -> &str {
@@ -300,6 +384,7 @@ impl TunHandle {
                 r.remove();
             }
             netcfg::remove_ipv6_sinkhole();
+            netcfg::remove_nrpt_rule();
             netcfg::flush_dns();
             tod_core::log::info_at(tod_core::log::Layer::DataLink, "tun: adapter removed");
         }
@@ -324,23 +409,46 @@ impl Drop for TunHandle {
                 task.abort();
             }
             let suppressed = std::mem::take(&mut *self.suppressed_routes.lock());
-            for route in suppressed.iter().rev() {
-                route.restore();
-            }
-            if !suppressed.is_empty() {
-                netcfg::clear_suppressed_routes_file();
-            }
             let routes = std::mem::take(&mut *self.routes.lock());
-            if !routes.is_empty() || self.ipv6_sinkhole {
+            let sinkhole = self.ipv6_sinkhole;
+            if suppressed.is_empty() && routes.is_empty() && !sinkhole {
+                return;
+            }
+            // Teardown spawns route/netsh subprocesses (tens-hundreds of ms
+            // each with AV scanning). Running them inline here stalls
+            // whatever thread happens to drop this handle — potentially a
+            // Tokio worker. Move the owned route records to a cleanup
+            // thread; fall back to inline if the spawn itself fails.
+            fn cleanup_tun_fallback(
+                suppressed: Vec<netcfg::DefaultRoute>,
+                routes: Vec<netcfg::Route>,
+            ) {
+                for route in suppressed.iter().rev() {
+                    route.restore();
+                }
+                if !suppressed.is_empty() {
+                    netcfg::clear_suppressed_routes_file();
+                }
                 for route in routes.iter().rev() {
                     route.remove();
                 }
                 netcfg::remove_ipv6_sinkhole();
+                netcfg::remove_nrpt_rule();
                 netcfg::flush_dns();
                 tod_core::log::warn_at(
                     tod_core::log::Layer::DataLink,
                     "tun: adapter handle dropped without close; routes removed as a fallback",
                 );
+            }
+            let suppressed_spawn = suppressed.clone();
+            let routes_spawn = routes.clone();
+            if std::thread::Builder::new()
+                .name("todnet-tun-cleanup".to_string())
+                .spawn(move || cleanup_tun_fallback(suppressed_spawn, routes_spawn))
+                .is_err()
+            {
+                // Thread spawn failed: run inline rather than leaking routes.
+                cleanup_tun_fallback(suppressed, routes);
             }
         }
     }
@@ -472,6 +580,8 @@ pub async fn start_tun(
     // a protected connection. Refuse the connect rather than warn.
     if kill_switch && !resolver.contains(&want) {
         netcfg::unblock_ipv6();
+        netcfg::remove_ipv6_sinkhole();
+        netcfg::remove_nrpt_rule();
         for r in routes.lock().iter().rev() {
             r.remove();
         }
@@ -490,6 +600,7 @@ pub async fn start_tun(
     if kill_switch && !ipv6_sinkhole {
         netcfg::unblock_ipv6();
         netcfg::remove_ipv6_sinkhole();
+        netcfg::remove_nrpt_rule();
         for r in routes.lock().iter().rev() {
             r.remove();
         }
@@ -533,6 +644,7 @@ pub async fn start_tun(
     // Keep a writer handle in the TunHandle so the adapter survives the
     // forwarder stopping (kill switch). Order matters: raw is moved below.
     let adapter_keepalive = raw.writer();
+    let dest_pins = Arc::new(DestPins::new());
     let forwarder = forward_loop(
         stack,
         dialer,
@@ -542,6 +654,7 @@ pub async fn start_tun(
         shutdown_rx,
         drain.clone(),
         closing.clone(),
+        dest_pins.clone(),
     );
     let task = tokio::spawn(forwarder);
 
@@ -570,6 +683,7 @@ pub async fn start_tun(
         task: Some(task),
         shutdown: shutdown_tx,
         routes,
+        dest_pins,
         if_index,
         suppressed_routes: parking_lot::Mutex::new(Vec::new()),
         adapter_keepalive,
@@ -656,7 +770,7 @@ async fn configure_network(
     }
 
     netcfg::set_address(
-        netcfg::ADAPTER_NAME,
+        if_index,
         netcfg::IPV4_ADDRESS,
         netcfg::IPV4_MASK,
         netcfg::MTU,
@@ -715,7 +829,7 @@ async fn configure_network(
         }
     }
 
-    let sinkhole = match netcfg::add_ipv6_sinkhole() {
+    let sinkhole = match netcfg::add_ipv6_sinkhole(if_index) {
         Ok(()) => {
             tod_core::log::info_at(
                 tod_core::log::Layer::Network,
@@ -731,6 +845,19 @@ async fn configure_network(
             false
         }
     };
+    // NRPT catch-all so Windows SMHNR cannot race DNS queries out physical
+    // adapters. Best-effort: a failure warns (the adapter resolver is still
+    // set), and `recover_block_rules` removes leftovers at next launch.
+    match netcfg::add_nrpt_rule() {
+        Ok(()) => tod_core::log::info_at(
+            tod_core::log::Layer::Network,
+            "tun: NRPT DNS rule installed (all queries via the tunnel resolver)",
+        ),
+        Err(e) => tod_core::log::warn_at(
+            tod_core::log::Layer::Network,
+            format!("tun: could not install the NRPT DNS rule (SMHNR may leak queries): {e}"),
+        ),
+    }
     Ok(sinkhole)
 }
 
@@ -808,6 +935,41 @@ pub async fn start_tun(
 #[cfg(target_os = "android")]
 pub fn provide_tun_fd(fd: i32) {
     android::provide_tun_fd(fd);
+}
+
+/// Engine hook notified when the Android packet pump dies on its own
+/// (reader EOF/error): without it the engine keeps reporting Connected
+/// while every packet is blackholed.
+#[cfg(target_os = "android")]
+static TUNNEL_LOST_HOOK: std::sync::OnceLock<
+    std::sync::Mutex<Option<std::sync::Weak<crate::engine::Engine>>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn set_tunnel_lost_hook(engine: std::sync::Weak<crate::engine::Engine>) {
+    let slot = TUNNEL_LOST_HOOK.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(engine);
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn notify_tunnel_lost(reason: &str) {
+    let hook = TUNNEL_LOST_HOOK.get();
+    let engine = hook
+        .and_then(|slot| slot.lock().ok())
+        .and_then(|guard| guard.as_ref().and_then(|weak| weak.upgrade()));
+    if let Some(engine) = engine {
+        let reason = reason.to_string();
+        tokio::spawn(async move {
+            engine.tunnel_lost(&reason).await;
+        });
+    } else {
+        tod_core::log::warn_at(
+            tod_core::log::Layer::Network,
+            format!("tun(android): pump died ({reason}) but no engine hook is registered"),
+        );
+    }
 }
 
 /// Android JNI entry: register the re-establish callback used when a
@@ -989,6 +1151,30 @@ impl DestPins {
         }
     }
 
+    /// Adopt a new physical gateway (network changed): update the cache and
+    /// re-pin every active bypass route through it.
+    fn refresh_gateway(&self, gw: std::net::Ipv4Addr, gw_idx: u32) {
+        *self.gateway.lock() = Some((gw, gw_idx));
+        let old: std::collections::HashMap<std::net::Ipv4Addr, (usize, netcfg::Route)> =
+            std::mem::take(&mut *self.routes.lock());
+        if old.is_empty() {
+            return;
+        }
+        let mut routes = self.routes.lock();
+        for (ip, (count, route)) in old {
+            route.remove();
+            match netcfg::add_host_route(ip, gw, gw_idx) {
+                Ok(new_route) => {
+                    routes.insert(ip, (count, new_route));
+                }
+                Err(e) => tod_core::log::warn_at(
+                    tod_core::log::Layer::Network,
+                    format!("tun: could not re-pin bypass {ip} after network change: {e}"),
+                ),
+            }
+        }
+    }
+
     fn gateway(&self) -> Option<(std::net::Ipv4Addr, u32)> {
         let mut cached = self.gateway.lock();
         if cached.is_none() {
@@ -1000,17 +1186,41 @@ impl DestPins {
     }
 
     fn acquire(self: &Arc<Self>, ip: std::net::Ipv4Addr) -> Option<PinGuard> {
-        let mut routes = self.routes.lock();
-        if let Some((count, _)) = routes.get_mut(&ip) {
-            *count += 1;
-            return Some(PinGuard {
-                pins: self.clone(),
-                ip,
-            });
+        {
+            let mut routes = self.routes.lock();
+            if let Some((count, _)) = routes.get_mut(&ip) {
+                *count += 1;
+                return Some(PinGuard {
+                    pins: self.clone(),
+                    ip,
+                });
+            }
         }
+        // Add the route WITHOUT holding the pins mutex: route.exe takes
+        // 50-150ms under AV scanning, and holding the lock stalled every
+        // concurrent bypassed flow behind it. A racing flow may insert the
+        // same pin first; then our duplicate route is removed again (outside
+        // the lock) and the existing pin's refcount is bumped instead.
         let (gw, gw_idx) = self.gateway()?;
-        let route = netcfg::add_host_route(ip, gw, gw_idx).ok()?;
-        routes.insert(ip, (1, route));
+        let mut route = Some(netcfg::add_host_route(ip, gw, gw_idx).ok()?);
+        let duplicate = {
+            let mut routes = self.routes.lock();
+            match routes.get_mut(&ip) {
+                Some((count, _)) => {
+                    *count += 1;
+                    true
+                }
+                None => {
+                    routes.insert(ip, (1, route.take().unwrap()));
+                    false
+                }
+            }
+        };
+        if duplicate {
+            if let Some(route) = route {
+                route.remove();
+            }
+        }
         Some(PinGuard {
             pins: self.clone(),
             ip,
@@ -1060,12 +1270,12 @@ async fn forward_loop(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     drain: Arc<std::sync::atomic::AtomicBool>,
     closing: Arc<std::sync::atomic::AtomicBool>,
+    pins: Arc<DestPins>,
 ) {
     // Every flow and the resolver warm-up belong to this task's lifetime.
     // A JoinSet makes disconnect cancellation explicit: dropping the set
     // aborts the children instead of leaving resolver tunnels behind.
     let mut children = tokio::task::JoinSet::new();
-    let pins = Arc::new(DestPins::new());
     let warm_dns = dns.clone();
     children.spawn(async move { warm_dns.warm().await });
 
@@ -1437,6 +1647,11 @@ async fn handle_udp(
         format!("flow={flow_id} refusing unsupported UDP flow {client} -> {dest}"),
     );
     let mut buf = [0u8; 2048];
+    // Rate-limit refusals: heavy QUIC/WebRTC/P2P traffic would otherwise emit
+    // an ICMP packet (and contend on the raw writer lock) per datagram for
+    // the flow's whole lifetime. One refusal per 200ms per flow is plenty —
+    // the first one already fails the client's socket.
+    let mut last_refusal: Option<std::time::Instant> = None;
     loop {
         let n = match udp.read(&mut buf).await {
             Ok(n) => n,
@@ -1445,6 +1660,10 @@ async fn handle_udp(
         if n == 0 {
             return;
         }
+        if last_refusal.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(200)) {
+            continue;
+        }
+        last_refusal = Some(std::time::Instant::now());
         if let (Some(server), Some(client_ip)) = (ip_v4(dest.ip()), ip_v4(client.ip())) {
             let packet = icmp::port_unreachable(server, client_ip, client.port(), dest.port());
             raw.emit(&packet);

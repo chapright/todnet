@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Todnet</string>
+    <string name="notif_channel_name">VPN status</string>
+    <string name="notif_title">Todnet connected</string>
+    <string name="notif_text_protected">Protected</string>
+    <string name="notif_text_connecting">Connecting…</string>
+    <string name="vpn_denied">VPN permission denied — system-wide tunnel unavailable. You can grant it any time from system Settings > VPN.</string>
 </resources>

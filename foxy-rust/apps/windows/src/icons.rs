@@ -45,3 +45,24 @@ pub fn tray_icon(ico: &[u8], size: u32) -> tray_icon::Icon {
     tray_icon::Icon::from_rgba(rgba, w, h)
         .unwrap_or_else(|_| tray_icon::Icon::from_rgba(vec![0, 0, 0, 255], 1, 1).unwrap())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_rgba, APP_ICON, TRAY_OFF_ICON};
+
+    #[test]
+    fn embedded_icons_decode_at_requested_size() {
+        let (rgba, w, h) = decode_rgba(APP_ICON, 32).expect("app icon decodes");
+        assert_eq!((w, h), (32, 32));
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+        let (rgba, w, h) = decode_rgba(TRAY_OFF_ICON, 16).expect("tray icon decodes");
+        assert_eq!((w, h), (16, 16));
+        assert_eq!(rgba.len(), 16 * 16 * 4);
+    }
+
+    #[test]
+    fn garbage_input_is_none_not_panic() {
+        assert!(decode_rgba(b"not an icon", 32).is_none());
+        assert!(decode_rgba(&[], 32).is_none());
+    }
+}

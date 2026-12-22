@@ -21,6 +21,4 @@ tokio.workspace = true
 anyhow.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
-android-activity = { version = "0.6", features = ["native-activity"] }
 jni = "0.21"
-log = "0.4"

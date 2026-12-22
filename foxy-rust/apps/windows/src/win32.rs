@@ -97,6 +97,11 @@ enum NativeWindowEvent {
     /// between creation and the first paint.
     Show,
     Reveal,
+    /// A tray menu item was selected (forwarded by muda's event handler).
+    TrayMenu(muda::MenuId),
+    /// Generic wake-up posted by tray/icon handlers and watchers so the
+    /// loop syncs tray state without a fast polling tick.
+    TrayWake,
 }
 
 /// Tear the tunnel down, drop the port file and end the process.
@@ -104,6 +109,17 @@ enum NativeWindowEvent {
 /// `tao::EventLoop::run` never returns (it calls `process::exit` on
 /// `ControlFlow::Exit`), so shutdown has to happen here, on the app's
 /// runtime, before the loop is torn down.
+/// Wake the event loop as soon as QUIT_READY flips so shutdown stays prompt
+/// under ControlFlow::Wait (request_quit sets it asynchronously).
+fn wake_on_quit(proxy: tao::event_loop::EventLoopProxy<NativeWindowEvent>) {
+    std::thread::spawn(move || {
+        while !QUIT_READY.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = proxy.send_event(NativeWindowEvent::TrayWake);
+    });
+}
+
 pub fn request_quit(engine: &Arc<Engine>, rt: &tokio::runtime::Handle, own_addr: &str) {
     if QUIT_REQUESTED.swap(true, Ordering::SeqCst) {
         return;
@@ -133,6 +149,16 @@ pub fn request_quit(engine: &Arc<Engine>, rt: &tokio::runtime::Handle, own_addr:
         tod_core::log::info_at(tod_core::log::Layer::Platform, "Todnet exiting");
         QUIT_READY.store(true, Ordering::SeqCst);
     });
+}
+
+/// Give the process an explicit AppUserModelID so taskbar grouping, jump
+/// lists and notifications attribute to Todnet instead of the host exe.
+pub fn set_app_user_model_id() {
+    use windows::core::w;
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(w!("Todnet.Todnet.1"));
+    }
 }
 
 pub fn enable_dpi_awareness() {
@@ -231,6 +257,13 @@ pub async fn focus_existing_instance() -> bool {
     let token = std::fs::read_to_string(tod_core::appdir::path(tod_api::server::API_TOKEN_FILE))
         .unwrap_or_default();
     let token = token.trim().to_string();
+    // Ask Windows to let this process raise the existing instance's window:
+    // without it, foreground restrictions can leave the shown window behind
+    // the current one when the second copy is launched from Explorer.
+    unsafe {
+        let _ =
+            windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(std::process::id());
+    }
     let mut request = client.post(format!("http://{addr}/api/show"));
     if !token.is_empty() {
         request = request.header(tod_api::server::API_TOKEN_HEADER, token.clone());
@@ -336,9 +369,10 @@ pub fn relaunch_elevated(args: &str) -> Result<(), String> {
 /// Detect a missing runtime before building the WebView so the user gets a
 /// clear message instead of an app window that never appears.
 pub fn webview2_available() -> bool {
-    use windows::core::w;
+    use windows::core::{w, PCWSTR};
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_READ,
     };
     const KEY: windows::core::PCWSTR =
         w!("Software\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}");
@@ -353,10 +387,36 @@ pub fn webview2_available() -> bool {
         (HKEY_CURRENT_USER, KEY_WOW64),
     ] {
         let mut handle = HKEY::default();
-        if unsafe { RegOpenKeyExW(root, key, None, KEY_READ, &mut handle) }.is_ok() {
-            unsafe {
-                let _ = RegCloseKey(handle);
-            }
+        if unsafe { RegOpenKeyExW(root, key, None, KEY_READ, &mut handle) }.is_err() {
+            continue;
+        }
+        // Key existence alone is not enough: a stub/partial install can leave
+        // the key with an empty or placeholder `pv` version value.
+        let pv_name: Vec<u16> = "pv".encode_utf16().chain(std::iter::once(0)).collect();
+        let mut data = [0u8; 128];
+        let mut len = data.len() as u32;
+        let r = unsafe {
+            RegQueryValueExW(
+                handle,
+                PCWSTR(pv_name.as_ptr()),
+                None,
+                None,
+                Some(data.as_mut_ptr()),
+                Some(&mut len as *mut _),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(handle);
+        }
+        if r.is_err() {
+            continue;
+        }
+        let alloc = (len.min(data.len() as u32) as usize) / 2;
+        let version = String::from_utf16_lossy(unsafe {
+            std::slice::from_raw_parts(data.as_ptr() as *const u16, alloc)
+        });
+        let version = version.trim_end_matches('\0').trim();
+        if !version.is_empty() && version != "0.0.0.0" {
             return true;
         }
     }
@@ -366,8 +426,14 @@ pub fn webview2_available() -> bool {
 pub fn message_box(text: &str, title: &str) {
     use std::os::windows::ffi::OsStrExt;
     unsafe {
-        let t: Vec<u16> = std::ffi::OsStr::new(text).encode_wide().collect();
-        let ti: Vec<u16> = std::ffi::OsStr::new(title).encode_wide().collect();
+        let t: Vec<u16> = std::ffi::OsStr::new(text)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ti: Vec<u16> = std::ffi::OsStr::new(title)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
             None,
             windows::core::PCWSTR(t.as_ptr()),
@@ -647,9 +713,16 @@ pub fn supports_rounded_corners() -> bool {
     let text = String::from_utf16_lossy(unsafe {
         std::slice::from_raw_parts(data.as_ptr() as *const u16, alloc)
     });
-    text.trim()
+    parse_build_number(&text)
+}
+
+/// `REG_SZ` values are NUL-terminated; strip trailing NULs (and surrounding
+/// whitespace) before parsing, or `.parse()` always fails on real values.
+fn parse_build_number(text: &str) -> bool {
+    text.trim_end_matches('\0')
+        .trim()
         .parse::<u32>()
-        .map_or(true, |build| build >= 22000)
+        .is_ok_and(|build| build >= 22000)
 }
 
 /// Apply the Windows 11 rounded window shape. A no-op when Windows cannot.
@@ -741,6 +814,78 @@ fn execute_window_command(
     })
 }
 
+/// Persisted window geometry (physical pixels) from the previous run.
+fn load_window_geometry() -> Option<(i32, i32, u32, u32)> {
+    let path = tod_core::appdir::path("window-geometry.json");
+    let data = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&data).ok()?;
+    let x = value.get("x")?.as_i64()? as i32;
+    let y = value.get("y")?.as_i64()? as i32;
+    let w = value.get("w")?.as_u64()? as u32;
+    let h = value.get("h")?.as_u64()? as u32;
+    if w < 480 || h < 360 || w > 16384 || h > 16384 {
+        return None;
+    }
+    // Discard the position when its center is no longer on any monitor
+    // (e.g. the display it was on got unplugged); the size still applies
+    // via the caller's fallback positioning when we return None here only
+    // for wildly off-screen centers.
+    let center = windows::Win32::Foundation::POINT {
+        x: x + (w as i32) / 2,
+        y: y + (h as i32) / 2,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    unsafe {
+        let monitor = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool()
+            && (center.x < info.rcWork.left
+                || center.x >= info.rcWork.right
+                || center.y < info.rcWork.top
+                || center.y >= info.rcWork.bottom)
+        {
+            return None;
+        }
+    }
+    Some((x, y, w, h))
+}
+
+/// Throttled geometry save for drag-resize/drag-move event streams.
+fn persist_throttled(window: &tao::window::Window, last: &mut std::time::Instant) {
+    if last.elapsed() > std::time::Duration::from_millis(500) {
+        *last = std::time::Instant::now();
+        persist_window_geometry(window);
+    }
+}
+
+/// Write the current normal (non-maximized) geometry for the next launch.
+fn persist_window_geometry(window: &tao::window::Window) {
+    let maximized = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::IsZoomed(windows::Win32::Foundation::HWND(
+            window.hwnd() as *mut _,
+        ))
+        .as_bool()
+    };
+    if maximized {
+        return;
+    }
+    let Ok(pos) = window.outer_position() else {
+        return;
+    };
+    let size = window.inner_size();
+    let data = serde_json::json!({
+        "x": pos.x, "y": pos.y, "w": size.width, "h": size.height
+    });
+    if let Ok(bytes) = serde_json::to_vec(&data) {
+        let _ = tod_core::atomic::write(&tod_core::appdir::path("window-geometry.json"), &bytes);
+    }
+}
+
 pub fn run_window(
     url: &str,
     settings: &Store,
@@ -778,7 +923,7 @@ pub fn run_window(
         .to_string();
     let event_loop = EventLoopBuilder::<NativeWindowEvent>::with_user_event().build();
     let window_proxy = event_loop.create_proxy();
-    let window = WindowBuilder::new()
+    let mut window_builder = WindowBuilder::new()
         .with_title("Todnet")
         .with_inner_size(tao::dpi::LogicalSize::new(1000.0, 720.0))
         // The frame is gone: the interface draws its own title bar (and the
@@ -789,15 +934,21 @@ pub fn run_window(
         // Never show the bare window: it is uncovered once the page has
         // painted (`Reveal`), or by one of its fallbacks. `start_hidden`
         // (tray start / start minimized) keeps it hidden until asked for.
-        .with_visible(false)
-        .build(&event_loop)
-        .map_err(|e| {
-            tod_core::log::error_at(
-                tod_core::log::Layer::Platform,
-                format!("could not create the native application window: {e}"),
-            );
-            e
-        })?;
+        .with_visible(false);
+    // Restore the previous window geometry (physical pixels), position only
+    // when its center still lands on a connected monitor.
+    if let Some((x, y, w, h)) = load_window_geometry() {
+        window_builder = window_builder
+            .with_position(tao::dpi::PhysicalPosition::new(x, y))
+            .with_inner_size(tao::dpi::PhysicalSize::new(w, h));
+    }
+    let window = window_builder.build(&event_loop).map_err(|e| {
+        tod_core::log::error_at(
+            tod_core::log::Layer::Platform,
+            format!("could not create the native application window: {e}"),
+        );
+        e
+    })?;
     apply_rounded_corners(HWND(window.hwnd() as *mut _));
 
     // Icons: window (title bar / Alt-Tab small), taskbar (big) and the
@@ -810,9 +961,6 @@ pub fn run_window(
     }
 
     let hwnd = window.hwnd();
-    // Captured by value in the `on_show` hook instead of reconstructing an
-    // AppState from a raw pointer. The hook outlives this borrow safely.
-    let _window_handle = Arc::new(std::sync::Mutex::new(Some(hwnd as usize)));
     if let Ok(mut slot) = SUBCLASS_ENGINE.lock() {
         *slot = Some(engine.clone());
     }
@@ -844,10 +992,10 @@ pub fn run_window(
     // the interface's own background (`--bg` in tokens.css), so the window
     // never flashes white in dark mode or black in light mode.
     let backdrop: wry::RGBA = match settings.get().theme.as_str() {
-        "light" => (0xFB, 0xF7, 0xF4, 0xFF),
-        "dark" => (0x0E, 0x0C, 0x0B, 0xFF),
-        _ if system_uses_dark_theme() => (0x0E, 0x0C, 0x0B, 0xFF),
-        _ => (0xFB, 0xF7, 0xF4, 0xFF),
+        "light" => (0xF6, 0xF6, 0xF8, 0xFF),
+        "dark" => (0x0E, 0x0E, 0x11, 0xFF),
+        _ if system_uses_dark_theme() => (0x0E, 0x0E, 0x11, 0xFF),
+        _ => (0xF6, 0xF6, 0xF8, 0xFF),
     };
     // The page is the authority on when it is worth showing, but a script
     // error must not leave the window invisible: a finished page load is the
@@ -872,7 +1020,54 @@ pub fn run_window(
         })?;
 
     // Tray: polled from the event loop, no user-event channel needed.
-    let mut tray = crate::tray::create_tray(engine, url)?;
+    // Held in an Option so the quit path can drop it explicitly before
+    // ControlFlow::Exit (tao exits via process::exit, which would otherwise
+    // skip TrayIcon::drop and leave a ghost tray icon behind).
+    let mut tray = Some(crate::tray::create_tray(engine, url)?);
+
+    // Event-driven tray wakeups: muda/tray-icon handlers forward into the
+    // event loop instead of the loop polling their channels at 150ms. The
+    // loop keeps a 1s backstop tick for tray-notice/state sync (see below).
+    {
+        let proxy = window_proxy.clone();
+        muda::MenuEvent::set_event_handler(Some(move |ev: muda::MenuEvent| {
+            let _ = proxy.send_event(NativeWindowEvent::TrayMenu(ev.id.clone()));
+        }));
+        let proxy = window_proxy.clone();
+        tray_icon::TrayIconEvent::set_event_handler(Some(move |ev| {
+            if crate::tray::is_show_click(&ev) {
+                let _ = proxy.send_event(NativeWindowEvent::Show);
+            } else {
+                let _ = proxy.send_event(NativeWindowEvent::TrayWake);
+            }
+        }));
+    }
+    // Engine-state watcher: posts TrayWake when (state, blocked) changes so
+    // the tray icon/tooltip sync promptly without any loop polling. This
+    // thread polls a cheap status snapshot at 500ms; the UI thread itself
+    // sleeps in ControlFlow::Wait between events.
+    {
+        let proxy = window_proxy.clone();
+        let engine_watcher = engine.clone();
+        std::thread::Builder::new()
+            .name("todnet-traywatch".to_string())
+            .spawn(move || {
+                let mut last: Option<(tod_core::ConnState, bool)> = None;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    if QUIT_READY.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let status = engine_watcher.status();
+                    let current = (status.state, status.blocked);
+                    if last.is_some_and(|prev| prev != current) {
+                        let _ = proxy.send_event(NativeWindowEvent::TrayWake);
+                    }
+                    last = Some(current);
+                }
+            })
+            .ok();
+    }
 
     tod_core::log::info_at(
         tod_core::log::Layer::Platform,
@@ -923,8 +1118,19 @@ pub fn run_window(
             let engine = engine.clone();
             let rt = rt.clone();
             let own_addr = own_addr.clone();
-            move || request_quit(&engine, &rt, &own_addr)
+            let proxy = window_proxy.clone();
+            move || {
+                request_quit(&engine, &rt, &own_addr);
+                wake_on_quit(proxy.clone());
+            }
         }));
+        // Tray notices wake the loop immediately (consumed pre-match).
+        {
+            let proxy = window_proxy.clone();
+            *hooks.on_tray_notice.lock() = Some(Box::new(move || {
+                let _ = proxy.send_event(NativeWindowEvent::TrayWake);
+            }));
+        }
         *hooks.on_elevate.lock() = Some(Box::new({
             let engine = engine.clone();
             let rt = rt.clone();
@@ -960,23 +1166,27 @@ pub fn run_window(
     }
     let engine = engine.clone();
     let state_arc = state.clone();
+    // Throttle geometry writes during drags (Moved/Resized fire continuously).
+    let mut last_geo_save = std::time::Instant::now() - std::time::Duration::from_secs(1);
     event_loop.run(move |event, _, control_flow| {
-        // Wake periodically so tray clicks (delivered on muda's own
-        // channel) and `/api/quit` are noticed even without window events.
-        *control_flow = ControlFlow::WaitUntil(
-            std::time::Instant::now() + std::time::Duration::from_millis(150),
-        );
+        // Event-driven: tray/menu/quit/notice/status events all post to the
+        // proxy (see handler registration above); the loop sleeps until one
+        // arrives. (Was a 150ms poll waking the UI thread ~7x/sec.)
+        *control_flow = ControlFlow::Wait;
         if QUIT_READY.load(Ordering::SeqCst) {
+            // Drop the tray icon explicitly: tao's Exit path calls
+            // process::exit, skipping destructors (ghost tray icon).
+            tray = None;
             *control_flow = ControlFlow::Exit;
             return;
         }
         // Poll the tray every turn (menu + icon clicks).
         // The web UI posts notices through /api/tray-notice; consume them on
         // the tray-owning thread instead of leaving them as dead state.
-        {
+        if let Some(tray_ref) = tray.as_ref() {
             let notice = state_arc.tray_notice.lock().clone();
             if !notice.0.is_empty() {
-                crate::tray::notify(&tray, &notice.0, &notice.1);
+                crate::tray::notify(tray_ref, &notice.0, &notice.1);
                 *state_arc.tray_notice.lock() = (String::new(), String::new());
             }
         }
@@ -992,13 +1202,29 @@ pub fn run_window(
                 let _ = SetForegroundWindow(h);
             }
         };
-        if crate::tray::poll_events(&mut tray, &engine, &state_arc, &rt, &show) {
+        if tray
+            .as_mut()
+            .is_some_and(|t| crate::tray::poll_events(t, &engine, &state_arc, &rt, &show))
+        {
             request_quit(&engine, &rt, &own_addr);
+            wake_on_quit(window_proxy.clone());
             return;
         }
         match event {
             Event::UserEvent(NativeWindowEvent::Show) => {
                 show();
+            }
+            Event::UserEvent(NativeWindowEvent::TrayMenu(id)) => {
+                let quit = tray.as_ref().is_some_and(|t| {
+                    crate::tray::handle_menu_event(t, &engine, &state_arc, &rt, &show, &id)
+                });
+                if quit {
+                    request_quit(&engine, &rt, &own_addr);
+                    wake_on_quit(window_proxy.clone());
+                }
+            }
+            Event::UserEvent(NativeWindowEvent::TrayWake) => {
+                // State sync already ran above via poll_events.
             }
             Event::UserEvent(NativeWindowEvent::Command { request, reply }) => {
                 let modal = request.action.is_modal();
@@ -1036,12 +1262,15 @@ pub fn run_window(
                     tod_core::log::Layer::Platform,
                     "native close request received; hiding the window to the tray",
                 );
+                persist_window_geometry(&window);
                 window.set_visible(false);
-                crate::tray::notify(
-                    &tray,
-                    "Todnet is still running",
-                    "Your tunnel stays on. Use the notification area icon to reopen or quit.",
-                );
+                if let Some(tray_ref) = tray.as_ref() {
+                    crate::tray::notify(
+                        tray_ref,
+                        "Todnet is still running",
+                        "Your tunnel stays on. Use the notification area icon to reopen or quit.",
+                    );
+                }
             }
             Event::WindowEvent {
                 window_id,
@@ -1056,13 +1285,22 @@ pub fn run_window(
                 state_arc
                     .window_maximized
                     .store(maximized, std::sync::atomic::Ordering::Relaxed);
+                if !maximized {
+                    persist_throttled(&window, &mut last_geo_save);
+                }
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Moved(_),
+                ..
+            } if window_id == window.id() => {
+                persist_throttled(&window, &mut last_geo_save);
             }
             _ => {}
         }
     });
 }
 
-#[allow(dead_code)]
 pub fn system_uses_dark_theme() -> bool {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::*;
@@ -1106,4 +1344,18 @@ pub fn system_uses_dark_theme() -> bool {
         return false;
     }
     u32::from_le_bytes(data) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_build_number;
+
+    #[test]
+    fn parse_build_number_handles_reg_sz_nul() {
+        assert!(parse_build_number("22621\0"));
+        assert!(parse_build_number(" 22000 \0"));
+        assert!(!parse_build_number("19045\0"));
+        assert!(!parse_build_number(""));
+        assert!(!parse_build_number("not-a-number\0"));
+    }
 }
