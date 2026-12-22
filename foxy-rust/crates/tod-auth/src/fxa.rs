@@ -340,6 +340,28 @@ async fn fxa_login_attempt(
     Ok(response)
 }
 
+/// SEC-W-13: validate Hawk header construction up front. The retry
+/// closures below recompute the header per attempt (fresh timestamp/nonce)
+/// and fall back to an empty string on failure — with this probe having
+/// succeeded on identical inputs, that fallback is unreachable in
+/// practice, and a genuine construction failure surfaces as a local
+/// error instead of a doomed unauthenticated request.
+fn validate_hawk_construction(
+    url: &str,
+    hawk_id: &str,
+    hawk_key: &[u8; 32],
+    payload: &str,
+) -> Result<(), FxaError> {
+    hawk_header("POST", url, hawk_id, hawk_key, payload).map_err(|e| {
+        tod_core::log::error_at(
+            tod_core::log::Layer::Security,
+            format!("could not construct the FxA Hawk credential: {e}"),
+        );
+        FxaError::Other(e)
+    })?;
+    Ok(())
+}
+
 pub async fn fxa_verify_session(session_token: &str, code: &str) -> Result<(), FxaError> {
     let (id, key) = derive_hawk_credentials(session_token, "sessionToken").map_err(|e| {
         tod_core::log::error_at(
@@ -355,9 +377,9 @@ pub async fn fxa_verify_session(session_token: &str, code: &str) -> Result<(), F
     // retries after solving an anti-bot challenge, which can take far longer
     // than FxA's timestamp tolerance (or replay a nonce the origin saw), so
     // a header computed once before the loop goes stale. Compute it fresh
-    // inside the retry closure. The credentials were already validated by
-    // the derivation above, so a failure here only sends an unauthenticated
-    // request that the server rejects cleanly.
+    // inside the retry closure; validate construction first (SEC-W-13) so
+    // the closure's fallback can never send an empty Authorization header.
+    validate_hawk_construction(&url, &id, &key, &body_str)?;
     let client = crate::http_client()?;
     let resp = crate::fastly::send_with_challenge(&url, || {
         let auth = hawk_header("POST", &url, &id, &key, &body_str).unwrap_or_default();
@@ -415,6 +437,8 @@ pub async fn fxa_oauth_token(session_token: &str) -> Result<TokenResponse, FxaEr
     let url = format!("{}/oauth/token", endpoints::fxa_auth_server());
     // Fresh Hawk header per attempt (see fxa_verify_session): a challenge
     // solve between the 406 and the retry can outlast the timestamp window.
+    // SEC-W-13: probe construction first so the closure fallback is dead code.
+    validate_hawk_construction(&url, &id, &key, &body_str)?;
     let client = crate::http_client()?;
     let resp = crate::fastly::send_with_challenge(&url, || {
         let auth = hawk_header("POST", &url, &id, &key, &body_str).unwrap_or_default();
@@ -660,4 +684,20 @@ pub async fn sign_in(
         "FxA sign-in completed and the tunnel credential is ready",
     );
     Ok((tok, login))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hawk_header, validate_hawk_construction};
+
+    #[test]
+    fn hawk_construction_probe_rejects_bad_url_and_accepts_valid() {
+        // SEC-W-13: a construction failure must surface as a local error,
+        // never as an empty Authorization header inside the retry closure.
+        let key = [7u8; 32];
+        assert!(validate_hawk_construction("https://api.accounts.example/v1/oauth/token", "abcd", &key, "{}").is_ok());
+        assert!(hawk_header("POST", "https://api.accounts.example/v1/oauth/token", "abcd", &key, "{}").is_ok_and(|h| h.starts_with("Hawk ")));
+        assert!(validate_hawk_construction("not a url", "abcd", &key, "{}").is_err());
+        assert!(hawk_header("POST", "not a url", "abcd", &key, "{}").is_err());
+    }
 }
