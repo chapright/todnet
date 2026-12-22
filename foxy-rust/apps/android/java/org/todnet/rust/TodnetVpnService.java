@@ -82,7 +82,7 @@ public class TodnetVpnService extends VpnService {
         PendingIntent pi = PendingIntent.getActivity(
                 this, 0, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        return new Notification.Builder(this, CHANNEL_ID)
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle(title != null && !title.isEmpty() ? title
                         : getString(R.string.notif_title))
                 .setContentText(text != null && !text.isEmpty() ? text
@@ -90,8 +90,17 @@ public class TodnetVpnService extends VpnService {
                 .setSmallIcon(R.drawable.ic_vpn_notification)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
+                .setContentIntent(pi);
+        // SEC-A-07: private on the lockscreen; the public version is a
+        // generic "Todnet — Protected" with no country/state specifics.
+        builder.setVisibility(Notification.VISIBILITY_PRIVATE);
+        builder.setPublicVersion(new Notification.Builder(this, CHANNEL_ID)
+                .setContentTitle(getString(R.string.app_name))
+                .setContentText(getString(R.string.notif_text_protected))
+                .setSmallIcon(R.drawable.ic_vpn_notification)
                 .setContentIntent(pi)
-                .build();
+                .build());
+        return builder.build();
     }
 
     private void promoteForeground(String title, String text) {

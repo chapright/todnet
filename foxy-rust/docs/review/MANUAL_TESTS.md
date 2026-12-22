@@ -103,6 +103,12 @@ IP/country/latency/error must be empty until the new probe lands.
 
 Close to tray, hover the icon (notice showing), wait 10 s idle with no
 clicks: tooltip must revert to the state text on its own.
+
+## SEC-A-07 — lockscreen notification (Android device)
+
+Connect to a non-domestic exit, lock the phone: lockscreen must show only
+the generic public version (no country/state specifics); unlocked shade
+still shows the full state text.
 On the user's machine: verbose-log timestamps across two connects (normal +
 blocked-reconnect) — warm step must no longer serialise the normal path.
 
