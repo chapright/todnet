@@ -212,6 +212,25 @@ Set `TODNET_GUARDIAN_URL=http://127.0.0.1:<capture-port>`, elevate,
 connect: capture server receives **no** Bearer token (real Guardian
 used). Unelevated, the loopback override is honoured as before.
 
+## SPD-W-01 — Latency probe breakdown and edge selection (Windows user machine)
+
+Measurements before/after must be captured on the user's own resolver/edges
+(this dev host cannot reproduce the 257–5125 ms locations fetch or 1485 ms
+displayed latency).
+
+1. Enable verbose logging, then open the Locations page once and wait for the
+   next poll; capture app.log.
+2. Confirm `latency probe target=... dns_ms=... tcp_ms=... elapsed_ms=...`
+   lines appear (debug level) and that the displayed `latencyMs` matches
+   `tcp_ms`, not `elapsed_ms` (a slow resolver must not inflate the number).
+3. Start an Auto/Fastest connect and capture the selected-edge log line;
+   confirm it picks the lowest fresh `latencyMs`.
+4. Open `%APPDATA%\Todnet\locations.json`: it must contain no `latencyMs`
+   field. Restart the app and confirm latencies are re-measured rather than
+   restoring old values from disk.
+5. Take a side-by-side screenshot of `latencyMs` on the Locations list and
+   `exitLatencyMs` on the connected line to classify the 1485 ms report.
+
 ## REL-A-12 — Consent continuation survives recreation (Android device)
 
 1. Fresh install (clear app data): sign in, tap Connect; grant POST_NOTIFICATIONS

@@ -1443,6 +1443,10 @@ async fn connect_impl(s: Arc<AppState>, req: ConnectReq) -> Result<(), (StatusCo
         let _ = refresh_locations(&s, false).await;
         cached_locations = s.location_cache.lock().locations.clone();
     }
+    // SPD-W-01: only the TTL-aware cache may supply latency values to edge
+    // selection; the snapshot copy can be older than the TTL (or loaded from
+    // disk before the fix), so re-apply it here.
+    tod_net::latency::apply_latency(&mut cached_locations, &s.latency);
     {
         let inner = s.inner.lock();
         if inner.login_generation != identity_generation
@@ -2212,7 +2216,8 @@ async fn handle_locations(
     }
 
     let (locs, revision) = {
-        let snapshot = s.location_cache.lock();
+        let mut snapshot = s.location_cache.lock();
+        apply_snapshot_latency(&mut snapshot, &s.latency);
         (snapshot.locations.clone(), snapshot.revision)
     };
     if locs.is_empty() {
@@ -2254,9 +2259,33 @@ struct SavedLocations {
     locations: Vec<Location>,
 }
 
+/// Applies the live TTL cache to the authoritative snapshot. Returns true
+/// when any displayed latency changed; the revision only advances on a real
+/// change so 1 Hz state polls are not invalidated for nothing.
+fn apply_snapshot_latency(snapshot: &mut LocationSnapshot, cache: &LatencyCache) -> bool {
+    let before: Vec<Option<i64>> = snapshot
+        .locations
+        .iter()
+        .map(|location| location.latency_ms)
+        .collect();
+    tod_net::latency::apply_latency(&mut snapshot.locations, cache);
+    let changed = snapshot
+        .locations
+        .iter()
+        .zip(before)
+        .any(|(location, old)| location.latency_ms != old);
+    if changed {
+        snapshot.revision = snapshot.revision.saturating_add(1);
+    }
+    changed
+}
+
 fn load_location_snapshot() -> LocationSnapshot {
-    let path = tod_core::appdir::path("locations.json");
-    let text = match std::fs::read_to_string(&path) {
+    load_location_snapshot_from(&tod_core::appdir::path("locations.json"))
+}
+
+fn load_location_snapshot_from(path: &std::path::Path) -> LocationSnapshot {
+    let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LocationSnapshot::default(),
         Err(e) => {
@@ -2268,14 +2297,22 @@ fn load_location_snapshot() -> LocationSnapshot {
         }
     };
     match serde_json::from_str::<SavedLocations>(&text) {
-        Ok(saved) if !saved.locations.is_empty() => LocationSnapshot {
-            locations: saved.locations,
-            refreshed_at: saved
-                .refreshed_at
-                .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
-                .map(|at| at.with_timezone(&Utc)),
-            revision: saved.revision,
-        },
+        Ok(mut saved) if !saved.locations.is_empty() => {
+            // SPD-W-01: persisted latency has no timestamp and can outlive
+            // the 300 s TTL across restarts. Never trust it; measurements
+            // come only from the live cache.
+            for location in &mut saved.locations {
+                location.latency_ms = None;
+            }
+            LocationSnapshot {
+                locations: saved.locations,
+                refreshed_at: saved
+                    .refreshed_at
+                    .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
+                    .map(|at| at.with_timezone(&Utc)),
+                revision: saved.revision,
+            }
+        }
         Ok(_) => LocationSnapshot::default(),
         Err(e) => {
             tod_core::log::warn_at(
@@ -2288,11 +2325,25 @@ fn load_location_snapshot() -> LocationSnapshot {
 }
 
 fn save_location_snapshot(snapshot: &LocationSnapshot) {
-    let path = tod_core::appdir::path("locations.json");
+    save_location_snapshot_to(&tod_core::appdir::path("locations.json"), snapshot);
+}
+
+fn save_location_snapshot_to(path: &std::path::Path, snapshot: &LocationSnapshot) {
+    // SPD-W-01: latency is volatile (TTL cache only); strip it so the disk
+    // copy cannot be mistaken for a fresh measurement on the next launch.
+    let locations: Vec<Location> = snapshot
+        .locations
+        .iter()
+        .cloned()
+        .map(|mut location| {
+            location.latency_ms = None;
+            location
+        })
+        .collect();
     let saved = SavedLocations {
         revision: snapshot.revision,
         refreshed_at: snapshot.refreshed_at.map(|at| at.to_rfc3339()),
-        locations: snapshot.locations.clone(),
+        locations,
     };
     let bytes = match serde_json::to_vec(&saved) {
         Ok(bytes) => bytes,
@@ -2307,7 +2358,7 @@ fn save_location_snapshot(snapshot: &LocationSnapshot) {
     // Reuse the shared atomic writer: plain std::fs::rename cannot replace an
     // existing file on Windows, and a fixed ".tmp" name collided between
     // writers. Backup-and-restore keeps the previous copy on failure.
-    if let Err(e) = tod_core::atomic::write(&path, &bytes) {
+    if let Err(e) = tod_core::atomic::write(path, &bytes) {
         tod_core::log::warn_at(
             tod_core::log::Layer::Application,
             format!("the server list could not be saved: {e}"),
@@ -2435,8 +2486,7 @@ fn schedule_location_latency_probes(s: &Arc<AppState>) {
         // next connect reads this list, so a probe that finished after the
         // response was built still improves edge selection.
         let mut snapshot = state.location_cache.lock();
-        tod_net::latency::apply_latency(&mut snapshot.locations, &latency);
-        snapshot.revision = snapshot.revision.saturating_add(1);
+        apply_snapshot_latency(&mut snapshot, &latency);
     });
 }
 
@@ -3608,6 +3658,74 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(body.is_array(), "locations must be a raw array: {body}");
         assert_eq!(body[0]["countryCode"], "TS");
+    }
+
+    #[test]
+    fn snapshot_latency_comes_only_from_the_live_ttl_cache() {
+        let cache = LatencyCache::new(Duration::from_secs(300));
+        cache.set("fresh.example.invalid:2499", 37);
+        let mut snapshot = LocationSnapshot {
+            locations: vec![
+                location("TS", "one", "fresh.example.invalid:2499", Some(999)),
+                location("TS", "two", "stale.example.invalid:2499", Some(500)),
+            ],
+            refreshed_at: None,
+            revision: 4,
+        };
+        assert!(apply_snapshot_latency(&mut snapshot, &cache));
+        assert_eq!(snapshot.locations[0].latency_ms, Some(37));
+        assert_eq!(snapshot.locations[1].latency_ms, None);
+        assert_eq!(snapshot.revision, 5);
+        // Nothing changed on a second pass; the revision must stay put.
+        assert!(!apply_snapshot_latency(&mut snapshot, &cache));
+        assert_eq!(snapshot.revision, 5);
+
+        // An expired measurement is cleared, not shown for the session.
+        let short = LatencyCache::new(Duration::from_millis(1));
+        short.set("fresh.example.invalid:2499", 37);
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(apply_snapshot_latency(&mut snapshot, &short));
+        assert_eq!(snapshot.locations[0].latency_ms, None);
+        assert_eq!(snapshot.revision, 6);
+    }
+
+    #[test]
+    fn persisted_locations_never_carry_latency() {
+        let path = std::env::temp_dir().join(format!(
+            "tod-api-test-locations-{}-{}.json",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let snapshot = LocationSnapshot {
+            locations: vec![location("TS", "one", "edge.example.invalid:2499", Some(42))],
+            refreshed_at: Some(Utc::now()),
+            revision: 3,
+        };
+        save_location_snapshot_to(&path, &snapshot);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("latencyMs"), "saved file leaked latency: {text}");
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(saved["locations"][0].get("latencyMs").is_none());
+
+        // Files written by older builds may still carry latencyMs; loading
+        // must discard it rather than trust a value with no timestamp.
+        let legacy = serde_json::json!({
+            "revision": 3,
+            "refreshedAt": Utc::now().to_rfc3339(),
+            "locations": [{
+                "countryName": "TS",
+                "countryCode": "TS",
+                "cityName": "one",
+                "cityCode": "one",
+                "host": "edge.example.invalid:2499",
+                "latencyMs": 1234
+            }]
+        });
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let loaded = load_location_snapshot_from(&path);
+        assert_eq!(loaded.locations.len(), 1);
+        assert_eq!(loaded.locations[0].latency_ms, None);
+        let _ = std::fs::remove_file(&path);
     }
 
     fn location(

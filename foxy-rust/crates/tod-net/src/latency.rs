@@ -11,6 +11,20 @@ use tod_core::Location;
 
 pub const DEFAULT_TTL: Duration = Duration::from_secs(300);
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Happy Eyeballs stagger between the top probe addresses, matching the
+/// MASQUE dial path.
+const PROBE_STAGGER: Duration = Duration::from_millis(250);
+const PROBE_RACE_ADDRESSES: usize = 3;
+const PROBE_SAMPLES: usize = 2;
+
+#[derive(Debug, Clone, Copy)]
+struct ProbeMeasurement {
+    /// Time spent resolving the hostname, reported separately and never
+    /// added to `latency_ms` (a resolver stall is not edge RTT).
+    dns_ms: i64,
+    /// Best TCP connect time across the raced addresses / samples.
+    tcp_ms: i64,
+}
 
 #[derive(Clone)]
 struct Entry {
@@ -125,17 +139,21 @@ pub async fn measure_edge_latency(host_port: &str) -> Option<i64> {
     };
     let label = format_probe_target(&host, port);
     let started = Instant::now();
+    let deadline = started + PROBE_TIMEOUT;
     // The deadline covers DNS resolution and every address attempt, so a
     // resolver that never answers cannot hold this probe open indefinitely.
-    let res = tokio::time::timeout(PROBE_TIMEOUT, probe_target(&host, port)).await;
+    let res = tokio::time::timeout(PROBE_TIMEOUT, probe_target(&host, port, deadline)).await;
     match res {
-        Ok(Ok(_)) => {
-            let elapsed = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+        Ok(Ok(measurement)) => {
+            let elapsed = elapsed_ms(started);
             tod_core::log::debug_at(
                 tod_core::log::Layer::Physical,
-                format!("latency probe target={label} elapsed_ms={elapsed}"),
+                format!(
+                    "latency probe target={label} dns_ms={} tcp_ms={} elapsed_ms={elapsed}",
+                    measurement.dns_ms, measurement.tcp_ms
+                ),
             );
-            Some(elapsed)
+            Some(measurement.tcp_ms)
         }
         Ok(Err(e)) => {
             tod_core::log::warn_at(
@@ -157,31 +175,122 @@ pub async fn measure_edge_latency(host_port: &str) -> Option<i64> {
     }
 }
 
-/// Resolves a DNS hostname with Tokio's resolver and returns the first
-/// address that accepts a TCP connection.
-async fn probe_target(host: &str, port: u16) -> Result<SocketAddr, String> {
-    let addresses = tokio::net::lookup_host((host.to_string(), port))
+fn elapsed_ms(started: Instant) -> i64 {
+    started.elapsed().as_millis().min(i64::MAX as u128) as i64
+}
+
+/// Orders probe addresses exactly like the MASQUE dial: IPv4 first, globally
+/// routable addresses before fake-IP/unroutable answers.
+fn order_probe_addresses(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    crate::addressing::global_first(crate::addressing::ipv4_first(addrs))
+}
+
+/// Resolves the hostname (timed separately) and measures the TCP connect RTT
+/// to the edge. DNS time is excluded from the returned `tcp_ms`, and at most
+/// three addresses are raced with a 250 ms stagger. A response address is
+/// sampled twice and the minimum kept so one jittery handshake does not pin
+/// a slow value in the cache for the whole TTL.
+async fn probe_target(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<ProbeMeasurement, String> {
+    let dns_started = Instant::now();
+    let lookup = tokio::net::lookup_host((host.to_string(), port))
         .await
         .map_err(|e| format!("DNS resolution failed: {e}"))?;
-    let addresses = crate::addressing::ipv4_first(addresses);
+    let dns_ms = elapsed_ms(dns_started);
+    let addresses = order_probe_addresses(lookup);
     if addresses.is_empty() {
         return Err("DNS resolution returned no addresses".to_string());
     }
 
-    let mut last = None;
-    for address in addresses {
-        match tokio::net::TcpStream::connect(address).await {
-            Ok(stream) => {
-                drop(stream);
-                return Ok(address);
+    let (winner, mut best) = connect_race(&addresses, deadline).await?;
+    for _ in 1..PROBE_SAMPLES {
+        match connect_once(winner, deadline).await {
+            Ok(sample) if sample < best => best = sample,
+            Ok(_) => {}
+            // The first sample is still valid if a follow-up cannot complete
+            // before the shared deadline.
+            Err(_) => break,
+        }
+    }
+    // Never report 0 ms: a sub-millisecond loopback connect would otherwise
+    // be treated as "unmeasured" by `fastest_location`.
+    let tcp_ms = best.as_millis().clamp(1, i64::MAX as u128) as i64;
+    Ok(ProbeMeasurement { dns_ms, tcp_ms })
+}
+
+async fn connect_once(address: SocketAddr, deadline: Instant) -> Result<Duration, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("probe deadline elapsed".to_string());
+    }
+    let started = Instant::now();
+    match tokio::time::timeout(remaining, tokio::net::TcpStream::connect(address)).await {
+        Ok(Ok(stream)) => {
+            drop(stream);
+            Ok(started.elapsed())
+        }
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("connect timed out".to_string()),
+    }
+}
+
+/// Races up to three addresses (250 ms stagger) and falls back to the
+/// remaining addresses sequentially. Returns the winning address and the
+/// connect duration measured from when that attempt actually started.
+async fn connect_race(
+    addresses: &[SocketAddr],
+    deadline: Instant,
+) -> Result<(SocketAddr, Duration), String> {
+    let race_count = addresses.len().min(PROBE_RACE_ADDRESSES);
+    let mut last_err: Option<String> = None;
+    if race_count > 0 {
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, addr) in addresses[..race_count].iter().copied().enumerate() {
+            set.spawn(async move {
+                if idx > 0 {
+                    let delay = PROBE_STAGGER.saturating_mul(idx as u32);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if delay >= remaining {
+                        return (addr, Err("probe deadline elapsed".to_string()));
+                    }
+                    tokio::time::sleep(delay).await;
+                }
+                let result = connect_once(addr, deadline).await;
+                (addr, result)
+            });
+        }
+        let mut winner = None;
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((addr, Ok(duration))) => {
+                    winner = Some((addr, duration));
+                    break;
+                }
+                Ok((_, Err(e))) => last_err = Some(e),
+                Err(e) => last_err = Some(format!("probe task failed: {e}")),
             }
-            Err(e) => last = Some(e),
+        }
+        set.abort_all();
+        while set.join_next().await.is_some() {}
+        if let Some(winner) = winner {
+            return Ok(winner);
+        }
+    }
+    for addr in &addresses[race_count..] {
+        if Instant::now() >= deadline {
+            break;
+        }
+        match connect_once(*addr, deadline).await {
+            Ok(duration) => return Ok((*addr, duration)),
+            Err(e) => last_err = Some(e),
         }
     }
     Err(format!(
         "TCP connection failed: {}",
-        last.map(|e| e.to_string())
-            .unwrap_or_else(|| "no address was tried".to_string())
+        last_err.unwrap_or_else(|| "no address was tried".to_string())
     ))
 }
 
@@ -312,7 +421,7 @@ pub fn fastest_location(candidates: &[Location]) -> Option<Location> {
     let mut best_ms = i64::MAX;
     for c in candidates {
         if let Some(ms) = c.latency_ms {
-            if ms > 0 && ms < best_ms {
+            if ms >= 0 && ms < best_ms {
                 best_ms = ms;
                 best = Some(c);
             }
@@ -386,5 +495,70 @@ mod tests {
         ];
         let selected = fastest_location(&candidates).expect("a location");
         assert_eq!(selected.host, "fast.example.test");
+    }
+
+    #[test]
+    fn zero_latency_is_a_valid_measurement() {
+        let candidates = vec![
+            Location {
+                country_name: "Test".to_string(),
+                country_code: "TS".to_string(),
+                city_name: "One".to_string(),
+                city_code: "one".to_string(),
+                host: "fast.example.test".to_string(),
+                latency_ms: Some(0),
+            },
+            Location {
+                country_name: "Test".to_string(),
+                country_code: "TS".to_string(),
+                city_name: "Two".to_string(),
+                city_code: "two".to_string(),
+                host: "slow.example.test".to_string(),
+                latency_ms: Some(20),
+            },
+        ];
+        let selected = fastest_location(&candidates).expect("a location");
+        assert_eq!(selected.host, "fast.example.test");
+    }
+
+    #[test]
+    fn probe_addresses_are_global_ipv4_first() {
+        let ordered = order_probe_addresses([
+            "[2001:db8::1]:443".parse().unwrap(), // documentation (not global)
+            "198.18.0.1:443".parse().unwrap(),    // fake-IP range
+            "[2606:4700::1111]:443".parse().unwrap(), // global IPv6
+            "203.0.113.10:2499".parse().unwrap(), // documentation (not global)
+            "8.8.8.8:443".parse().unwrap(),       // global IPv4
+        ]);
+        assert_eq!(ordered[0], "8.8.8.8:443".parse().unwrap());
+        assert_eq!(ordered[1], "[2606:4700::1111]:443".parse().unwrap());
+        assert_eq!(ordered.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn probe_measures_tcp_for_a_local_listener() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_port = format!("127.0.0.1:{}", addr.port());
+        let measured = measure_edge_latency(&host_port).await.expect("probe result");
+        assert!(measured >= 1, "measured={measured}");
+    }
+
+    #[tokio::test]
+    async fn race_connects_to_a_live_address() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = listener.local_addr().unwrap();
+        // A local port with no listener refuses fast; the live listener is
+        // then reached on its staggered slot.
+        let unused = {
+            let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            probe.local_addr().unwrap()
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (winner, duration) = connect_race(&[unused, live], deadline)
+            .await
+            .expect("live address wins");
+        assert_eq!(winner, live);
+        assert!(duration < Duration::from_secs(2));
     }
 }

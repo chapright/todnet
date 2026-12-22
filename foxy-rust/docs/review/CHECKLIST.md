@@ -80,7 +80,7 @@ Statuses: TODO / DONE / DONE-NEEDS-DEVICE-TEST / NOT-REPRODUCED / BLOCKED / NEED
 
 | # | Finding | Sev | Plat | Short title | Status | Commit | How verified |
 |---|---|---|---|---|---|---|---|
-| 1 | SPD-W-01 | High | Both | Latency probe fidelity: DNS inside timed sequential probe, stale persisted snapshots, no dial-style race/filter/min-of-N | TODO | | |
+| 1 | SPD-W-01 | High | Both | Latency probe fidelity: DNS inside timed sequential probe, stale persisted snapshots, no dial-style race/filter/min-of-N | DONE | fix(SPD-W-01): split DNS from latency, race/min-of-2 probes, TTL-only latency at connect, strip persisted latency | before (review log): locations fetch 257-5125 ms (n=26), probe elapsed absent at default log; after: not measured on user resolver/edge paths (requires user machine) - unit: local probe returns >=1ms, race/global ordering tests, snapshot TTL/revision tests, persisted locations has no latencyMs and legacy file values discarded; tod-net 64 + tod-api 29 tests pass; verbose capture recipe in MANUAL_TESTS |
 | 2 | RES-A-02 | High | A | Service poller does JNI + HTTP + unconditional `promoteForeground` rebuild every 5 s while connected | TODO | | |
 | 3 | SPD-A-08 | Medium | Both | Android UDP refusal unthrottled + blocking emitter poll; TCP/IPv6 sinkhole refusal silent (Windows fast-fail OK) | TODO | | |
 | 4 | SPD-W-04 | Medium | Both | Peer `MAX_CONCURRENT_STREAMS` never read (local 128 queues to timeout); per-write `Bytes` copy | TODO | | |
