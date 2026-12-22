@@ -64,6 +64,14 @@ public class TodnetVpnService extends VpnService {
     private native void nativeNetworkChanged();
     private native void nativeNetworkLost();
     private native String nativeApiToken();
+    private native int nativeCurrentPort();
+
+    /** REL-A-06: called from Rust (JNI) when the tunnel fd is closed by a
+     *  disconnect/teardown, so this mirror of tunnel state can clear —
+     *  stickiness and boot decisions then follow Rust truth. */
+    public void onTunnelClosed() {
+        tunnelActive = false;
+    }
 
     private void ensureChannel() {
         NotificationManager nm = getSystemService(NotificationManager.class);
@@ -254,7 +262,17 @@ public class TodnetVpnService extends VpnService {
      *  stopped updating altogether when the activity was destroyed. */
     private void pollStatusLoop() {
         while (statusPolling) {
-            if (!tunnelActive) {
+            // REL-A-06: never boot the runtime from the poller (that
+            // resurrected a stopped engine every 5 s). Boot is owned by
+            // onStartCommand/Activity/tile; here we only observe. When
+            // the runtime is stopped, idle cheaply.
+            int port;
+            try {
+                port = nativeCurrentPort();
+            } catch (Exception e) {
+                port = -1;
+            }
+            if (port <= 0) {
                 try {
                     Thread.sleep(1000);
                 } catch (InterruptedException e) {
@@ -263,7 +281,6 @@ public class TodnetVpnService extends VpnService {
                 continue;
             }
             try {
-                int port = nativeEnsureStarted();
                 if (port > 0) {
                     HttpURLConnection conn = null;
                     try {
@@ -285,6 +302,10 @@ public class TodnetVpnService extends VpnService {
                         }
                         JSONObject status = new JSONObject(body.toString());
                         String state = status.optString("state");
+                        // REL-A-06: Rust truth wins over the cached Java
+                        // flag (the onTunnelClosed callback clears it
+                        // immediately; this reconciles any missed beat).
+                        tunnelActive = !"disconnected".equals(state);
                         boolean blocked = status.optBoolean("blocked", false);
                         // UX-W-01/UX-A-01: the shade must tell the truth in
                         // every state — never "connected/Protected" for a
@@ -502,7 +523,10 @@ public class TodnetVpnService extends VpnService {
                 demoteForeground();
             }
         }
-        return tunnelActive ? START_STICKY : START_NOT_STICKY;
+        // PLT-A-04: stickiness follows intent — a system (Always-on /
+        // sticky-restart) start or a live tunnel wants redelivery; a
+        // plain own-start with nothing intended does not.
+        return (tunnelActive || systemStart) ? START_STICKY : START_NOT_STICKY;
     }
 
     @Override

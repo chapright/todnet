@@ -160,6 +160,12 @@ counting, "Still trying" + emphasised Cancel after ~10 s, named failure —
 never a bare 120 s hang. Kill the edge mid-session: badge reads
 "Reconnecting…" (not a fresh Connect).
 
+## REL-A-06 — tunnelActive mirror (Android device)
+
+Connect → disconnect in-app → swipe app away: no lingering `todnet-rt`
+runtime in `dumpsys activity processes`, no unexpected auto-connect
+attempts in logcat, service not sticky-resurrected while disconnected.
+
 ## REL-W-05 — kill switch must fail closed (proxy mode)
 
 1. Windows VM: make the Internet Settings registry key read-only for the

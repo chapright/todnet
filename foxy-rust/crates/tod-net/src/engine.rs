@@ -997,6 +997,13 @@ impl Engine {
         self.update_status(|st| st.kill_switch = Some(on));
     }
 
+    /// REL-A-06: tell the Android service host the tunnel fd is gone so
+    /// its `tunnelActive` mirror clears (stickiness/boot follow Rust truth).
+    #[cfg(target_os = "android")]
+    fn notify_tunnel_closed(&self) {
+        crate::tun::notify_tunnel_closed();
+    }
+
     /// UX-W-04: publish the current connect phase (generation-guarded).
     fn set_phase(&self, gen: u64, phase: &str) {
         self.update_status_if_gen(gen, |st| {
@@ -2186,6 +2193,8 @@ impl Engine {
         // REL-W-02: the intended config survives this teardown; let the
         // bounded retry loop bring the tunnel back when the network does.
         self.maybe_spawn_intended_retry();
+        #[cfg(target_os = "android")]
+        self.notify_tunnel_closed();
     }
 
     /// Replace the upstream edge connection for a live `gen`, keeping the
@@ -2811,6 +2820,8 @@ impl Engine {
             tod_core::log::Layer::Application,
             "tunnel disconnected and local listeners stopped".to_string(),
         );
+        #[cfg(target_os = "android")]
+        self.notify_tunnel_closed();
     }
 
     /// Trigger an immediate liveness probe on the live edge session (e.g.
@@ -3000,6 +3011,8 @@ impl Engine {
         if !revoked_by_os {
             self.maybe_spawn_intended_retry();
         }
+        #[cfg(target_os = "android")]
+        self.notify_tunnel_closed();
     }
 
     async fn teardown_listeners(&self) {

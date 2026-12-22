@@ -204,6 +204,25 @@ fn call_service_secret(encrypt: bool, data: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
+/// REL-A-06: tell the Java service the tunnel fd is gone (Rust owns it
+/// after detachFd, so Java's tunnelActive mirror otherwise never clears).
+#[cfg(target_os = "android")]
+fn call_service_tunnel_closed() {
+    with_service_env(|env| {
+        let guard = SERVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let service = guard.as_ref()?;
+        let result = env.call_method(service.as_obj(), "onTunnelClosed", "()V", &[]);
+        if let Err(e) = result {
+            clear_jni_exception(env, "onTunnelClosed");
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
+                format!("android onTunnelClosed callback failed: {e}"),
+            );
+        }
+        Some(())
+    });
+}
+
 /// Registers the service instance for protect/establish JNI callbacks.
 /// Called from `TodnetVpnService.onCreate` — no tunnel is established by
 /// registering; that happens only on a TUN connect.
@@ -220,6 +239,7 @@ fn register_service(env: &jni::JNIEnv, this: &jni::objects::JObject) {
     }
     tod_net::process_bypass::set_protect_hook(Some(Arc::new(call_service_protect)));
     tod_net::tun::set_tun_establish_hook(Some(Arc::new(call_service_establish)));
+    tod_net::tun::set_tunnel_closed_hook(Some(Arc::new(call_service_tunnel_closed)));
     tod_core::secrets::set_android_crypto_hooks(Some(tod_core::secrets::AndroidCryptoHooks {
         encrypt: Arc::new(|data| call_service_secret(true, data)),
         decrypt: Arc::new(|data| call_service_secret(false, data)),
@@ -244,6 +264,7 @@ pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeUnregisterSer
     let _ = SERVICE.lock().unwrap_or_else(|e| e.into_inner()).take();
     tod_net::process_bypass::set_protect_hook(None);
     tod_net::tun::set_tun_establish_hook(None);
+    tod_net::tun::set_tunnel_closed_hook(None);
     tod_net::tun::clear_tun_fd();
     tod_core::secrets::set_android_crypto_hooks(None);
     // If a TUN tunnel is still active, the engine must not keep reporting
@@ -343,6 +364,22 @@ pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeApiToken(
     env.new_string(api_token_string())
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+/// REL-A-06: current control-server port WITHOUT booting (-1 when the
+/// runtime is stopped). The service poller uses this so it cannot
+/// resurrect a stopped runtime every 5 s; boot stays with
+/// onStartCommand/Activity/tile entry points.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeCurrentPort(
+    _env: jni::JNIEnv,
+    _this: jni::objects::JObject,
+) -> jni::sys::jint {
+    match *PORT.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(port) => port,
+        None => -1,
+    }
 }
 
 /// Quick Settings tile: boot the runtime+engine headlessly (same
@@ -713,6 +750,7 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStop(
     let _ = SERVICE.lock().unwrap_or_else(|e| e.into_inner()).take();
     tod_net::process_bypass::set_protect_hook(None);
     tod_net::tun::set_tun_establish_hook(None);
+    tod_net::tun::set_tunnel_closed_hook(None);
     tod_net::tun::clear_tun_fd();
     let engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let server = SERVER.lock().unwrap_or_else(|e| e.into_inner()).take();

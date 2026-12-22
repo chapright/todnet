@@ -970,6 +970,34 @@ pub(crate) fn notify_tunnel_lost(reason: &str) {
     }
 }
 
+/// REL-A-06: Rust→Java "tunnel closed" hook. The Java service's
+/// `tunnelActive` flag is set at establish time; without this callback a
+/// Rust-side disconnect/teardown never clears it, and stickiness/boot
+/// decisions follow a stale flag forever.
+#[cfg(target_os = "android")]
+static TUNNEL_CLOSED_HOOK: std::sync::OnceLock<
+    std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn set_tunnel_closed_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    let slot = TUNNEL_CLOSED_HOOK.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = hook;
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn notify_tunnel_closed() {
+    let hook = TUNNEL_CLOSED_HOOK
+        .get()
+        .and_then(|slot| slot.lock().ok())
+        .and_then(|guard| guard.clone());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Android JNI entry: register the re-establish callback used when a
 /// connect happens after a previous tunnel fd was consumed/closed.
 #[cfg(target_os = "android")]
