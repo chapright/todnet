@@ -383,7 +383,7 @@ impl TunHandle {
             for r in routes.iter().rev() {
                 r.remove();
             }
-            netcfg::remove_ipv6_sinkhole();
+            netcfg::remove_ipv6_sinkhole_for(self.if_index);
             netcfg::remove_nrpt_rule();
             netcfg::flush_dns();
             tod_core::log::info_at(tod_core::log::Layer::DataLink, "tun: adapter removed");
@@ -422,6 +422,7 @@ impl Drop for TunHandle {
             fn cleanup_tun_fallback(
                 suppressed: Vec<netcfg::DefaultRoute>,
                 routes: Vec<netcfg::Route>,
+                if_index: u32,
             ) {
                 for route in suppressed.iter().rev() {
                     route.restore();
@@ -432,7 +433,7 @@ impl Drop for TunHandle {
                 for route in routes.iter().rev() {
                     route.remove();
                 }
-                netcfg::remove_ipv6_sinkhole();
+                netcfg::remove_ipv6_sinkhole_for(if_index);
                 netcfg::remove_nrpt_rule();
                 netcfg::flush_dns();
                 tod_core::log::warn_at(
@@ -442,13 +443,14 @@ impl Drop for TunHandle {
             }
             let suppressed_spawn = suppressed.clone();
             let routes_spawn = routes.clone();
+            let if_index = self.if_index;
             if std::thread::Builder::new()
                 .name("todnet-tun-cleanup".to_string())
-                .spawn(move || cleanup_tun_fallback(suppressed_spawn, routes_spawn))
+                .spawn(move || cleanup_tun_fallback(suppressed_spawn, routes_spawn, if_index))
                 .is_err()
             {
                 // Thread spawn failed: run inline rather than leaking routes.
-                cleanup_tun_fallback(suppressed, routes);
+                cleanup_tun_fallback(suppressed, routes, if_index);
             }
         }
     }
@@ -532,7 +534,7 @@ pub async fn start_tun(
                 format!("could not configure the TUN adapter: {e}"),
             );
             netcfg::unblock_ipv6();
-            netcfg::remove_ipv6_sinkhole();
+            netcfg::remove_ipv6_sinkhole_for(if_index);
             for r in routes.lock().iter().rev() {
                 r.remove();
             }
@@ -580,7 +582,7 @@ pub async fn start_tun(
     // a protected connection. Refuse the connect rather than warn.
     if kill_switch && !resolver.contains(&want) {
         netcfg::unblock_ipv6();
-        netcfg::remove_ipv6_sinkhole();
+        netcfg::remove_ipv6_sinkhole_for(if_index);
         netcfg::remove_nrpt_rule();
         for r in routes.lock().iter().rev() {
             r.remove();
@@ -599,7 +601,7 @@ pub async fn start_tun(
     }
     if kill_switch && !ipv6_sinkhole {
         netcfg::unblock_ipv6();
-        netcfg::remove_ipv6_sinkhole();
+        netcfg::remove_ipv6_sinkhole_for(if_index);
         netcfg::remove_nrpt_rule();
         for r in routes.lock().iter().rev() {
             r.remove();
@@ -666,6 +668,32 @@ pub async fn start_tun(
             netcfg::IPV4_ADDRESS
         ),
     );
+
+    // PLT-W-06: name any competing default route (another VPN client can
+    // split/flap traffic against our metric-1 default). Informational
+    // outside the kill switch (stop_forwarding suppresses them there).
+    {
+        let competing = netcfg::competing_default_routes(if_index);
+        if !competing.is_empty() {
+            let names: std::collections::HashMap<u32, String> = netcfg::list_adapters()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| (a.if_index, a.name))
+                .collect();
+            for route in &competing {
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Network,
+                    format!(
+                        "tun: another default route exists on interface {} ({}) via {} metric {}; traffic may split with that client's tunnel",
+                        route.if_index,
+                        names.get(&route.if_index).map(|n| n.as_str()).unwrap_or("unknown"),
+                        route.gateway,
+                        route.metric
+                    ),
+                );
+            }
+        }
+    }
 
     if has_bypass {
         // The stack sees only destination IPs, so bypass names are pinned to

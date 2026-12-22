@@ -740,8 +740,8 @@ pub async fn set_address(
     dns: Ipv4Addr,
 ) -> Result<(), String> {
     // Native IpHelper first (no netsh subprocesses); fall back to netsh by
-    // interface index, then by friendly name, if the native path is
-    // rejected on this Windows build.
+    // interface index only (PLT-W-06: a by-name fallback can configure a
+    // different adapter that happens to share our name).
     match set_address_native(if_index, address, mask, mtu, dns) {
         Ok(()) => Ok(()),
         Err(native_err) => {
@@ -751,10 +751,7 @@ pub async fn set_address(
                     "native adapter configuration failed ({native_err}); falling back to netsh"
                 ),
             );
-            match set_address_netsh(&if_index.to_string(), address, mask, mtu, dns).await {
-                Ok(()) => Ok(()),
-                Err(_) => set_address_netsh(ADAPTER_NAME, address, mask, mtu, dns).await,
-            }
+            set_address_netsh(&if_index.to_string(), address, mask, mtu, dns).await
         }
     }
 }
@@ -1149,12 +1146,10 @@ pub fn add_ipv6_sinkhole(if_index: u32) -> Result<(), String> {
     if let Ok(()) = add_ipv6_sinkhole_native(if_index) {
         return Ok(());
     }
-    // Prefer the exact interface index; fall back to the friendly name if
-    // this netsh build rejects an index here (keeps the sinkhole — and thus
-    // IPv6 leak protection — from depending on one form).
+    // PLT-W-06: interface index only — never the friendly name, which a
+    // different adapter could share.
     let by_index = format!("interface={if_index}");
-    let by_name = format!("interface={ADAPTER_NAME}");
-    for iface in [&by_index, &by_name] {
+    for iface in [&by_index] {
         let addr = run_hidden(
             "netsh",
             &[
@@ -1185,8 +1180,7 @@ pub fn add_ipv6_sinkhole(if_index: u32) -> Result<(), String> {
         return route.map_err(|e| format!("adding the IPv6 sinkhole route: {e}"));
     }
     Err(
-        "adding the IPv6 sinkhole address: both interface index and adapter name were rejected"
-            .to_string(),
+        "adding the IPv6 sinkhole address: interface index was rejected".to_string(),
     )
 }
 
@@ -1255,13 +1249,14 @@ fn remove_ipv6_sinkhole_native(if_index: u32) -> Result<(), String> {
 
 /// Removes the sinkhole address and route. Best-effort: after a crash the
 /// adapter (and therefore both) is already gone.
-pub fn remove_ipv6_sinkhole() {
-    if let Some(adapter) = find_interface(ADAPTER_NAME) {
-        if remove_ipv6_sinkhole_native(adapter.if_index).is_ok() {
-            return;
-        }
+/// PLT-W-06: remove the sinkhole on the adapter we own, addressed by
+/// interface index only — a name lookup can hit a *different* adapter
+/// that happens to share our name and strip its configuration instead.
+pub fn remove_ipv6_sinkhole_for(if_index: u32) {
+    if remove_ipv6_sinkhole_native(if_index).is_ok() {
+        return;
     }
-    let iface = format!("interface={ADAPTER_NAME}");
+    let iface = format!("interface={if_index}");
     let _ = run_hidden(
         "netsh",
         &[
@@ -1284,6 +1279,15 @@ pub fn remove_ipv6_sinkhole() {
             &format!("address={IPV6_SINKHOLE_ADDR}"),
         ],
     );
+}
+
+/// Recovery-path removal (post-crash startup): our adapter died with the
+/// old process, so name resolution is the only option — and if no adapter
+/// carries our name there is nothing of ours left to remove.
+pub fn remove_ipv6_sinkhole() {
+    if let Some(adapter) = find_interface(ADAPTER_NAME) {
+        remove_ipv6_sinkhole_for(adapter.if_index);
+    }
 }
 
 /// Whether any non-TUN adapter currently holds a global IPv6 address

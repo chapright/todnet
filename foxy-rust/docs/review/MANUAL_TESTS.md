@@ -220,6 +220,13 @@ unelevated: resulting mode must be Error + tray notice naming the
 administrator requirement (never a silent proxy-mode connection);
 Elevate from the notice restarts TUN.
 
+## PLT-W-06 — competing default routes (Windows, second VPN allowed)
+
+With another VPN client connected, start TUN: log must name the competing
+default route (interface name/index, gateway, metric). A second adapter
+named "Todnet" must not receive our sinkhole/address configuration
+(if_index-addressed paths only).
+
 ## REL-W-05 — kill switch must fail closed (proxy mode)
 
 1. Windows VM: make the Internet Settings registry key read-only for the
