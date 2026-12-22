@@ -175,6 +175,15 @@ attempts in logcat, service not sticky-resurrected while disconnected.
    second app's is tunnelled. Invalid package names are skipped+logged.
 3. Lockdown on: excluded app is blocked entirely (documented behavior).
 
+## REL-W-06 — 502 Prohibited handling
+
+On the reporting device (addresses redacted): note the failing
+destination, repeat it 4+ times — expect fail-fast cached refusals, a
+visible degraded reason in status, and at most one edge rotation under
+the 600 s cooldown. Switch location manually and retry identically:
+record whether the refusal follows the edge or the destination (decides
+whether rotation helps at all; never expect direct fallback).
+
 ## REL-W-05 — kill switch must fail closed (proxy mode)
 
 1. Windows VM: make the Internet Settings registry key read-only for the

@@ -56,7 +56,17 @@ pub struct Dialer {
     /// Invoked (outside the counter lock) when one authority keeps timing
     /// out at the edge; the engine rotates the session to another edge.
     timeout_hook: Mutex<Option<TimeoutHook>>,
+    /// REL-W-06: per-authority Destination-IP/Port-Prohibited counts
+    /// (windowed like egress timeouts) + the short negative cache.
+    prohibited: Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>,
+    prohibited_until: Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// (authority, reason) surfacing hook for prohibited refusals.
+    prohibited_hook: Mutex<Option<Arc<dyn Fn(String, String) + Send + Sync>>>,
 }
+
+/// REL-W-06: how long a prohibited destination fails fast from the
+/// negative cache instead of paying a CONNECT round trip per retry.
+const PROHIBITED_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// How many Fastly `connection_timeout` failures to one authority within
 /// the window trigger an edge rotation, and how long that window is.
@@ -72,6 +82,35 @@ fn is_egress_timeout(error: &MasqueError) -> bool {
             body.to_ascii_lowercase().contains("connection_timeout")
         }
         _ => false,
+    }
+}
+
+/// REL-W-06: edge egress-policy refusal ("Destination IP/Port
+/// Prohibited"). Policy *may* be uniform across edges, but counting +
+/// one rotation + surfacing + negative caching is still strictly better
+/// than silent per-flow drops. Never direct-fallback on these.
+fn is_ip_prohibited(error: &MasqueError) -> bool {
+    match error {
+        MasqueError::ConnectRejected { body, .. } => {
+            let body = body.to_ascii_lowercase();
+            body.contains("destination ip prohibited")
+                || body.contains("destination port prohibited")
+        }
+        _ => false,
+    }
+}
+
+fn prohibited_reason(error: &MasqueError) -> String {
+    match error {
+        MasqueError::ConnectRejected { body, .. } => body
+            .lines()
+            .next()
+            .unwrap_or("Destination Prohibited")
+            .trim()
+            .chars()
+            .take(120)
+            .collect(),
+        _ => "Destination Prohibited".to_string(),
     }
 }
 
@@ -105,6 +144,9 @@ impl Dialer {
             events: Mutex::new(std::collections::VecDeque::new()),
             egress_timeouts: Mutex::new(std::collections::HashMap::new()),
             timeout_hook: Mutex::new(None),
+            prohibited: Mutex::new(std::collections::HashMap::new()),
+            prohibited_until: Mutex::new(std::collections::HashMap::new()),
+            prohibited_hook: Mutex::new(None),
             session_gen: AtomicU64::new(0),
         }
     }
@@ -129,6 +171,49 @@ impl Dialer {
 
     pub fn set_timeout_hook(&self, hook: TimeoutHook) {
         *self.timeout_hook.lock() = Some(hook);
+    }
+
+    pub fn set_prohibited_hook(&self, hook: Arc<dyn Fn(String, String) + Send + Sync>) {
+        *self.prohibited_hook.lock() = Some(hook);
+    }
+
+    /// REL-W-06: true while `authority` is inside its negative-cache TTL.
+    pub fn prohibited_cached(&self, authority: &str) -> bool {
+        self.prohibited_until
+            .lock()
+            .get(authority)
+            .is_some_and(|until| *until > std::time::Instant::now())
+    }
+
+    fn note_prohibited(&self, authority: &str, reason: String) {
+        self.prohibited_until
+            .lock()
+            .insert(authority.to_string(), std::time::Instant::now() + PROHIBITED_CACHE_TTL);
+        if let Some(hook) = self.prohibited_hook.lock().clone() {
+            hook(authority.to_string(), reason);
+        }
+        let triggered = {
+            let mut map = self.prohibited.lock();
+            map.retain(|_, (at, _)| at.elapsed() <= EGRESS_TIMEOUT_WINDOW);
+            let now = std::time::Instant::now();
+            let entry = map.entry(authority.to_string()).or_insert((now, 0));
+            if entry.0.elapsed() > EGRESS_TIMEOUT_WINDOW {
+                *entry = (now, 0);
+            }
+            entry.1 += 1;
+            if entry.1 >= EGRESS_TIMEOUT_THRESHOLD {
+                entry.1 = 0;
+                true
+            } else {
+                false
+            }
+        };
+        if triggered {
+            // One rotation under the engine's existing 600 s cooldown.
+            if let Some(hook) = self.timeout_hook.lock().clone() {
+                hook(authority.to_string());
+            }
+        }
     }
 
     /// Count one egress timeout for `authority`; on reaching the threshold
@@ -164,7 +249,14 @@ impl Dialer {
     fn note_connect_error(&self, authority: &str, error: &MasqueError) {
         if is_egress_timeout(error) {
             self.note_egress_timeout(authority);
+        } else if is_ip_prohibited(error) {
+            self.note_prohibited(authority, prohibited_reason(error));
         }
+    }
+
+    fn cached_prohibited_error(&self, authority: &str) -> Option<String> {
+        self.prohibited_cached(authority)
+            .then(|| format!("Destination Prohibited (cached): {authority}"))
     }
 
     /// Update the fallback policy for the next connection. The dialer is
@@ -383,6 +475,12 @@ impl Dialer {
                     .map_err(|e| e.to_string());
             }
         }
+        // REL-W-06: fail fast from the negative cache (bypass flows above
+        // already returned direct and are unaffected).
+        if let Some(cached) = self.cached_prohibited_error(&authority) {
+            self.record("failed", flow_id, &authority, &cached);
+            return Err(cached);
+        }
         let session = self.session.lock().clone();
         match session {
             Some(s) if s.is_alive() => match s.open_tunnel(&authority, flow_id).await {
@@ -461,6 +559,12 @@ impl Dialer {
         flow_id: u64,
     ) -> Result<AnyStream, String> {
         let started = std::time::Instant::now();
+        // REL-W-06: negative cache — retrying apps stop paying a CONNECT
+        // round trip per attempt for a just-refused destination.
+        if let Some(cached) = self.cached_prohibited_error(&authority) {
+            self.record("failed", flow_id, &authority, &cached);
+            return Err(cached);
+        }
         let session = self.session.lock().clone();
         match session {
             Some(s) if s.is_alive() => s
@@ -804,6 +908,20 @@ impl Engine {
                 engine.request_edge_rotation(authority);
             }
         }));
+        // REL-W-06: surface the last egress-policy refusal in status
+        // (renders as degraded while Connected via UX-W-01's path).
+        let weak = Arc::downgrade(&engine);
+        engine
+            .dialer
+            .set_prohibited_hook(Arc::new(move |authority, reason| {
+                if let Some(engine) = weak.upgrade() {
+                    engine.update_status(|st| {
+                        st.error = Some(format!(
+                            "edge egress policy refusal for {authority}: {reason}"
+                        ));
+                    });
+                }
+            }));
         #[cfg(target_os = "windows")]
         register_network_watcher(engine.clone());
         engine
@@ -867,7 +985,7 @@ impl Engine {
                     tod_core::log::warn_at(
                         tod_core::log::Layer::Session,
                         format!(
-                            "egress to {authority} keeps timing out and no alternate edge is available; staying on the current edge"
+                            "egress to {authority} keeps failing and no alternate edge is available; staying on the current edge"
                         ),
                     );
                     return;
@@ -888,7 +1006,7 @@ impl Engine {
             tod_core::log::warn_at(
                 tod_core::log::Layer::Session,
                 format!(
-                    "egress to {authority} keeps timing out; rotating the upstream session to {} ({})",
+                    "egress to {authority} keeps failing; rotating the upstream session to {} ({})",
                     alternate.host, alternate.country_name
                 ),
             );
@@ -3657,6 +3775,49 @@ mod tests {
         dialer.note_connect_error("example.com:443", &timeout);
         dialer.note_connect_error("91.108.23.100:443", &prohibited);
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn prohibited_refusals_count_surface_and_cache() {
+        // REL-W-06: repeated Destination-IP/Port-Prohibited refusals count
+        // toward one edge rotation (threshold), surface their reason, and
+        // fail fast from the negative cache instead of paying a CONNECT
+        // RTT per retry.
+        let prohibited = MasqueError::ConnectRejected {
+            status: 502,
+            body: "Destination Port Prohibited".into(),
+        };
+        assert!(is_ip_prohibited(&prohibited));
+        assert!(is_ip_prohibited(&MasqueError::ConnectRejected {
+            status: 502,
+            body: "destination ip prohibited".into(),
+        }));
+
+        let rotations = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let surfaced = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let session: Arc<Mutex<Option<Arc<MasqueSession>>>> = Arc::new(Mutex::new(None));
+        let dialer = Dialer::new(session, Arc::new(SharedBypass::new(&[])), false);
+        let counter = rotations.clone();
+        dialer.set_timeout_hook(Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+        let sink = surfaced.clone();
+        dialer.set_prohibited_hook(Arc::new(move |authority, reason| {
+            sink.lock().push(format!("{authority}: {reason}"));
+        }));
+
+        for _ in 0..(EGRESS_TIMEOUT_THRESHOLD - 1) {
+            dialer.note_connect_error("203.0.113.9:5228", &prohibited);
+        }
+        assert_eq!(rotations.load(Ordering::Relaxed), 0);
+        assert!(dialer.prohibited_cached("203.0.113.9:5228"));
+        assert!(!dialer.prohibited_cached("example.com:443"));
+        dialer.note_connect_error("203.0.113.9:5228", &prohibited);
+        assert_eq!(rotations.load(Ordering::Relaxed), 1);
+        let seen = surfaced.lock();
+        assert_eq!(seen.len(), EGRESS_TIMEOUT_THRESHOLD as usize);
+        assert!(seen[0].contains("203.0.113.9:5228"));
+        assert!(seen[0].contains("Destination Port Prohibited"));
     }
 
     #[test]
