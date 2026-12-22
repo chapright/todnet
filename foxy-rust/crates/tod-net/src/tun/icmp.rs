@@ -110,6 +110,33 @@ const ICMPV6_DEST_UNREACHABLE: u8 = 1;
 const ICMPV6_ADDR_UNREACHABLE: u8 = 3;
 const IP_PROTO_ICMPV6: u8 = 58;
 
+/// REL-A-13 / REL-W-14: builds the ICMPv6 address-unreachable for a refused
+/// sinkholed TCP/IPv6 flow. `ipstack`'s stream drop path sends no RST or FIN,
+/// so without an explicit ICMPv6 error the client waits out its SYN timeout
+/// before trying IPv4. We do not retain the incoming SYN bytes, so quote a
+/// synthetic minimal IPv6+TCP SYN header for the same 4-tuple.
+pub fn tcp_syn_unreachable_v6(
+    client_ip: Ipv6Addr,
+    client_port: u16,
+    server_ip: Ipv6Addr,
+    server_port: u16,
+) -> Option<Vec<u8>> {
+    let mut original = [0u8; 60];
+    original[0] = 0x60;
+    original[4..6].copy_from_slice(&20u16.to_be_bytes()); // TCP header only
+    original[6] = 6; // TCP
+    original[7] = 64;
+    original[8..24].copy_from_slice(&client_ip.octets());
+    original[24..40].copy_from_slice(&server_ip.octets());
+    original[40..42].copy_from_slice(&client_port.to_be_bytes());
+    original[42..44].copy_from_slice(&server_port.to_be_bytes());
+    // sequence = 0, acknowledgment = 0
+    original[52] = 0x50; // data offset: 5 words
+    original[53] = 0x02; // SYN
+    original[54..56].copy_from_slice(&0xffffu16.to_be_bytes()); // window
+    destination_unreachable_v6(&original)
+}
+
 /// Builds an ICMPv6 Destination Unreachable (address unreachable) answering
 /// an IPv6 packet captured by the sinkhole, quoting the invoking packet
 /// (RFC 4443 §2.4) so the sender's stack fails the socket at once and the
@@ -258,5 +285,31 @@ mod tests {
         assert_eq!(internet_checksum(&pseudo), 0);
         // Non-IPv6 input is refused.
         assert!(destination_unreachable_v6(&[0x45, 0, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn builds_icmpv6_refusal_for_sinkholed_tcp_syn() {
+        let client = Ipv6Addr::new(0xfd00, 0x198, 0x18, 0, 0, 0, 0, 5);
+        let server = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+        let pkt = tcp_syn_unreachable_v6(client, 51234, server, 443).expect("ipv6 packet");
+        assert_eq!(pkt[6], IP_PROTO_ICMPV6);
+        assert_eq!(pkt[40], ICMPV6_DEST_UNREACHABLE);
+        assert_eq!(pkt[41], ICMPV6_ADDR_UNREACHABLE);
+        // Quoted IPv6 header starts at 48; protocol is TCP (6), payload len 20.
+        let quote = &pkt[48..];
+        assert_eq!(quote.len(), 60);
+        assert_eq!(quote[6], 6);
+        assert_eq!(&quote[8..24], client.octets().as_slice());
+        assert_eq!(&quote[24..40], server.octets().as_slice());
+        // Ports and SYN flag are preserved for the client's socket match.
+        assert_eq!(u16::from_be_bytes([quote[40], quote[41]]), 51234);
+        assert_eq!(u16::from_be_bytes([quote[42], quote[43]]), 443);
+        assert_eq!(quote[53] & 0x02, 0x02);
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&pkt[8..40]);
+        pseudo.extend_from_slice(&((pkt.len() - 40) as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, IP_PROTO_ICMPV6]);
+        pseudo.extend_from_slice(&pkt[40..]);
+        assert_eq!(internet_checksum(&pseudo), 0);
     }
 }

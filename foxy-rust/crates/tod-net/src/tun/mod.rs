@@ -163,6 +163,12 @@ pub struct TunHandle {
 }
 
 impl TunHandle {
+    /// Whether IPv6 traffic is being captured by this adapter's sinkhole.
+    #[cfg(any(target_os = "windows", target_os = "android"))]
+    pub fn ipv6_sinkholed(&self) -> bool {
+        self.ipv6_sinkhole
+    }
+
     /// True only when IPv6 can still leave outside the tunnel: the
     /// sinkhole failed to install *and* some physical adapter actually
     /// holds a global IPv6 address worth leaking. With the sinkhole in
@@ -739,10 +745,10 @@ async fn configure_network(
     bypass_hosts: &[String],
     if_index: u32,
 ) -> Result<bool, String> {
-    // The adapter carries IPv4 traffic; IPv6 is sinkholed (installed at the
-    // end of this function): a ULA address plus a metric-1 ::/0 route pulls
-    // every IPv6 packet into the adapter, where the forwarder refuses it
-    // so clients fall back to IPv4. No firewall rule is involved (that
+    // The adapter carries IPv4 traffic; IPv6 is sinkholed before the IPv4
+    // default route is added (REL-W-14): a ULA address plus a metric-1 ::/0
+    // route pulls every IPv6 packet into the adapter, where the forwarder
+    // refuses it so clients fall back to IPv4. No firewall rule is involved (that
     // approach was unreliable â€” see netcfg::block_ipv6), and all of the
     // state is scoped to this interface, so it cannot outlive the process.
 
@@ -823,6 +829,27 @@ async fn configure_network(
         e
     })?;
 
+    // REL-W-14: install the IPv6 sinkhole *before* the IPv4 default route.
+    // Once the IPv4 route points at the adapter the tunnel is live; if the
+    // sinkhole installer then has to fall back to netsh, each subprocess is
+    // 3 s-capped and IPv6 would keep using the physical link for that window.
+    let sinkhole = match netcfg::add_ipv6_sinkhole(if_index) {
+        Ok(()) => {
+            tod_core::log::info_at(
+                tod_core::log::Layer::Network,
+                "tun: IPv6 sinkhole installed (::/0 via this adapter; IPv6 refused so apps fall back to IPv4)",
+            );
+            true
+        }
+        Err(e) => {
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Network,
+                format!("tun: could not install the IPv6 sinkhole: {e}"),
+            );
+            false
+        }
+    };
+
     let def = netcfg::add_default_route(if_index).map_err(|e| {
         tod_core::log::error_at(
             tod_core::log::Layer::Network,
@@ -867,22 +894,6 @@ async fn configure_network(
         }
     }
 
-    let sinkhole = match netcfg::add_ipv6_sinkhole(if_index) {
-        Ok(()) => {
-            tod_core::log::info_at(
-                tod_core::log::Layer::Network,
-                "tun: IPv6 sinkhole installed (::/0 via this adapter; IPv6 refused so apps fall back to IPv4)",
-            );
-            true
-        }
-        Err(e) => {
-            tod_core::log::warn_at(
-                tod_core::log::Layer::Network,
-                format!("tun: could not install the IPv6 sinkhole: {e}"),
-            );
-            false
-        }
-    };
     // NRPT catch-all so Windows SMHNR cannot race DNS queries out physical
     // adapters. Best-effort: a failure warns (the adapter resolver is still
     // set), and `recover_block_rules` removes leftovers at next launch.

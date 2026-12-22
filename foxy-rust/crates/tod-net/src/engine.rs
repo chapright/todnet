@@ -999,6 +999,37 @@ impl Engine {
         engine
     }
 
+    /// REL-W-14 / SEC-W-11: `ipv6_unprotected` depends on whether a physical
+    /// adapter currently holds a global IPv6 address, which can appear after
+    /// connect (DHCPv6, new interface) or disappear. Recompute it whenever
+    /// the OS reports a network or address change.
+    #[cfg(target_os = "windows")]
+    fn refresh_ipv6_unprotected(&self) {
+        let unprotected = self
+            .tun
+            .lock()
+            .as_ref()
+            .is_some_and(|tun| tun.ipv6_unprotected());
+        self.update_status(|st| st.ipv6_unprotected = unprotected);
+    }
+
+    /// REL-W-14: whether a Windows TUN sinkhole currently owns `::/0`
+    /// (either the live tunnel or a kill-switch-blocked adapter). While it
+    /// does, IPv6 edge addresses cannot reach the physical network and must
+    /// not be dialled.
+    #[cfg(target_os = "windows")]
+    fn tun_sinkhole_active(&self) -> bool {
+        self.tun
+            .lock()
+            .as_ref()
+            .is_some_and(|tun| tun.ipv6_sinkholed())
+            || self
+                .blocked_tun
+                .lock()
+                .as_ref()
+                .is_some_and(|tun| tun.ipv6_sinkholed())
+    }
+
     /// OS reported a network change (Wi-Fi/Ethernet switch, DHCP renewal):
     /// re-pin TUN routes through the current physical gateway and force a
     /// liveness probe. Debounced inside (DHCP can burst several events).
@@ -1006,6 +1037,10 @@ impl Engine {
     fn on_network_changed(self: &Arc<Self>) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static LAST_CHANGE_MS: AtomicU64 = AtomicU64::new(0);
+        // Refresh the IPv6 warning state before the debounce gate: a late
+        // DHCPv6 address arriving right after an interface change must not
+        // be dropped as a duplicate event.
+        self.refresh_ipv6_unprotected();
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -1686,6 +1721,12 @@ impl Engine {
         let edge = crate::masque::normalize_proxy_url(&location.host)
             .await
             .map_err(|e| format!("invalid proxy address {:?}: {e}", location.host))?;
+        #[cfg(target_os = "windows")]
+        let edge = {
+            let mut edge = edge;
+            edge.ips = sinkhole_compatible_edge_ips(edge.ips, self.tun_sinkhole_active());
+            edge
+        };
         if !edge.ips.is_empty() {
             *self.last_edge_ips.lock() = Some((location.host.clone(), edge.ips.clone()));
         }
@@ -2888,6 +2929,15 @@ impl Engine {
                 },
             },
         };
+        #[cfg(target_os = "windows")]
+        let edge = {
+            let mut edge = edge;
+            // REL-W-14: a rebuild happens while the TUN sinkhole owns ::/0,
+            // so racing cached IPv6 edge addresses only wastes dial attempts
+            // into the adapter. Keep the IPv4 ones the OS can actually reach.
+            edge.ips = sinkhole_compatible_edge_ips(edge.ips, self.tun_sinkhole_active());
+            edge
+        };
         match tokio::time::timeout(
             Duration::from_secs(20),
             dial_h2(&edge, &active.raw_token, Duration::from_secs(20)),
@@ -3431,6 +3481,23 @@ fn register_network_watcher(engine: Arc<Engine>) {
         }
     }
 
+    // REL-W-14: address changes (late DHCPv6 global address arriving or
+    // disappearing) can leave `ipv6_unprotected` stale even when the
+    // interface list itself did not change.
+    unsafe extern "system" fn on_address_change(
+        ctx: *const c_void,
+        _row: *const windows::Win32::NetworkManagement::IpHelper::MIB_UNICASTIPADDRESS_ROW,
+        _kind: MIB_NOTIFICATION_TYPE,
+    ) {
+        if ctx.is_null() {
+            return;
+        }
+        let weak = unsafe { &*(ctx as *const Weak<Engine>) };
+        if let Some(engine) = weak.upgrade() {
+            engine.on_network_changed();
+        }
+    }
+
     std::thread::Builder::new()
         .name("todnet-netwatch".to_string())
         .spawn(move || {
@@ -3454,12 +3521,28 @@ fn register_network_watcher(engine: Arc<Engine>) {
                     tod_core::log::Layer::Network,
                     format!("could not register OS network-change watcher: {}", rc.0),
                 );
-                return;
+            } else {
+                tod_core::log::debug_at(
+                    tod_core::log::Layer::Network,
+                    "OS network-change watcher registered",
+                );
             }
-            tod_core::log::debug_at(
-                tod_core::log::Layer::Network,
-                "OS network-change watcher registered",
-            );
+            let mut address_handle = windows::Win32::Foundation::HANDLE::default();
+            let rc = unsafe {
+                windows::Win32::NetworkManagement::IpHelper::NotifyUnicastIpAddressChange(
+                    ADDRESS_FAMILY(0),
+                    Some(on_address_change),
+                    Some(ctx),
+                    false,
+                    &mut address_handle,
+                )
+            };
+            if rc.0 != 0 {
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Network,
+                    format!("could not register OS address-change watcher: {}", rc.0),
+                );
+            }
             loop {
                 std::thread::park();
             }
@@ -3492,6 +3575,30 @@ impl Drop for HostPins {
         for route in &self.0 {
             route.remove();
         }
+    }
+}
+
+/// REL-W-14: while the Windows TUN sinkhole owns `::/0`, IPv6 edge addresses
+/// are captured into the adapter and refused. Filter them out before dialling
+/// (falling back to the original list if no IPv4 address exists so the dial
+/// still reports a meaningful error).
+#[cfg(target_os = "windows")]
+fn sinkhole_compatible_edge_ips(
+    ips: Vec<std::net::IpAddr>,
+    sinkhole_active: bool,
+) -> Vec<std::net::IpAddr> {
+    if !sinkhole_active {
+        return ips;
+    }
+    let v4: Vec<std::net::IpAddr> = ips
+        .iter()
+        .copied()
+        .filter(|ip| ip.is_ipv4())
+        .collect();
+    if v4.is_empty() {
+        ips
+    } else {
+        v4
     }
 }
 
@@ -4037,6 +4144,27 @@ mod tests {
             host: host.to_string(),
             latency_ms: None,
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn sinkhole_filters_ipv6_edge_addresses() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7));
+        let both = vec![v6, v4];
+        // With the sinkhole active, only IPv4 can reach the physical link.
+        assert_eq!(
+            sinkhole_compatible_edge_ips(both.clone(), true),
+            vec![v4]
+        );
+        // Without a sinkhole the v6 address remains a dial candidate.
+        assert_eq!(sinkhole_compatible_edge_ips(both.clone(), false), both);
+        // An IPv6-only answer is kept so the dial still reports its error.
+        assert_eq!(
+            sinkhole_compatible_edge_ips(vec![v6], true),
+            vec![v6]
+        );
     }
 
     #[test]

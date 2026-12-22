@@ -452,3 +452,9 @@ blocked-reconnect) — warm step must no longer serialise the normal path.
    log should show background endpoint warm-up after the network callback,
    and the first lookup after handover should find a warm connection when the
    edge session survived.
+
+## REL-W-14 - IPv6 sinkhole ordering, stale warning, TCP-v6 refusal (Windows dual-stack + Android device)
+
+1. Dual-stack Windows host: connect TUN, run `route print -6` - `::/0` via Todnet must be best-metric (GetBestRoute2 verified at install; sinkhole-failure injection must refuse connect with kill switch on and show ipv6Unprotected warning when off).
+2. Deliver a late global IPv6 address after connect (DHCPv6/network toggle): ipv6Unprotected warning must appear without reconnect.
+3. Android device on dual-stack network: v6-preferring app first connection tunnel-up vs down - expect ICMPv6 unreachable/fast IPv4 fallback rather than silent spin.

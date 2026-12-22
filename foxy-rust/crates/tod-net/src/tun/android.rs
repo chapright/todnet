@@ -464,8 +464,9 @@ async fn forward_loop_android(
                         let stats = stats.clone();
                         let dns = dns.clone();
                         let bypass_ips = bypass_ips.clone();
+                        let raw = raw.clone();
                         children.spawn(async move {
-                            handle_tcp_android(tcp, dialer, stats, dns, bypass_ips).await;
+                            handle_tcp_android(tcp, dialer, stats, dns, bypass_ips, raw).await;
                         });
                     }
                     Ok(ipstack::IpStackStream::Udp(udp)) => {
@@ -505,6 +506,7 @@ async fn handle_tcp_android(
     stats: Arc<Stats>,
     dns: Arc<dns::DnsRelay>,
     bypass_ips: Arc<std::collections::HashSet<std::net::IpAddr>>,
+    raw: Arc<AndroidEmitter>,
 ) {
     let flow_id = tod_core::log::next_flow_id();
     let client = tcp.local_addr();
@@ -512,6 +514,21 @@ async fn handle_tcp_android(
 
     if is_sinkholed_ipv6(dest.ip()) {
         icmp::note_sinkhole_refusal();
+        // REL-A-13 / REL-W-14: ipstack only drops the stream here (no RST),
+        // so answer with the same ICMPv6 unreachable UDP refusals get and let
+        // the client fail over to IPv4 immediately.
+        if let (std::net::IpAddr::V6(client_ip), std::net::IpAddr::V6(server_ip)) =
+            (client.ip(), dest.ip())
+        {
+            if let Some(packet) = icmp::tcp_syn_unreachable_v6(
+                client_ip,
+                client.port(),
+                server_ip,
+                dest.port(),
+            ) {
+                raw.emit(&packet);
+            }
+        }
         tod_core::log::debug_at(
             tod_core::log::Layer::Transport,
             format!("flow={flow_id} refusing IPv6 flow {client} -> {dest} (sinkhole)"),

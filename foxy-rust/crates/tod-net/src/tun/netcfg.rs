@@ -1089,6 +1089,58 @@ pub fn unblock_ipv6() {
     );
 }
 
+/// REL-W-14: lower the IPv6 interface metric on our adapter, mirroring what
+/// `set_address_native` does for IPv4. Without this Windows can keep the
+/// automatically assigned IPv6 interface metric high enough that the
+/// metric-1 `::/0` sinkhole route loses best-route selection to a physical
+/// interface, silently leaking IPv6.
+fn set_ipv6_interface_metric(if_index: u32, metric: u32) -> Result<(), String> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceIndexToLuid, GetIpInterfaceEntry, SetIpInterfaceEntry,
+        MIB_IPINTERFACE_ROW,
+    };
+    let mut luid = windows::Win32::NetworkManagement::Ndis::NET_LUID_LH::default();
+    let rc = unsafe { ConvertInterfaceIndexToLuid(if_index, &mut luid) };
+    if rc.0 != 0 {
+        return Err(format!("ConvertInterfaceIndexToLuid: {}", rc.0));
+    }
+    let mut iface = MIB_IPINTERFACE_ROW {
+        Family: windows::Win32::Networking::WinSock::ADDRESS_FAMILY(23),
+        InterfaceLuid: luid,
+        InterfaceIndex: if_index,
+        ..Default::default()
+    };
+    let rc = unsafe { GetIpInterfaceEntry(&mut iface) };
+    if rc.0 != 0 {
+        return Err(format!("GetIpInterfaceEntry(v6): {}", rc.0));
+    }
+    iface.Metric = metric;
+    iface.UseAutomaticMetric = false;
+    let rc = unsafe { SetIpInterfaceEntry(&mut iface) };
+    if rc.0 != 0 {
+        return Err(format!("SetIpInterfaceEntry(v6 metric): {}", rc.0));
+    }
+    Ok(())
+}
+
+/// REL-W-14 / SEC-W-11: prove the IPv6 sinkhole actually wins best-route
+/// selection rather than trusting that the route add took. Ask the OS which
+/// interface it would use for a global-unicast IPv6 destination; if that is
+/// not our adapter, IPv6 is still heading for the physical link.
+fn ipv6_sinkhole_wins(if_index: u32) -> Result<bool, String> {
+    use windows::Win32::NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2};
+    let destination = sock6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888));
+    let mut best = MIB_IPFORWARD_ROW2::default();
+    let mut source = unsafe {
+        std::mem::zeroed::<windows::Win32::Networking::WinSock::SOCKADDR_INET>()
+    };
+    let rc = unsafe { GetBestRoute2(None, 0, None, &destination, 0, &mut best, &mut source) };
+    if rc.0 != 0 {
+        return Err(format!("GetBestRoute2(v6): {}", rc.0));
+    }
+    Ok(best.InterfaceIndex == if_index)
+}
+
 /// Installs the IPv6 sinkhole on the TUN adapter: ULA address + metric-1
 /// default IPv6 route through the adapter. Removal (or process death, which
 /// deletes the adapter and everything scoped to it) undoes it; an explicit
@@ -1106,6 +1158,7 @@ fn add_ipv6_sinkhole_native(if_index: u32) -> Result<(), String> {
     if rc.0 != 0 {
         return Err(format!("ConvertInterfaceIndexToLuid: {}", rc.0));
     }
+    set_ipv6_interface_metric(if_index, 1)?;
     let addr_row = MIB_UNICASTIPADDRESS_ROW {
         Address: sock6(IPV6_SINKHOLE_ADDR),
         InterfaceLuid: luid,
@@ -1143,45 +1196,78 @@ fn add_ipv6_sinkhole_native(if_index: u32) -> Result<(), String> {
 }
 
 pub fn add_ipv6_sinkhole(if_index: u32) -> Result<(), String> {
-    if let Ok(()) = add_ipv6_sinkhole_native(if_index) {
-        return Ok(());
-    }
-    // PLT-W-06: interface index only — never the friendly name, which a
-    // different adapter could share.
-    let by_index = format!("interface={if_index}");
-    for iface in [&by_index] {
-        let addr = run_hidden(
-            "netsh",
-            &[
-                "interface",
-                "ipv6",
-                "add",
-                "address",
-                iface,
-                &format!("address={IPV6_SINKHOLE_ADDR}/64"),
-                "type=unicast",
-            ],
-        );
-        if addr.is_err() {
-            continue;
+    if let Err(native_err) = add_ipv6_sinkhole_native(if_index) {
+        // PLT-W-06: interface index only — never the friendly name, which a
+        // different adapter could share.
+        let by_index = format!("interface={if_index}");
+        let mut installed = false;
+        for iface in [&by_index] {
+            let addr = run_hidden(
+                "netsh",
+                &[
+                    "interface",
+                    "ipv6",
+                    "add",
+                    "address",
+                    iface,
+                    &format!("address={IPV6_SINKHOLE_ADDR}/64"),
+                    "type=unicast",
+                ],
+            );
+            if addr.is_err() {
+                continue;
+            }
+            let route = run_hidden(
+                "netsh",
+                &[
+                    "interface",
+                    "ipv6",
+                    "add",
+                    "route",
+                    "prefix=::/0",
+                    iface,
+                    "metric=1",
+                ],
+            );
+            match route {
+                Ok(()) => {
+                    // Keep the IPv6 interface metric consistent with the
+                    // native path (REL-W-14); best-effort, verification
+                    // below decides whether the sinkhole actually wins.
+                    let _ = run_hidden(
+                        "netsh",
+                        &[
+                            "interface",
+                            "ipv6",
+                            "set",
+                            "interface",
+                            iface,
+                            "metric=1",
+                        ],
+                    );
+                    installed = true;
+                    break;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "native IPv6 sinkhole failed ({native_err}); adding the IPv6 sinkhole route: {e}"
+                    ));
+                }
+            }
         }
-        let route = run_hidden(
-            "netsh",
-            &[
-                "interface",
-                "ipv6",
-                "add",
-                "route",
-                "prefix=::/0",
-                iface,
-                "metric=1",
-            ],
-        );
-        return route.map_err(|e| format!("adding the IPv6 sinkhole route: {e}"));
+        if !installed {
+            return Err(format!(
+                "adding the IPv6 sinkhole address: interface index was rejected (native: {native_err})"
+            ));
+        }
     }
-    Err(
-        "adding the IPv6 sinkhole address: interface index was rejected".to_string(),
-    )
+    match ipv6_sinkhole_wins(if_index) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!(
+            "IPv6 sinkhole did not win best-route selection for interface {if_index} (IPv6 would leak to the physical link)"
+        )),
+        Err(e) => Err(format!("could not verify the IPv6 sinkhole route: {e}")),
+    }
 }
 
 fn sock6_of(s: &windows::Win32::Networking::WinSock::SOCKADDR_INET) -> Option<Ipv6Addr> {
