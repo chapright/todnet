@@ -2074,6 +2074,9 @@ fn apply_patch(next: &mut Settings, patch: &serde_json::Map<String, serde_json::
     if let Some(v) = get_bool("autoConnect") {
         next.auto_connect = v;
     }
+    if let Some(v) = get_bool("closeToTray") {
+        next.close_to_tray = v;
+    }
     // Both flags being set would let traffic escape during the rebuild
     // window while the UI still claims the kill switch is active.
     if next.kill_switch && next.direct_fallback {

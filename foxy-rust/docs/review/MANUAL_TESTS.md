@@ -490,3 +490,9 @@ blocked-reconnect) — warm step must no longer serialise the normal path.
 1. Maximize -> quit -> relaunch: expect maximized start; un-maximize lands on the pre-maximize rect.
 2. Save geometry on secondary monitor, disconnect it, relaunch: expect saved size with default (centred) position, not 1000x720.
 3. Minimize -> quit: geometry unchanged next launch.
+
+## PLT-W-13 - Close behaviour (Windows VM)
+
+1. Default (close hides to tray ON): HTML X, Alt+F4, taskbar Close window all hide to tray with the still-running notice; tray Quit still exits.
+2. Turn the setting OFF: same three paths quit the app (tunnel torn down cleanly).
+3. Alt+Space / taskbar right-click menu / Snap Layouts hover: record what responds (frameless limitation unchanged).

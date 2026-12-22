@@ -46,6 +46,23 @@ fn quit_msg() -> u32 {
     })
 }
 
+/// PLT-W-13: what an OS-level close (✕ / Alt+F4 / taskbar Close / SC_CLOSE)
+/// does. The frameless window has no native caption, so every close path is
+/// funnelled through the same decision instead of each hiding implicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseAction {
+    HideToTray,
+    Quit,
+}
+
+fn close_action(close_to_tray: bool) -> CloseAction {
+    if close_to_tray {
+        CloseAction::HideToTray
+    } else {
+        CloseAction::Quit
+    }
+}
+
 const WM_ENDSESSION: u32 = 0x0016;
 const WM_POWERBROADCAST: u32 = 0x0218;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
@@ -113,6 +130,16 @@ unsafe extern "system" fn lifecycle_subclass_proc(
             "session ending (WM_QUERYENDSESSION); reaping will run at WM_ENDSESSION",
         );
         return windows::Win32::Foundation::LRESULT(1);
+    }
+    // PLT-W-13: explicit SC_CLOSE routing. The frameless window exposes no
+    // system menu today (no HTMAXBUTTON/caption), but if one ever arrives
+    // (Alt+Space, taskbar commands) its Close must take the same path as
+    // WM_CLOSE — the CloseRequested handler, which honours the
+    // close-to-tray setting — instead of DefSubclassProc destroying the
+    // window out from under the tray/tunnel.
+    if msg == WM_SYSCOMMAND && (wparam.0 & 0xfff0) == (SC_CLOSE as usize & 0xfff0) {
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        return windows::Win32::Foundation::LRESULT(0);
     }
     if taskbar_created_msg() != 0 && msg == taskbar_created_msg() {
         if let Ok(guard) = SUBCLASS_PROXY.lock() {
@@ -1113,7 +1140,12 @@ fn execute_window_command(
         WindowAction::Maximize => window.set_maximized(true),
         WindowAction::Unmaximize | WindowAction::Restore => window.set_maximized(false),
         WindowAction::ToggleMaximize => window.set_maximized(!native_maximized()),
-        WindowAction::Close => window.set_visible(false),
+        // PLT-W-13: the HTML ✕ takes the same WM_CLOSE path as Alt+F4 /
+        // taskbar Close, so the close-to-tray setting (and its tray notice)
+        // applies uniformly instead of this button unconditionally hiding.
+        WindowAction::Close => {
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
         WindowAction::Drag => {
             restore_maximized_under_cursor(hwnd).map_err(|e| {
                 tod_core::log::error_at(
@@ -1707,18 +1739,34 @@ pub fn run_window(
                 event: WindowEvent::CloseRequested,
                 ..
             } if window_id == window.id() => {
-                tod_core::log::debug_at(
-                    tod_core::log::Layer::Platform,
-                    "native close request received; hiding the window to the tray",
-                );
+                // PLT-W-13: every OS-level close (✕, Alt+F4, taskbar Close,
+                // SC_CLOSE via the subclass) lands here. Honour the
+                // close-to-tray setting instead of always hiding.
                 persist_window_geometry(&window);
-                window.set_visible(false);
-                if let Some(tray_ref) = tray.as_ref() {
-                    crate::tray::notify(
-                        tray_ref,
-                        "Todnet is still running",
-                        "Your tunnel stays on. Use the notification area icon to reopen or quit.",
-                    );
+                match close_action(state_arc.settings.get().close_to_tray) {
+                    CloseAction::HideToTray => {
+                        tod_core::log::debug_at(
+                            tod_core::log::Layer::Platform,
+                            "native close request received; hiding the window to the tray",
+                        );
+                        window.set_visible(false);
+                        if let Some(tray_ref) = tray.as_ref() {
+                            crate::tray::notify(
+                                tray_ref,
+                                "Todnet is still running",
+                                "Your tunnel stays on. Use the notification area icon to reopen or quit.",
+                            );
+                        }
+                    }
+                    CloseAction::Quit => {
+                        tod_core::log::info_at(
+                            tod_core::log::Layer::Platform,
+                            "native close request received; quitting (close-to-tray is off)",
+                        );
+                        if let Some(f) = state_arc.hooks.on_quit.lock().as_ref() {
+                            f();
+                        }
+                    }
                 }
             }
             Event::WindowEvent {
@@ -1798,6 +1846,13 @@ pub fn system_uses_dark_theme() -> bool {
 #[cfg(test)]
 mod tests {
     use super::parse_build_number;
+
+    #[test]
+    fn close_action_honours_close_to_tray_setting() {
+        // PLT-W-13: default (true) keeps hide-to-tray; false quits.
+        assert_eq!(super::close_action(true), super::CloseAction::HideToTray);
+        assert_eq!(super::close_action(false), super::CloseAction::Quit);
+    }
 
     #[test]
     fn parse_window_geometry_handles_maximized_and_legacy_files() {

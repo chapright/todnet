@@ -366,6 +366,22 @@ test('Android Private DNS mode is surfaced as a Settings hint (PLT-A-13)', () =>
   assert.match(i18n, /'set\.privateDnsOppSub'/);
 });
 
+test('close-to-tray setting gates every OS close path (PLT-W-13)', () => {
+  const app = source('js/app.js');
+  assert.match(app, /save\(\{ closeToTray: v \}\)/);
+  assert.match(app, /closeToTrayRow\.hidden = isAndroid/);
+  assert.match(app, /cfg\.closeToTray !== false/);
+  const win32 = readFileSync(
+    resolve(uiRoot, '../apps/windows/src/win32.rs'),
+    'utf8',
+  );
+  // SC_CLOSE is routed into the same WM_CLOSE path; the HTML close action
+  // posts WM_CLOSE instead of hiding directly.
+  assert.match(win32, /msg == WM_SYSCOMMAND/);
+  assert.match(win32, /CloseAction::Quit/);
+  assert.match(win32, /state_arc\.settings\.get\(\)\.close_to_tray/);
+});
+
 test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {
   const { endpoints } = await import('../js/api.js');
   // A coded error message must be replaced by its localised text; the

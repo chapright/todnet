@@ -57,6 +57,15 @@ pub struct Settings {
     /// Optional DNS-over-HTTPS hostname for TUN mode. Empty = Mozilla default.
     #[serde(rename = "dohEndpoint", default)]
     pub doh_endpoint: String,
+    /// PLT-W-13 (Windows): window close (✕, Alt+F4, taskbar Close) hides to
+    /// the tray instead of quitting. Default true preserves the original
+    /// behaviour; false makes OS-level close quit the app.
+    #[serde(rename = "closeToTray", default = "default_close_to_tray")]
+    pub close_to_tray: bool,
+}
+
+fn default_close_to_tray() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -83,6 +92,7 @@ impl Default for Settings {
             save_logs_to_file: default_save_logs_to_file(),
             auto_connect: false,
             doh_endpoint: String::new(),
+            close_to_tray: true,
         }
     }
 }
@@ -241,6 +251,7 @@ impl Store {
                     save_logs_to_file: parsed.save_logs_to_file,
                     auto_connect: parsed.auto_connect,
                     doh_endpoint: clean_host(parsed.doh_endpoint),
+                    close_to_tray: parsed.close_to_tray,
                 };
                 *self.cur.lock() = merged;
             }
@@ -382,6 +393,24 @@ mod tests {
         let store = Store::with_path(path);
         assert!(store.get().save_logs_to_file);
         assert!(store.load_error().is_none());
+    }
+
+    #[test]
+    fn close_to_tray_defaults_true_and_survives_reload() {
+        // PLT-W-13: legacy files without closeToTray keep the hide-to-tray
+        // behaviour; an explicit false must survive save + reload (it is in
+        // load()'s merge list, not silently reset).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+        let store = Store::with_path(path.clone());
+        assert!(store.get().close_to_tray, "legacy default");
+        let settings = Settings {
+            close_to_tray: false,
+            ..Settings::default()
+        };
+        store.save(settings).unwrap();
+        assert!(!Store::with_path(path).get().close_to_tray);
     }
 
     #[test]

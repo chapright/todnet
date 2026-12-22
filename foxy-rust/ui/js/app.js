@@ -1464,6 +1464,7 @@ function buildSettingsView() {
   const directSub = el('div', { class: 'row-sub', text: t('set.directFallbackSub') });
   const startup = sw(false, t('set.startup'), (v) => save({ launchAtStartup: v }));
   const minimized = sw(false, t('set.minimized'), (v) => save({ startMinimized: v }));
+  const closeToTray = sw(true, t('set.closeToTray'), (v) => save({ closeToTray: v }));
   const sysProxy = sw(true, t('set.sysProxy'), (v) => save({ setSystemProxy: v }));
 
   const themeSeg = seg([['system', t('set.theme.system')], ['light', t('set.theme.light')], ['dark', t('set.theme.dark')]], 'system', t('set.theme'), (v) => save({ theme: v }));
@@ -1574,6 +1575,8 @@ function buildSettingsView() {
   startupRow.classList.add('win-only');
   const minimizedRow = row(t('set.minimized'), minimized);
   minimizedRow.classList.add('win-only');
+  const closeToTrayRow = row(t('set.closeToTray'), closeToTray, el('div', { class: 'row-sub', text: t('set.closeToTraySub') }));
+  closeToTrayRow.classList.add('win-only');
   // PLT-A-09: Android-only battery/background guidance (no exemption ask).
   const batteryRow = row(t('set.battery'), btn(t('set.batteryOpen'), {
     size: 'sm',
@@ -1648,6 +1651,7 @@ function buildSettingsView() {
       sysProxyRow,
       startupRow,
       minimizedRow,
+      closeToTrayRow,
     ]),
     el('div', { class: 'section-label', text: t('set.sec.appearance') }),
     el('div', { class: 'card' }, [
@@ -1712,6 +1716,8 @@ function buildSettingsView() {
     sysProxyRow.hidden = isAndroid;
     startupRow.hidden = isAndroid;
     minimizedRow.hidden = isAndroid;
+    closeToTrayRow.hidden = isAndroid;
+    closeToTray.setAttribute('aria-checked', String(cfg.closeToTray !== false));
     // REL-A-08: domain bypass works on Android now (pinned IPs at connect);
     // per-app bypass is Builder-level package exclusion (manual entry,
     // reconnect to apply) instead of the Windows process picker.
