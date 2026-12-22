@@ -199,6 +199,12 @@ honours Retry-After (log shows the delay), expiry surfaces the real
 reason in status; rebuild fails fast on quota/token instead of cycling
 edges for 60 s, and the teardown message names the Guardian reason.
 
+## PLT-A-09 — prompt promotion + battery guidance (Android device)
+
+Tap Connect and immediately lock/background the phone on a slow network:
+the FGS notification appears at initiation (not only at establish) and the
+attempt survives. Settings → Battery & background row opens app settings.
+
 ## REL-W-05 — kill switch must fail closed (proxy mode)
 
 1. Windows VM: make the Internet Settings registry key read-only for the

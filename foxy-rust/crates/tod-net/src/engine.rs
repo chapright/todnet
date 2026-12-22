@@ -1387,6 +1387,10 @@ impl Engine {
             };
             (gen, was_blocked)
         };
+        // PLT-A-09: promote the Android service to foreground now, at
+        // initiation — not when the tunnel finally establishes.
+        #[cfg(target_os = "android")]
+        crate::tun::notify_connecting();
         tod_core::log::info_at(
             tod_core::log::Layer::Application,
             format!(
@@ -2291,6 +2295,8 @@ impl Engine {
             status.connecting_since = Some(chrono::Utc::now().to_rfc3339());
             status.phase = Some("dialing".to_string());
         });
+        #[cfg(target_os = "android")]
+        crate::tun::notify_connecting();
         // Release the dead socket before dialing so the edge (or a local
         // resolver proxy) does not see two live connections for this client.
         session.close();

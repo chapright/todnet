@@ -987,6 +987,33 @@ pub fn set_tunnel_closed_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
     }
 }
 
+/// PLT-A-09: Rust→Java "connecting" hook so the service promotes to
+/// foreground *at connect initiation*, not seconds later at establish
+/// (or up to a poll cycle later) — the pre-tunnel window is killable.
+#[cfg(target_os = "android")]
+static CONNECTING_HOOK: std::sync::OnceLock<
+    std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn set_connecting_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    let slot = CONNECTING_HOOK.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = hook;
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn notify_connecting() {
+    let hook = CONNECTING_HOOK
+        .get()
+        .and_then(|slot| slot.lock().ok())
+        .and_then(|guard| guard.clone());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 #[cfg(target_os = "android")]
 pub(crate) fn notify_tunnel_closed() {
     let hook = TUNNEL_CLOSED_HOOK

@@ -1504,6 +1504,11 @@ function buildSettingsView() {
   startupRow.classList.add('win-only');
   const minimizedRow = row(t('set.minimized'), minimized);
   minimizedRow.classList.add('win-only');
+  // PLT-A-09: Android-only battery/background guidance (no exemption ask).
+  const batteryRow = row(t('set.battery'), btn(t('set.batteryOpen'), {
+    size: 'sm',
+    onClick: () => { if (window.TodnetAndroid && window.TodnetAndroid.openBatterySettings) window.TodnetAndroid.openBatterySettings(); },
+  }), el('div', { class: 'row-sub', text: t('set.batterySub') }));
   // Bypass controls: desktop uses route pins / owner-PID matching; Android
   // uses pinned IPs (domains) and Builder package exclusion (apps) —
   // both apply at connect time (REL-A-08).
@@ -1552,6 +1557,7 @@ function buildSettingsView() {
       row(t('set.verifyExit'), verifyExit),
       row(t('set.killSwitch'), killSwitch, el('div', { class: 'row-sub', text: t('set.killSwitchSub') })),
       row(t('set.directFallback'), directFallback, directSub),
+      batteryRow,
       el('div', { class: 'row-sep' }),
       sysProxyRow,
       startupRow,
@@ -1627,6 +1633,7 @@ function buildSettingsView() {
     bypassAppsBlock.hidden = false;
     pkgRow.hidden = !isAndroid;
     chooseAppsBtn.hidden = isAndroid;
+    batteryRow.hidden = !isAndroid;
     startup.setAttribute('aria-checked', String(!!cfg.launchAtStartup));
     minimized.setAttribute('aria-checked', String(!!cfg.startMinimized));
 

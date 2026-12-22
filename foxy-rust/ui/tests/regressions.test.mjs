@@ -352,6 +352,14 @@ test('android bypass controls are manual package entry, not hidden (REL-A-08)', 
   assert.match(app, /set\.pkgInvalid/);
 });
 
+test('android settings show battery guidance row (PLT-A-09)', () => {
+  const app = source('js/app.js');
+  assert.match(app, /batteryRow\.hidden = !isAndroid;/);
+  assert.match(app, /openBatterySettings/);
+  const i18n = source('js/i18n.js');
+  assert.equal(i18n.split("'set.battery'").length - 1, 2); // en + fa
+});
+
 test('Android mode dialog does not offer Restart as Admin', () => {
   const app = source('js/app.js');
   assert.match(app, /function openTunDialog\(\)[\s\S]*state\.platform === 'android'/);

@@ -223,6 +223,25 @@ fn call_service_tunnel_closed() {
     });
 }
 
+/// PLT-A-09: tell the Java service a connect attempt started so it can
+/// promote to foreground immediately (pre-tunnel window protection).
+#[cfg(target_os = "android")]
+fn call_service_connecting() {
+    with_service_env(|env| {
+        let guard = SERVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let service = guard.as_ref()?;
+        let result = env.call_method(service.as_obj(), "promoteConnecting", "()V", &[]);
+        if let Err(e) = result {
+            clear_jni_exception(env, "promoteConnecting");
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
+                format!("android promoteConnecting callback failed: {e}"),
+            );
+        }
+        Some(())
+    });
+}
+
 /// Registers the service instance for protect/establish JNI callbacks.
 /// Called from `TodnetVpnService.onCreate` — no tunnel is established by
 /// registering; that happens only on a TUN connect.
@@ -240,6 +259,7 @@ fn register_service(env: &jni::JNIEnv, this: &jni::objects::JObject) {
     tod_net::process_bypass::set_protect_hook(Some(Arc::new(call_service_protect)));
     tod_net::tun::set_tun_establish_hook(Some(Arc::new(call_service_establish)));
     tod_net::tun::set_tunnel_closed_hook(Some(Arc::new(call_service_tunnel_closed)));
+    tod_net::tun::set_connecting_hook(Some(Arc::new(call_service_connecting)));
     tod_core::secrets::set_android_crypto_hooks(Some(tod_core::secrets::AndroidCryptoHooks {
         encrypt: Arc::new(|data| call_service_secret(true, data)),
         decrypt: Arc::new(|data| call_service_secret(false, data)),
@@ -265,6 +285,7 @@ pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeUnregisterSer
     tod_net::process_bypass::set_protect_hook(None);
     tod_net::tun::set_tun_establish_hook(None);
     tod_net::tun::set_tunnel_closed_hook(None);
+    tod_net::tun::set_connecting_hook(None);
     tod_net::tun::clear_tun_fd();
     tod_core::secrets::set_android_crypto_hooks(None);
     // If a TUN tunnel is still active, the engine must not keep reporting
@@ -772,6 +793,7 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStop(
     tod_net::process_bypass::set_protect_hook(None);
     tod_net::tun::set_tun_establish_hook(None);
     tod_net::tun::set_tunnel_closed_hook(None);
+    tod_net::tun::set_connecting_hook(None);
     tod_net::tun::clear_tun_fd();
     let engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let server = SERVER.lock().unwrap_or_else(|e| e.into_inner()).take();

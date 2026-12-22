@@ -8,6 +8,8 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.net.VpnService;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
@@ -72,6 +74,18 @@ public class TodnetVpnService extends VpnService {
      *  stickiness and boot decisions then follow Rust truth. */
     public void onTunnelClosed() {
         tunnelActive = false;
+    }
+
+    /** PLT-A-09: called from Rust when a connect attempt starts, so the
+     *  service promotes to foreground at initiation instead of at
+     *  establish time (the pre-tunnel window is otherwise killable). */
+    public void promoteConnecting() {
+        new Handler(Looper.getMainLooper()).post(() -> {
+            if (!isForeground) {
+                promoteForeground(getString(R.string.notif_title_connecting),
+                        getString(R.string.notif_text_connecting));
+            }
+        });
     }
 
     private void ensureChannel() {

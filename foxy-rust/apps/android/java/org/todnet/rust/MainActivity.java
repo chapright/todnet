@@ -93,6 +93,24 @@ public class MainActivity extends Activity {
             return launchVpnConsentOrStart();
         }
 
+        /** PLT-A-09: deep-link to this app's system settings (battery /
+         *  background guidance). No exemption is requested — the user
+         *  decides in Settings. */
+        @JavascriptInterface
+        public void openBatterySettings() {
+            runOnUiThread(() -> {
+                try {
+                    Intent intent = new Intent(
+                            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            android.net.Uri.parse("package:" + getPackageName()));
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(intent);
+                } catch (Exception e) {
+                    android.util.Log.w("Todnet", "could not open app settings", e);
+                }
+            });
+        }
+
         @JavascriptInterface
         public void haptic() {
             runOnUiThread(() -> {
