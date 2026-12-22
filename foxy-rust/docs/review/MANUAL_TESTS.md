@@ -98,6 +98,11 @@ app; confirm DNS/proxy are sane **without** relaunching Todnet
 
 Kill a live session and poll `/api/state` through the rebuild: exit
 IP/country/latency/error must be empty until the new probe lands.
+
+## PLT-W-10 — tray notice expiry (Windows VM)
+
+Close to tray, hover the icon (notice showing), wait 10 s idle with no
+clicks: tooltip must revert to the state text on its own.
 On the user's machine: verbose-log timestamps across two connects (normal +
 blocked-reconnect) — warm step must no longer serialise the normal path.
 

@@ -1167,6 +1167,17 @@ pub fn run_window(
     // ControlFlow::Exit (tao exits via process::exit, which would otherwise
     // skip TrayIcon::drop and leave a ghost tray icon behind).
     let mut tray = Some(crate::tray::create_tray(engine, url)?);
+    // PLT-W-10: wake the loop when a tray notice expires so the tooltip
+    // reverts on time instead of sticking while idle.
+    if let Some(tray_ref) = tray.as_ref() {
+        let proxy = window_proxy.clone();
+        crate::tray::set_wake_hook(
+            tray_ref,
+            Arc::new(move || {
+                let _ = proxy.send_event(NativeWindowEvent::TrayWake);
+            }),
+        );
+    }
 
     // Event-driven tray wakeups: muda/tray-icon handlers forward into the
     // event loop instead of the loop polling their channels at 150ms. The

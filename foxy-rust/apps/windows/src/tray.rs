@@ -17,6 +17,18 @@ pub struct Tray {
     toggle: MenuItem,
     last_state: (tod_core::ConnState, bool),
     notice_until: parking_lot::Mutex<Option<std::time::Instant>>,
+    /// PLT-W-10: posts an event-loop wake at notice expiry (the loop
+    /// otherwise sleeps in ControlFlow::Wait and the tooltip never reverts).
+    wake_hook: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+/// Register the event-loop wake-up used to expire tray notices on time.
+pub fn set_wake_hook(tray: &Tray, hook: Arc<dyn Fn() + Send + Sync>) {
+    *tray.wake_hook.lock() = Some(hook);
+}
+
+fn notice_expired(until: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    until.is_some_and(|deadline| deadline <= now)
 }
 
 /// Small-icon size in physical pixels for the current system DPI
@@ -97,6 +109,7 @@ pub fn create_tray(engine: &Arc<Engine>, _url: &str) -> anyhow::Result<Tray> {
         toggle,
         last_state: (st.state, st.blocked),
         notice_until: parking_lot::Mutex::new(None),
+        wake_hook: parking_lot::Mutex::new(None),
     })
 }
 
@@ -200,10 +213,7 @@ pub fn poll_events(
         *tray.notice_until.lock() = None;
     }
     // Restore the normal tooltip after a transient notice.
-    let expired = tray
-        .notice_until
-        .lock()
-        .is_some_and(|until| until <= std::time::Instant::now());
+    let expired = notice_expired(*tray.notice_until.lock(), std::time::Instant::now());
     if expired {
         *tray.notice_until.lock() = None;
         let (_, tooltip) = tray_label_and_tip(tray.last_state.0, tray.last_state.1);
@@ -222,13 +232,41 @@ pub fn notify(tray: &Tray, title: &str, text: &str) {
         format!("{title} — {text}")
     };
     let _ = tray._tray.set_tooltip(Some(&message));
-    *tray.notice_until.lock() = Some(std::time::Instant::now() + std::time::Duration::from_secs(6));
+    let ttl = std::time::Duration::from_secs(6);
+    *tray.notice_until.lock() = Some(std::time::Instant::now() + ttl);
+    // PLT-W-10: schedule the expiry wake — the event loop sleeps in
+    // ControlFlow::Wait, so without this the notice tooltip sticks until
+    // the next unrelated event. An earlier wake from a superseded notice
+    // just re-checks `notice_expired` and leaves the newer notice alone.
+    if let Some(hook) = tray.wake_hook.lock().clone() {
+        std::thread::spawn(move || {
+            std::thread::sleep(ttl + std::time::Duration::from_millis(100));
+            hook();
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::tray_label_and_tip;
+    use super::{notice_expired, tray_label_and_tip};
     use tod_core::ConnState;
+
+    #[test]
+    fn notice_expiry_predicate_boundaries() {
+        // PLT-W-10: expiry is a pure deadline check; the scheduled wake
+        // (notify) is what guarantees this gets evaluated while idle.
+        let now = std::time::Instant::now();
+        assert!(!notice_expired(None, now));
+        assert!(!notice_expired(
+            Some(now + std::time::Duration::from_secs(6)),
+            now
+        ));
+        assert!(notice_expired(Some(now), now));
+        assert!(notice_expired(
+            Some(now - std::time::Duration::from_millis(1)),
+            now
+        ));
+    }
 
     #[test]
     fn label_and_tip_per_state() {
