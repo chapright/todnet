@@ -512,3 +512,8 @@ blocked-reconnect) — warm step must no longer serialise the normal path.
 1. Start Todnet connected (TUN proxy mode is enough), run the newer installer over it: old copy should exit via --quit and the installer proceeds without the application-running prompt (mutex poll, up to 12 s).
 2. Install an older version over a newer one: expect the downgrade warning dialog; No aborts.
 3. Note: ISCC not available on dev host - Todnet.iss not compiled here; CI smoke now also asserts Run-key/proxy/NRPT cleanliness after uninstall.
+
+## RES-W-06 - Legacy Roaming WebView2 profile cleanup (Windows VM)
+
+1. Fresh VM install -> upgrade path -> check profile dirs: expect one active profile tree; if a legacy Roaming webview2 exists, startup log shows its size and freed cache bytes, legacy Default state intact.
+2. Measure with Get-ChildItem -Recurse before/after; disk cache bound 64 MiB via WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS.

@@ -652,6 +652,88 @@ fn webview2_pv_acceptable(version: &str) -> bool {
     !v.is_empty() && v != "0.0.0.0"
 }
 
+/// RES-W-06: cache subdirectories (relative to a WebView2 user-data folder)
+/// that are safe to delete from an orphaned legacy profile: they are pure
+/// caches the runtime recreates, unlike the profile's own state files.
+const LEGACY_PROFILE_CACHE_SUBDIRS: [&str; 11] = [
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "GrShaderCache",
+    "component_crx_cache",
+    "ShaderCache",
+    "DawnCache",
+    "EBWebView\\GrShaderCache",
+    "EBWebView\\component_crx_cache",
+    "EBWebView\\Default\\Cache",
+    "EBWebView\\Default\\Code Cache",
+];
+
+/// Total size in bytes of a directory tree, capped at `max_entries` files
+/// visited (a runaway walk must never stall startup).
+fn dir_total_size_capped(root: &std::path::Path, max_entries: usize) -> u64 {
+    let mut total: u64 = 0;
+    let mut seen = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > max_entries {
+                return total;
+            }
+            let path = entry.path();
+            match entry.metadata() {
+                Ok(md) if md.is_dir() => stack.push(path),
+                Ok(md) => total = total.saturating_add(md.len()),
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
+/// RES-W-06: delete known-cache subdirs of the legacy Roaming WebView2
+/// profile, gated on the active (Local) profile actually being in use
+/// (its `EBWebView` marker exists) — never delete from a live profile.
+/// Returns bytes freed. No-op when the two paths are the same.
+fn cleanup_legacy_webview_profile(active: &std::path::Path, legacy: &std::path::Path) -> u64 {
+    if active == legacy || !legacy.exists() {
+        return 0;
+    }
+    if !active.join("EBWebView").exists() {
+        tod_core::log::debug_at(
+            tod_core::log::Layer::Platform,
+            "legacy Roaming WebView2 profile found but the Local profile is not established yet; leaving it alone",
+        );
+        return 0;
+    }
+    let mut freed = 0u64;
+    for sub in LEGACY_PROFILE_CACHE_SUBDIRS {
+        let target = legacy.join(sub);
+        if target.exists() {
+            freed = freed.saturating_add(dir_total_size_capped(&target, 20_000));
+            let _ = std::fs::remove_dir_all(&target);
+        }
+    }
+    freed
+}
+
+/// RES-W-06: `--disk-cache-size` browser argument (64 MiB bound on the
+/// HTTP cache), appended to any user-supplied additional arguments unless
+/// the user already set a cache size themselves.
+fn disk_cache_browser_args(existing: Option<String>) -> String {
+    const ARG: &str = "--disk-cache-size=67108864";
+    match existing {
+        Some(v) if v.contains("disk-cache-size") => v,
+        Some(v) if v.trim().is_empty() => ARG.to_string(),
+        Some(v) => format!("{v} {ARG}"),
+        None => ARG.to_string(),
+    }
+}
+
 /// WebView2 is a runtime dependency, but the installer does not bootstrap it.
 /// Detect a missing runtime before building the WebView so the user gets a
 /// clear message instead of an app window that never appears.
@@ -1455,9 +1537,29 @@ pub fn run_window(
         .map(|d| std::path::PathBuf::from(d).join("Todnet").join("webview2"))
         .unwrap_or_else(|| tod_core::appdir::path("webview2"));
     let _ = std::fs::create_dir_all(&profile);
+    // RES-W-06: an older build kept the profile in Roaming (%APPDATA%);
+    // that tree is now orphaned when LOCALAPPDATA is set. Clean its known
+    // cache subdirs (gated on the Local profile being established) so the
+    // ~100 MB duplicate does not linger forever, and log it once.
+    let legacy_profile = tod_core::appdir::path("webview2");
+    if legacy_profile.exists() && legacy_profile != profile {
+        let legacy_size = dir_total_size_capped(&legacy_profile, 20_000);
+        let freed = cleanup_legacy_webview_profile(&profile, &legacy_profile);
+        tod_core::log::info_at(
+            tod_core::log::Layer::Platform,
+            format!(
+                "legacy Roaming WebView2 profile at {} was {:.1} MB; removed cache subdirectories freeing {:.1} MB",
+                legacy_profile.display(),
+                legacy_size as f64 / (1024.0 * 1024.0),
+                freed as f64 / (1024.0 * 1024.0),
+            ),
+        );
+    }
     // SAFETY: set before the webview is created, on the main thread.
     unsafe {
         std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &profile);
+        let args = disk_cache_browser_args(std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok());
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args);
     }
 
     // The surface between window creation and the page's first paint. It is
@@ -1873,6 +1975,49 @@ pub fn system_uses_dark_theme() -> bool {
 #[cfg(test)]
 mod tests {
     use super::parse_build_number;
+
+    #[test]
+    fn disk_cache_args_bound_without_clobbering_user_args() {
+        // RES-W-06: default adds the 64 MiB bound exactly once; a user's own
+        // cache size or other args are preserved untouched.
+        use super::disk_cache_browser_args;
+        assert_eq!(disk_cache_browser_args(None), "--disk-cache-size=67108864");
+        assert_eq!(disk_cache_browser_args(Some("  ".into())), "--disk-cache-size=67108864");
+        assert_eq!(
+            disk_cache_browser_args(Some("--force-dark-mode".into())),
+            "--force-dark-mode --disk-cache-size=67108864"
+        );
+        assert_eq!(
+            disk_cache_browser_args(Some("--disk-cache-size=1048576".into())),
+            "--disk-cache-size=1048576"
+        );
+    }
+
+    #[test]
+    fn legacy_profile_cleanup_only_touches_caches_when_active() {
+        // RES-W-06: with an established Local profile, only the listed
+        // cache subdirs of the legacy tree go; state files stay. Without
+        // the EBWebView marker nothing is deleted.
+        use super::cleanup_legacy_webview_profile;
+        let base = std::env::temp_dir().join(format!("todnet-resw06-test-{}", std::process::id()));
+        let active = base.join("active");
+        let legacy = base.join("legacy");
+        let _ = std::fs::remove_dir_all(&base);
+        // Not established yet: cleanup is a no-op.
+        std::fs::create_dir_all(legacy.join("Cache")).unwrap();
+        std::fs::write(legacy.join("Cache").join("f.bin"), b"1234").unwrap();
+        assert_eq!(cleanup_legacy_webview_profile(&active, &legacy), 0);
+        assert!(legacy.join("Cache").exists());
+        // Established: cache freed, non-cache file kept.
+        std::fs::create_dir_all(active.join("EBWebView")).unwrap();
+        std::fs::create_dir_all(legacy.join("Default")).unwrap();
+        std::fs::write(legacy.join("Default").join("Preferences"), b"{}").unwrap();
+        let freed = cleanup_legacy_webview_profile(&active, &legacy);
+        assert_eq!(freed, 4);
+        assert!(!legacy.join("Cache").exists());
+        assert!(legacy.join("Default").join("Preferences").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn webview2_pv_predicate_matches_installer_gate() {
