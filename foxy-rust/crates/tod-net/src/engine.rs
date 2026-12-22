@@ -1070,7 +1070,10 @@ impl Engine {
             // would continue with a stale generation.
             let mut generation = self.generation.lock();
             let mut status = self.status.lock();
-            if status.state == ConnState::Connected || status.state == ConnState::Connecting {
+            if status.state == ConnState::Connected
+                || status.state == ConnState::Connecting
+                || status.state == ConnState::Disconnecting
+            {
                 return Err(format!("already {}", status.state));
             }
             let was_blocked = status.blocked;
@@ -2586,6 +2589,11 @@ impl Engine {
     }
 
     pub async fn disconnect(&self) {
+        // REL-W-07: publish Disconnecting up front (preserving `blocked`)
+        // so UI/tray/API never show a stale Connected through the whole
+        // teardown window. The final Disconnected write below stays
+        // generation-guarded.
+        self.set_state(ConnState::Disconnecting, None);
         // An explicit disconnect is the one path allowed to lift a kill-switch
         // block: the user asked for direct access again.
         self.release_kill_switch().await;
@@ -3503,6 +3511,31 @@ mod tests {
         assert_eq!(err, "already connecting");
         assert!(engine.dialer.blocked.load(Ordering::Relaxed));
         assert!(engine.status().blocked);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disconnect_publishes_disconnecting_while_teardown_is_in_flight() {
+        // REL-W-07: hold the blocked_tun lock so disconnect() pauses inside
+        // release_kill_switch; the published state must already be
+        // Disconnecting (never a stale Connected) during that window.
+        let engine = Arc::new(Engine::new());
+        let guard = engine.blocked_tun.lock();
+        let eng = engine.clone();
+        let task = tokio::spawn(async move {
+            eng.disconnect().await;
+        });
+        let mut saw_disconnecting = false;
+        for _ in 0..200 {
+            if engine.status().state == ConnState::Disconnecting {
+                saw_disconnecting = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(saw_disconnecting, "Disconnecting was never published");
+        drop(guard);
+        task.await.unwrap();
+        assert_eq!(engine.status().state, ConnState::Disconnected);
     }
 
     #[test]
