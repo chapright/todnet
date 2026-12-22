@@ -473,30 +473,58 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
         );
     }
     // ndk-context globals for tod-api's open-url helper (external links).
-    // Promote ApplicationContext (process-lifetime safe) rather than the
-    // Activity itself so recreation or finish() never leaves a stale ref.
-    let ctx_obj = env
-        .call_method(
-            &this,
-            "getApplicationContext",
-            "()Landroid/content/Context;",
-            &[],
-        )
-        .and_then(|v| v.l())
-        .unwrap_or_else(|_| {
-            clear_jni_exception(&mut env, "getApplicationContext");
-            env.new_local_ref(&this).unwrap()
-        });
-    if let Ok(global) = env.new_global_ref(&ctx_obj) {
-        let raw_ctx = global.as_raw() as *mut std::ffi::c_void;
-        *APP_CONTEXT_REF.lock().unwrap_or_else(|e| e.into_inner()) = Some(global);
-        // SAFETY: VM_PTR is the process JavaVM; raw_ctx is the GlobalRef
-        // stored in APP_CONTEXT_REF above (kept alive for the process).
-        unsafe {
-            tod_api::server::init_android_context(
-                VM_PTR.load(std::sync::atomic::Ordering::SeqCst) as *mut std::ffi::c_void,
-                raw_ctx,
-            );
+    // CQ-A-03: promote ApplicationContext (process-lifetime safe) into
+    // APP_CONTEXT_REF **exactly once**. Replacing the stored GlobalRef on a
+    // stop/start cycle would delete the old global while ndk-context (a
+    // `Once`) still points at its raw handle — a dangling, possibly reused
+    // jobject. If the ApplicationContext cannot be obtained, skip context
+    // init entirely (tod-api then errors cleanly on open-url): never fall
+    // back to promoting the Activity, which would pin it for the process.
+    {
+        let mut slot = APP_CONTEXT_REF.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            match env
+                .call_method(
+                    &this,
+                    "getApplicationContext",
+                    "()Landroid/content/Context;",
+                    &[],
+                )
+                .and_then(|v| v.l())
+            {
+                Ok(ctx_obj) => match env.new_global_ref(&ctx_obj) {
+                    Ok(global) => {
+                        let raw_ctx = global.as_raw() as *mut std::ffi::c_void;
+                        *slot = Some(global);
+                        drop(slot);
+                        // SAFETY: VM_PTR is the process JavaVM; raw_ctx is
+                        // the GlobalRef stored in APP_CONTEXT_REF above,
+                        // assigned once and kept for the process lifetime.
+                        unsafe {
+                            tod_api::server::init_android_context(
+                                VM_PTR.load(std::sync::atomic::Ordering::SeqCst)
+                                    as *mut std::ffi::c_void,
+                                raw_ctx,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tod_core::log::error_at(
+                            Layer::Platform,
+                            format!("could not promote application context for open-url: {e}"),
+                        );
+                    }
+                },
+                Err(e) => {
+                    clear_jni_exception(&mut env, "getApplicationContext");
+                    tod_core::log::error_at(
+                        Layer::Platform,
+                        format!(
+                            "could not obtain application context; external links disabled until restart: {e}"
+                        ),
+                    );
+                }
+            }
         }
     }
 

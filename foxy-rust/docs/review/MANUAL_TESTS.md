@@ -65,6 +65,12 @@ integer shade keys (no per-dot string), no backdrop blur over the animated
 flag, single DPR source. CPU% **not measured** (no GUI launch): on the
 user's machine, connect + leave window visible idle 60 s, Task Manager
 renderer/GPU CPU; compare with reduced-motion forced on (delta = cost).
+
+## CQ-A-03 — Android context across stop/start
+
+Device: finish the Activity (swipe away / destroy without keep-alive),
+reopen, tap an external link (create-account / forgot-password) ×20 cycles.
+Expect the browser every time, no crash, no stale-Activity leak.
 On the user's machine: verbose-log timestamps across two connects (normal +
 blocked-reconnect) — warm step must no longer serialise the normal path.
 

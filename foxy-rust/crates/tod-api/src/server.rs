@@ -1534,12 +1534,19 @@ fn open_url(url: &str) -> Result<(), String> {
 /// **global** reference (never a local ref, which becomes invalid when the
 /// JNI call returns) kept alive by the caller for the process lifetime.
 #[cfg(target_os = "android")]
+static ANDROID_CONTEXT_READY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "android")]
 pub unsafe fn init_android_context(vm: *mut std::ffi::c_void, activity: *mut std::ffi::c_void) {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         // SAFETY: `vm` is the process-lifetime JavaVM pointer and `activity`
         // must be a GlobalRef kept alive by the caller for the process.
+        // CQ-A-03: the caller stores that GlobalRef exactly once and never
+        // replaces it, so the pointer ndk-context keeps is stable for the
+        // process lifetime (replacing it would dangle this stored raw ptr).
         unsafe { ndk_context::initialize_android_context(vm, activity) };
+        ANDROID_CONTEXT_READY.store(true, Ordering::SeqCst);
     });
 }
 
@@ -1548,6 +1555,11 @@ pub unsafe fn init_android_context(vm: *mut std::ffi::c_void, activity: *mut std
 fn jni_open_url(url: &str) -> Result<(), String> {
     use jni::objects::{JObject, JValue};
 
+    // CQ-A-03: never call android_context() uninitialized (it panics, and
+    // panic=abort kills the process). Missing context is a clean error.
+    if !ANDROID_CONTEXT_READY.load(Ordering::SeqCst) {
+        return Err("android context not initialized".to_string());
+    }
     let ctx = ndk_context::android_context();
     let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.map_err(|e| e.to_string())?;
     let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
