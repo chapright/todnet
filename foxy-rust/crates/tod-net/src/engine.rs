@@ -1398,9 +1398,17 @@ impl Engine {
     }
 
     /// Restore any transferred suppressed routes and clear their records.
+    /// REL-W-18: the persisted snapshot is cleared only when every route
+    /// came back; on failure it stays for the next launch's recovery.
     fn restore_blocked_routes(&self) {
-        for route in std::mem::take(&mut *self.blocked_routes.lock()).iter() {
-            crate::tun::restore_suppressed_route(route);
+        let routes = std::mem::take(&mut *self.blocked_routes.lock());
+        let mut all_restored = true;
+        for route in &routes {
+            all_restored &= crate::tun::restore_suppressed_route(route);
+        }
+        #[cfg(target_os = "windows")]
+        if !routes.is_empty() && all_restored {
+            crate::tun::netcfg::clear_suppressed_routes_file();
         }
     }
 

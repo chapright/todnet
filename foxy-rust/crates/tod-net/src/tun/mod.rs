@@ -111,11 +111,16 @@ pub type SuppressedRoute = ();
 
 /// Put a suppressed competing default route back (see
 /// `TunHandle::take_suppressed_routes`).
-pub fn restore_suppressed_route(route: &SuppressedRoute) {
+pub fn restore_suppressed_route(route: &SuppressedRoute) -> bool {
     #[cfg(target_os = "windows")]
-    route.restore();
+    {
+        route.restore()
+    }
     #[cfg(not(target_os = "windows"))]
-    let _ = route;
+    {
+        let _ = route;
+        true
+    }
 }
 
 pub struct TunHandle {
@@ -377,11 +382,19 @@ impl TunHandle {
             // Restore any default routes suppressed by the kill switch before
             // removing our own, so the machine is never left with no route.
             let suppressed = std::mem::take(&mut *self.suppressed_routes.lock());
+            let mut all_restored = true;
             for route in suppressed.iter().rev() {
-                route.restore();
+                all_restored &= route.restore();
             }
-            if !suppressed.is_empty() {
+            // REL-W-18: only drop the crash snapshot when every suppressed
+            // route is actually back; otherwise keep it for the next launch.
+            if !suppressed.is_empty() && all_restored {
                 netcfg::clear_suppressed_routes_file();
+            } else if !suppressed.is_empty() {
+                tod_core::log::error_at(
+                    tod_core::log::Layer::Network,
+                    "tun: some suppressed default routes could not be restored; keeping the snapshot for the next launch",
+                );
             }
             // The routes go first: while the default route still points at
             // the adapter, the machine has no way out.
@@ -430,11 +443,17 @@ impl Drop for TunHandle {
                 routes: Vec<netcfg::Route>,
                 if_index: u32,
             ) {
+                let mut all_restored = true;
                 for route in suppressed.iter().rev() {
-                    route.restore();
+                    all_restored &= route.restore();
                 }
-                if !suppressed.is_empty() {
+                if !suppressed.is_empty() && all_restored {
                     netcfg::clear_suppressed_routes_file();
+                } else if !suppressed.is_empty() {
+                    tod_core::log::error_at(
+                        tod_core::log::Layer::Network,
+                        "tun: some suppressed default routes could not be restored on drop; keeping the snapshot for the next launch",
+                    );
                 }
                 for route in routes.iter().rev() {
                     route.remove();

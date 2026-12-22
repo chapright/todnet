@@ -299,8 +299,12 @@ impl DefaultRoute {
         );
     }
 
-    /// Put the route back when the block is lifted.
-    pub fn restore(&self) {
+    /// Put the route back when the block is lifted. Returns false when both
+    /// the native add and the `route.exe` fallback failed, so callers can
+    /// keep the crash-recovery snapshot instead of deleting the only record
+    /// of a route still missing from the OS table (REL-W-18). Already-exists
+    /// counts as success (`add_ip_forward` maps ERROR_OBJECT_ALREADY_EXISTS).
+    pub fn restore(&self) -> bool {
         if add_ip_forward(
             Ipv4Addr::UNSPECIFIED,
             0,
@@ -310,17 +314,18 @@ impl DefaultRoute {
         )
         .is_ok()
         {
-            return;
+            return true;
         }
         let idx = self.if_index.to_string();
         let gw = self.gateway.to_string();
         let metric = self.metric.to_string();
-        let _ = run_hidden(
+        run_hidden(
             "route",
             &[
                 "add", "0.0.0.0", "mask", "0.0.0.0", &gw, "metric", &metric, "if", &idx,
             ],
-        );
+        )
+        .is_ok()
     }
 }
 
@@ -1472,34 +1477,87 @@ pub fn remove_nrpt_rule() {
     );
 }
 
+/// Parse a persisted suppressed-route snapshot. Err on any corruption
+/// (bad JSON, unparsable gateway) so the caller keeps the file for the next
+/// launch instead of silently discarding the only record (REL-W-18).
+fn parse_persisted_routes(bytes: &[u8]) -> Result<Vec<DefaultRoute>, String> {
+    let saved: Vec<PersistedRoute> =
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid snapshot: {e}"))?;
+    let mut routes = Vec::with_capacity(saved.len());
+    for r in saved {
+        let gw = r
+            .gateway
+            .parse::<Ipv4Addr>()
+            .map_err(|e| format!("invalid gateway {:?} in snapshot: {e}", r.gateway))?;
+        routes.push(DefaultRoute {
+            if_index: r.if_index,
+            gateway: gw,
+            metric: r.metric,
+        });
+    }
+    Ok(routes)
+}
+
+/// REL-W-18: the snapshot may be deleted only when every route was restored.
+fn snapshot_fully_restored(results: &[bool]) -> bool {
+    results.iter().all(|r| *r)
+}
+
 /// Remove block rules left behind by a previous crashed process, and restore
 /// any physical default routes suppressed by a kill-switch block.
+/// REL-W-18: the snapshot file is deleted only when it parsed and every
+/// restore succeeded; a corrupt file or a failed restore keeps it (and logs
+/// an error) so the next launch retries — restore is idempotent.
 pub fn recover_block_rules() {
     unblock_ipv6();
     remove_ipv6_sinkhole();
     remove_nrpt_rule();
     let path = tod_core::appdir::path(KILLSWITCH_RESTORE_FILE);
-    if let Ok(bytes) = std::fs::read(&path) {
-        if let Ok(saved) = serde_json::from_slice::<Vec<PersistedRoute>>(&bytes) {
-            for r in saved {
-                if let Ok(gw) = r.gateway.parse::<Ipv4Addr>() {
-                    let dr = DefaultRoute {
-                        if_index: r.if_index,
-                        gateway: gw,
-                        metric: r.metric,
-                    };
-                    dr.restore();
-                    tod_core::log::info_at(
-                        tod_core::log::Layer::Network,
-                        format!(
-                            "recovered suppressed default route on if={} via {}",
-                            dr.if_index, dr.gateway
-                        ),
-                    );
-                }
-            }
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            tod_core::log::error_at(
+                tod_core::log::Layer::Network,
+                format!("could not read the kill-switch route snapshot ({e}); keeping it for the next launch"),
+            );
+            return;
         }
-        let _ = std::fs::remove_file(path);
+    };
+    let saved = match parse_persisted_routes(&bytes) {
+        Ok(saved) => saved,
+        Err(e) => {
+            tod_core::log::error_at(
+                tod_core::log::Layer::Network,
+                format!("kill-switch route snapshot is unusable ({e}); keeping {KILLSWITCH_RESTORE_FILE} so the suppressed routes are not forgotten"),
+            );
+            return;
+        }
+    };
+    let mut results = Vec::with_capacity(saved.len());
+    for dr in &saved {
+        let ok = dr.restore();
+        if ok {
+            tod_core::log::info_at(
+                tod_core::log::Layer::Network,
+                format!(
+                    "recovered suppressed default route on if={} via {}",
+                    dr.if_index, dr.gateway
+                ),
+            );
+        } else {
+            tod_core::log::error_at(
+                tod_core::log::Layer::Network,
+                format!(
+                    "could not restore suppressed default route on if={} via {}; snapshot kept for the next launch",
+                    dr.if_index, dr.gateway
+                ),
+            );
+        }
+        results.push(ok);
+    }
+    if snapshot_fully_restored(&results) {
+        let _ = std::fs::remove_file(&path);
     }
 }
 
@@ -1727,6 +1785,33 @@ mod tests {
             &mk("Wi-Fi", true, 71, gw),
             ADAPTER_NAME
         ));
+    }
+
+    #[test]
+    fn persisted_route_snapshot_parses_and_rejects_corruption() {
+        // REL-W-18: a valid snapshot round-trips; corrupt JSON / a bad
+        // gateway must error so recover_block_rules keeps the file.
+        let good = br#"[{"if_index":7,"gateway":"192.168.1.1","metric":25}]"#;
+        let routes = parse_persisted_routes(good).expect("valid snapshot");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].if_index, 7);
+        assert_eq!(routes[0].gateway, Ipv4Addr::new(192, 168, 1, 1));
+        assert_eq!(routes[0].metric, 25);
+        assert!(parse_persisted_routes(b"not json").is_err());
+        assert!(parse_persisted_routes(
+            br#"[{"if_index":7,"gateway":"999.1.1.1","metric":25}]"#
+        )
+        .is_err());
+        assert!(parse_persisted_routes(b"[]").expect("empty").is_empty());
+    }
+
+    #[test]
+    fn snapshot_is_deleted_only_when_every_restore_succeeded() {
+        // REL-W-18: any failed restore keeps the snapshot for next launch.
+        assert!(snapshot_fully_restored(&[]));
+        assert!(snapshot_fully_restored(&[true, true]));
+        assert!(!snapshot_fully_restored(&[true, false]));
+        assert!(!snapshot_fully_restored(&[false]));
     }
 
     #[test]

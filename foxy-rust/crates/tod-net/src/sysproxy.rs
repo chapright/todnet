@@ -72,6 +72,14 @@ impl SystemProxy {
         let mut inner = p.inner.lock();
         inner.snapshot = Some(snap);
         let ok = restore_snapshot(inner.snapshot.as_ref().unwrap());
+        if !ok {
+            // REL-W-18: keep the snapshot (never deleted on failure) and say
+            // so at error level — the next launch retries the same restore.
+            tod_core::log::error_at(
+                tod_core::log::Layer::Platform,
+                "could not restore the system proxy from the crash-recovery snapshot; the snapshot was kept for the next launch",
+            );
+        }
         if ok {
             if let Err(e) = std::fs::remove_file(&path) {
                 tod_core::log::warn_at(

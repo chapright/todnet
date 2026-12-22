@@ -458,3 +458,9 @@ blocked-reconnect) — warm step must no longer serialise the normal path.
 1. Dual-stack Windows host: connect TUN, run `route print -6` - `::/0` via Todnet must be best-metric (GetBestRoute2 verified at install; sinkhole-failure injection must refuse connect with kill switch on and show ipv6Unprotected warning when off).
 2. Deliver a late global IPv6 address after connect (DHCPv6/network toggle): ipv6Unprotected warning must appear without reconnect.
 3. Android device on dual-stack network: v6-preferring app first connection tunnel-up vs down - expect ICMPv6 unreachable/fast IPv4 fallback rather than silent spin.
+
+## REL-W-18 - Corrupt/failed restore snapshots kept (Windows VM)
+
+1. In a VM appdir, write a corrupt `killswitch-restore.json`, launch: file must remain and an error must be logged (not silently deleted).
+2. With a valid snapshot for a nonexistent interface, launch: restore fails, file kept, error logged; next launch retries.
+3. Normal path: kill-switch block -> disconnect restores routes and removes the snapshot.
