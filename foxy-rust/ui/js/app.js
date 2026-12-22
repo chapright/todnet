@@ -374,14 +374,15 @@ async function refreshState() {
     const blocked = !!st.blocked;
     const verifying = s === 'connected' && !!st.verifying;
     const exitErr = s === 'connected' && typeof st.exitError === 'string' && !!st.exitError.trim();
-    const annKey = `${s}:${blocked}:${verifying}:${exitErr}`;
+    const connErr = s === 'connected' && typeof st.error === 'string' && !!st.error.trim();
+    const annKey = `${s}:${blocked}:${verifying}:${exitErr}:${connErr}`;
     if (annKey !== lastAnnounced) {
       lastAnnounced = annKey;
       const lr = document.getElementById('liveRegion');
       if (lr && prevStatus !== undefined) {
         if (blocked) lr.textContent = t('state.blocked');
         else if (verifying) lr.textContent = t('state.verifying');
-        else if (exitErr) lr.textContent = t('state.degraded');
+        else if (exitErr || connErr) lr.textContent = t('state.degraded');
         else lr.textContent = t(`state.${s}`);
       }
     }
@@ -1014,7 +1015,11 @@ function buildVpnView() {
     const connected = s === 'connected';
     const verifying = connected && !!st.verifying;
     const exitErr = typeof st.exitError === 'string' && st.exitError.trim();
-    const degraded = connected && !!exitErr;
+    // UX-W-01: an engine error recorded while staying Connected (e.g. a
+    // protection step failed) must degrade the presentation exactly like
+    // an exit-probe failure — never a green "Protected".
+    const connErr = connected && typeof st.error === 'string' && !!st.error.trim();
+    const degraded = connected && (!!exitErr || !!connErr);
     const busy = s === 'connecting' || s === 'disconnecting' || connectInFlight || disconnectInFlight;
     const err = s === 'error';
     const tone = st.blocked
@@ -1037,7 +1042,9 @@ function buildVpnView() {
     else if (connected) {
       hint = st.verifying
         ? t('hint.verifying')
-        : (degraded ? t('exit.failedText') : (st.mode === 'tun' ? t('hint.tun') : (state.platform === 'android' ? t('hint.proxyAndroid') : t('hint.proxy'))));
+        : (degraded
+          ? (exitErr ? t('exit.failedText') : describeError(st.error || '').text)
+          : (st.mode === 'tun' ? t('hint.tun') : (state.platform === 'android' ? t('hint.proxyAndroid') : t('hint.proxy'))));
     } else if (err) hint = describeError(st.error || '').text;
     setText(subEl, hint);
 
@@ -1129,7 +1136,7 @@ function buildVpnView() {
     }
 
     // Notices (only on error / blocked / offline)
-    const nKey = offline ? 'offline' : (err ? `err:${st.error}` : '');
+    const nKey = offline ? 'offline' : (err ? `err:${st.error}` : (connErr ? `connerr:${st.error}` : ''));
     if (nKey !== noticeKey) {
       noticeKey = nKey;
       noticeBox.hidden = !nKey;
@@ -1162,6 +1169,19 @@ function buildVpnView() {
         noticeBox.replaceChildren(
           el('div', {}, [el('div', { class: 'notice-title', text: t('state.error') }), el('div', { class: 'notice-text', text: errText })]),
           el('div', { class: 'notice-actions' }, actions),
+        );
+      } else if (connErr) {
+        // UX-W-01: Connected but degraded — warn in place (never the
+        // green Protected treatment), with the mapped reason visible.
+        noticeBox.className = 'notice is-warn';
+        noticeBox.replaceChildren(
+          el('div', {}, [
+            el('div', { class: 'notice-title', text: t('state.degraded') }),
+            el('div', { class: 'notice-text', text: describeError(st.error || '').text }),
+          ]),
+          el('div', { class: 'notice-actions' }, [
+            btn(t('set.diag'), { variant: 'ghost', size: 'sm', onClick: async () => copyText(await endpoints.diagnostics(), t('set.diagCopied')) }),
+          ]),
         );
       }
     }

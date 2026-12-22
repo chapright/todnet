@@ -1475,9 +1475,9 @@ impl Engine {
             }
             *self.session.lock() = Some(session.clone());
             self.dialer.note_session_published();
-            // Android: let a self-inflicted packet-pump death transition the
-            // engine out of Connected instead of blackholing silently.
-            #[cfg(target_os = "android")]
+            // Let a self-inflicted packet-forwarder death (Android pump
+            // EOF, Windows IP-stack stop) transition the engine out of
+            // Connected instead of blackholing silently (REL-W-03).
             crate::tun::set_tunnel_lost_hook(std::sync::Arc::downgrade(self));
             match crate::tun::start_tun(
                 self.dialer.clone(),

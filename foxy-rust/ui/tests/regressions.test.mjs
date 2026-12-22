@@ -259,6 +259,16 @@ test('Android CSS hides Windows-only rows from first paint and uses lighter blur
   assert.match(css, /overscroll-behavior:\s*contain/);
 });
 
+test('connected-with-error renders degraded, never Protected (UX-W-01)', () => {
+  const app = source('js/app.js');
+  // A non-empty st.error while Connected must feed the degraded tone, the
+  // hint text, a warn notice, and the live-region announcement.
+  assert.match(app, /const connErr = connected && typeof st\.error === 'string'/);
+  assert.match(app, /const degraded = connected && \(!!exitErr \|\| !!connErr\)/);
+  assert.match(app, /connerr:\$\{st\.error\}/);
+  assert.match(app, /s === 'connected' && typeof st\.error === 'string'/);
+});
+
 test('Android mode dialog does not offer Restart as Admin', () => {
   const app = source('js/app.js');
   assert.match(app, /function openTunDialog\(\)[\s\S]*state\.platform === 'android'/);

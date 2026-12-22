@@ -5,5 +5,11 @@
     <string name="notif_title">Todnet connected</string>
     <string name="notif_text_protected">Protected</string>
     <string name="notif_text_connecting">Connecting…</string>
+    <string name="notif_title_connecting">Todnet connecting</string>
+    <string name="notif_title_blocked">Todnet blocked</string>
+    <string name="notif_text_blocked">Traffic blocked (kill switch) — tap to reconnect</string>
+    <string name="notif_title_problem">Todnet connection problem</string>
+    <string name="notif_text_degraded">Connected but degraded — tap to check</string>
+    <string name="notif_text_error">Connection failed — tap to retry</string>
     <string name="vpn_denied">VPN permission denied — system-wide tunnel unavailable. You can grant it any time from system Settings > VPN.</string>
 </resources>

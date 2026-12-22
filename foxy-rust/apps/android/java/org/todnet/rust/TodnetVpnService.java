@@ -72,14 +72,15 @@ public class TodnetVpnService extends VpnService {
         }
     }
 
-    private Notification buildNotification(String text) {
+    private Notification buildNotification(String title, String text) {
         Intent open = new Intent(this, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent pi = PendingIntent.getActivity(
                 this, 0, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle(getString(R.string.notif_title))
+                .setContentTitle(title != null && !title.isEmpty() ? title
+                        : getString(R.string.notif_title))
                 .setContentText(text != null && !text.isEmpty() ? text
                         : getString(R.string.notif_text_protected))
                 .setSmallIcon(R.drawable.ic_vpn_notification)
@@ -89,9 +90,9 @@ public class TodnetVpnService extends VpnService {
                 .build();
     }
 
-    private void promoteForeground(String text) {
+    private void promoteForeground(String title, String text) {
         ensureChannel();
-        Notification n = buildNotification(text);
+        Notification n = buildNotification(title, text);
         try {
             if (Build.VERSION.SDK_INT >= 34) {
                 startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
@@ -160,7 +161,8 @@ public class TodnetVpnService extends VpnService {
         if (tunnel == null) {
             return -1;
         }
-        promoteForeground("Protected");
+        promoteForeground(getString(R.string.notif_title_connecting),
+                getString(R.string.notif_text_connecting));
         int fd = tunnel.detachFd();
         tunnel = null;
         tunnelActive = true;
@@ -267,20 +269,36 @@ public class TodnetVpnService extends VpnService {
                         }
                         JSONObject status = new JSONObject(body.toString());
                         String state = status.optString("state");
-                        boolean connectingOrBlocked = "connecting".equals(state)
-                                || status.optBoolean("blocked", false);
-                        if ("connected".equals(state)) {
+                        boolean blocked = status.optBoolean("blocked", false);
+                        // UX-W-01/UX-A-01: the shade must tell the truth in
+                        // every state — never "connected/Protected" for a
+                        // connecting, blocked, degraded, or failed tunnel.
+                        String statusError = status.optString("error", "");
+                        String exitError = status.optString("exitError", "");
+                        boolean degraded = ("connected".equals(state))
+                                && ((!statusError.isEmpty() && !"null".equals(statusError))
+                                || (!exitError.isEmpty() && !"null".equals(exitError)));
+                        if ("error".equals(state)) {
+                            promoteForeground(getString(R.string.notif_title_problem),
+                                    getString(R.string.notif_text_error));
+                        } else if (blocked) {
+                            promoteForeground(getString(R.string.notif_title_blocked),
+                                    getString(R.string.notif_text_blocked));
+                        } else if (degraded) {
+                            promoteForeground(getString(R.string.notif_title_problem),
+                                    getString(R.string.notif_text_degraded));
+                        } else if ("connected".equals(state)) {
                             String country = null;
                             JSONObject loc = status.optJSONObject("location");
                             if (loc != null) {
                                 country = loc.optString("countryName", null);
                             }
-                            promoteForeground(country != null && !country.isEmpty()
-                                    ? country : getString(R.string.notif_text_protected));
-                        } else if (connectingOrBlocked) {
-                            if (!isForeground) {
-                                promoteForeground(getString(R.string.notif_text_connecting));
-                            }
+                            promoteForeground(getString(R.string.notif_title),
+                                    country != null && !country.isEmpty()
+                                            ? country : getString(R.string.notif_text_protected));
+                        } else if ("connecting".equals(state) || "disconnecting".equals(state)) {
+                            promoteForeground(getString(R.string.notif_title_connecting),
+                                    getString(R.string.notif_text_connecting));
                         } else {
                             demoteForeground();
                         }

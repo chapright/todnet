@@ -43,3 +43,15 @@ fix pass; these are for the user's device(s).
    network becoming usable, without pressing Connect.
 3. Explicit disconnect stays disconnected: disconnect, toggle network,
    confirm no auto-reconnect happens.
+
+## UX-W-01 / REL-W-03 — silent breakage must look broken
+
+1. Windows TUN: connect, then kill the forwarder's stack path via a debug
+   build/fault injection (or block the Wintun adapter) — UI must leave
+   "Protected" (engine Error/blocked or degraded warn), never stay green.
+2. Degraded display: with `st.error` set while Connected (fault-inject a
+   proxy-apply failure), hero must show warn/degraded + mapped reason +
+   notice, and screen reader must announce degraded.
+3. Android: shade notification in connected / connecting / blocked /
+   degraded / error states must match the in-app state text; Error must
+   show the problem notification, not vanish or say "connected".

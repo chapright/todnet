@@ -937,15 +937,14 @@ pub fn provide_tun_fd(fd: i32) {
     android::provide_tun_fd(fd);
 }
 
-/// Engine hook notified when the Android packet pump dies on its own
-/// (reader EOF/error): without it the engine keeps reporting Connected
-/// while every packet is blackholed.
-#[cfg(target_os = "android")]
+/// Engine hook notified when the packet forwarder/pump dies on its own
+/// (Android reader EOF/error, Windows IP-stack stop): without it the
+/// engine keeps reporting Connected while every packet is blackholed
+/// (REL-W-03 / UX-W-01).
 static TUNNEL_LOST_HOOK: std::sync::OnceLock<
     std::sync::Mutex<Option<std::sync::Weak<crate::engine::Engine>>>,
 > = std::sync::OnceLock::new();
 
-#[cfg(target_os = "android")]
 pub fn set_tunnel_lost_hook(engine: std::sync::Weak<crate::engine::Engine>) {
     let slot = TUNNEL_LOST_HOOK.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(mut guard) = slot.lock() {
@@ -953,7 +952,6 @@ pub fn set_tunnel_lost_hook(engine: std::sync::Weak<crate::engine::Engine>) {
     }
 }
 
-#[cfg(target_os = "android")]
 pub(crate) fn notify_tunnel_lost(reason: &str) {
     let hook = TUNNEL_LOST_HOOK.get();
     let engine = hook
@@ -967,7 +965,7 @@ pub(crate) fn notify_tunnel_lost(reason: &str) {
     } else {
         tod_core::log::warn_at(
             tod_core::log::Layer::Network,
-            format!("tun(android): pump died ({reason}) but no engine hook is registered"),
+            format!("tun: packet forwarder died ({reason}) but no engine hook is registered"),
         );
     }
 }
@@ -1376,6 +1374,19 @@ async fn forward_loop(
                             tod_core::log::Layer::Network,
                             format!("tun: the IP stack stopped: {e}"),
                         );
+                        // REL-W-03: an unexpected forwarder death must reach
+                        // the engine — otherwise the adapter stays up,
+                        // packets blackhole, and the UI keeps claiming
+                        // Connected (H2 keepalive does not depend on the
+                        // stack). Deliberate close/drain never reach here
+                        // as an error break, but guard anyway.
+                        if !closing.load(std::sync::atomic::Ordering::SeqCst)
+                            && !drain.load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            notify_tunnel_lost(
+                                "the TUN packet forwarder stopped (IP stack error)",
+                            );
+                        }
                         break;
                     }
                 }

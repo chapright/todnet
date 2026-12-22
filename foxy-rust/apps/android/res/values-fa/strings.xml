@@ -5,5 +5,11 @@
     <string name="notif_title">Todnet متصل شد</string>
     <string name="notif_text_protected">محافظت‌شده</string>
     <string name="notif_text_connecting">در حال اتصال…</string>
+    <string name="notif_title_connecting">Todnet در حال اتصال</string>
+    <string name="notif_title_blocked">Todnet مسدود شد</string>
+    <string name="notif_text_blocked">ترافیک مسدود است (Kill Switch) — برای اتصال مجدد لمس کنید</string>
+    <string name="notif_title_problem">مشکل اتصال Todnet</string>
+    <string name="notif_text_degraded">متصل است اما با مشکل — برای بررسی لمس کنید</string>
+    <string name="notif_text_error">اتصال ناموفق بود — برای تلاش دوباره لمس کنید</string>
     <string name="vpn_denied">مجوز VPN رد شد — تونل سراسری در دسترس نیست. هر زمان می‌توانید آن را از تنظیمات سیستم &gt; VPN اعطا کنید.</string>
 </resources>
