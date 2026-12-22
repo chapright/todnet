@@ -20,6 +20,31 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static QUIT_READY: AtomicBool = AtomicBool::new(false);
 static SUBCLASS_ENGINE: std::sync::Mutex<Option<Arc<Engine>>> = std::sync::Mutex::new(None);
+static SUBCLASS_STATE: std::sync::Mutex<Option<Arc<AppState>>> = std::sync::Mutex::new(None);
+
+/// Registered window messages a second Todnet copy uses to ask this one to
+/// show / quit (SEC-W-01: replaces the plaintext api-token file for the
+/// GUI-to-GUI single-instance hand-off). Accepted only from a window whose
+/// owning process image is this same executable (see
+/// `find_existing_todnet_window`).
+static SHOW_MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+static QUIT_MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+fn show_msg() -> u32 {
+    *SHOW_MSG.get_or_init(|| unsafe {
+        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(
+            windows::core::w!("Todnet.Show.v1"),
+        )
+    })
+}
+
+fn quit_msg() -> u32 {
+    *QUIT_MSG.get_or_init(|| unsafe {
+        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(
+            windows::core::w!("Todnet.Quit.v1"),
+        )
+    })
+}
 
 const WM_ENDSESSION: u32 = 0x0016;
 const WM_POWERBROADCAST: u32 = 0x0218;
@@ -34,6 +59,30 @@ unsafe extern "system" fn lifecycle_subclass_proc(
     _uid: usize,
     _ref_data: usize,
 ) -> windows::Win32::Foundation::LRESULT {
+    // Second-copy hand-off (see SHOW_MSG/QUIT_MSG). ShowWindow here runs on
+    // the window's own thread via the subclass, so no cross-thread promise
+    // is needed; quit goes through the same hook `/api/quit` uses.
+    if show_msg() != 0 && msg == show_msg() {
+        unsafe {
+            let _ = if IsIconic(hwnd).as_bool() {
+                ShowWindow(hwnd, SW_RESTORE)
+            } else {
+                ShowWindow(hwnd, SW_SHOW)
+            };
+            let _ = SetForegroundWindow(hwnd);
+        }
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    if quit_msg() != 0 && msg == quit_msg() {
+        if let Ok(guard) = SUBCLASS_STATE.lock() {
+            if let Some(state) = guard.as_ref() {
+                if let Some(f) = state.hooks.on_quit.lock().as_ref() {
+                    f();
+                }
+            }
+        }
+        return windows::Win32::Foundation::LRESULT(0);
+    }
     match msg {
         WM_ENDSESSION if wparam.0 != 0 => {
             // Best-effort synchronous cleanup before Windows terminates us on
@@ -226,9 +275,83 @@ pub fn acquire_single_instance_wait(wait: std::time::Duration) -> Option<Instanc
     }
 }
 
+/// Find the running GUI copy's main window by title, and only trust it
+/// when the owning process image is this same executable — a lookalike
+/// window owned by another program must never receive our show/quit
+/// messages. Best effort (SEC-W-01 replaced the token-file hand-off).
+fn find_existing_todnet_window() -> Option<HWND> {
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let hwnd = FindWindowW(windows::core::PCWSTR::null(), windows::core::w!("Todnet")).ok()?;
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid as *mut u32));
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        );
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        ok.ok()?;
+        let owner = String::from_utf16_lossy(&buf[..size as usize]);
+        let mine = std::env::current_exe().ok()?;
+        let norm = |p: &str| {
+            std::fs::canonicalize(p)
+                .map(|c| c.to_string_lossy().to_lowercase())
+                .unwrap_or_else(|_| p.to_lowercase())
+        };
+        if norm(&owner) == norm(&mine.to_string_lossy()) {
+            Some(hwnd)
+        } else {
+            None
+        }
+    }
+}
+
+/// Ask the running GUI copy (if any) to quit via its registered quit
+/// window message. Returns true when the message was posted.
+pub fn request_quit_via_window() -> bool {
+    let Some(hwnd) = find_existing_todnet_window() else {
+        return false;
+    };
+    if quit_msg() == 0 {
+        return false;
+    }
+    unsafe { PostMessageW(Some(hwnd), quit_msg(), WPARAM(0), LPARAM(0)).is_ok() }
+}
+
 /// Ask an already-running copy to show its window, when we cannot take the
 /// single-instance lock ourselves. Best effort.
 pub async fn focus_existing_instance() -> bool {
+    // Preferred path (no credential involved): raise the verified GUI
+    // window directly. The API fallback below still serves a headless
+    // instance, which publishes a token file for its operator.
+    if let Some(hwnd) = find_existing_todnet_window() {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                std::process::id(),
+            );
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+        return true;
+    }
     let path = tod_core::appdir::path("port");
     let Ok(data) = std::fs::read_to_string(&path) else {
         return false;
@@ -964,6 +1087,9 @@ pub fn run_window(
     if let Ok(mut slot) = SUBCLASS_ENGINE.lock() {
         *slot = Some(engine.clone());
     }
+    if let Ok(mut slot) = SUBCLASS_STATE.lock() {
+        *slot = Some(state.clone());
+    }
     unsafe {
         let _ = windows::Win32::UI::Shell::SetWindowSubclass(
             HWND(hwnd as *mut _),
@@ -1001,8 +1127,17 @@ pub fn run_window(
     // error must not leave the window invisible: a finished page load is the
     // first fallback, and the timer below is the last one.
     let reveal_proxy = window_proxy.clone();
+    // SEC-W-01: the token-bearing page is only served to a navigation
+    // carrying the boot header, so no other local process can learn the
+    // API token from `GET /`. `with_headers` applies to this initial
+    // load; later API calls carry the token the page reads from its meta.
+    let mut boot_headers = wry::http::HeaderMap::new();
+    if let Ok(v) = wry::http::HeaderValue::from_str(&tod_api::server::api_token(state)) {
+        boot_headers.insert("x-todnet-boot", v);
+    }
     let _webview = WebViewBuilder::new()
         .with_url(url)
+        .with_headers(boot_headers)
         .with_devtools(cfg!(debug_assertions))
         .with_background_color(backdrop)
         .with_on_page_load_handler(move |event, _url| {

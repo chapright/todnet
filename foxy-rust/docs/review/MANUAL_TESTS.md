@@ -1,0 +1,33 @@
+# Manual / device tests needed
+
+Exact steps for findings implemented but only unit-testable here. Nothing on
+this machine's network settings was changed and no phone was used during the
+fix pass; these are for the user's device(s).
+
+## SEC-W-01 — API token must not be learnable over HTTP (Windows GUI)
+
+1. Build `cargo build --release -p todnet-windows`, start `Todnet.exe` (GUI).
+2. From a *second* Windows user account (and from a same-user shell script):
+   read `%APPDATA%\Todnet\port`, then `GET http://<addr>/`, `/anything`, `/api`
+   with a correct `Host` header and no `X-Todnet-Boot`. Expect: **403, empty
+   body, no `todnet-api-token` meta anywhere**.
+3. Confirm the GUI window itself loads normally (boot header sent by the
+   WebView) and the UI works (state poll, connect/disconnect buttons).
+4. Confirm `%APPDATA%\Todnet\api-token` is **absent** while the GUI runs
+   (it is only written by `--headless`).
+5. Start a second copy of `Todnet.exe`: the first copy's window should come
+   to the front (window-message hand-off, no token involved).
+6. `Todnet.exe --quit` should close the running GUI copy.
+7. `Todnet.exe --headless` + `tools/smoke-test.ps1` should still pass
+   (headless intentionally publishes the token file for the operator script).
+
+## REL-W-01 — control-plane pinning across rebuild/renewal (Windows)
+
+1. Connect in TUN mode. Force the upstream edge session to die near pass
+   expiry (or block the edge port in a VM firewall rule) so a rebuild +
+   renewal is needed while the tunnel is down.
+2. Expect: the tunnel recovers **without** a manual disconnect/reconnect
+   (Guardian pass fetches must not route through the dead TUN).
+3. Android: same idea is not applicable unless self-exclusion fails; see
+   REL-A-05 part in the area report — on device, break `protect()` via a
+   debug build if feasible, else skip (code-reviewed only).

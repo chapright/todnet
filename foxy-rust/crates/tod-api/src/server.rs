@@ -2365,10 +2365,9 @@ async fn serve_static(
 ) -> Response {
     // The served page carries the API token, so the static route must hold
     // the same Host line as `/api/*`: a DNS-rebound origin that can read
-    // this response must not learn the credential it needs. (Any local
-    // process can still read the page — loopback is a trusted-code
-    // boundary, documented in the token middleware — but a browser origin
-    // must never be handed the secret.)
+    // this response must not learn the credential it needs. The boot-header
+    // gate below is what keeps the token from any local process that does
+    // not already hold it (SEC-W-01); a browser origin never gets it.
     let expected_host = s.api_host.lock().clone();
     if !expected_host.is_empty() {
         let host = headers
@@ -2386,11 +2385,13 @@ async fn serve_static(
     let served =
         crate::static_files::lookup(target).or_else(|| crate::static_files::lookup("index.html"));
     if let Some((data, mime)) = served {
-        // On Android, loopback is shared across apps, so never serve the
-        // token-bearing HTML document to an unauthenticated GET /. The
-        // hosting MainActivity sends `X-Todnet-Boot: <token>` via
-        // WebView.loadUrl(url, headers); any other app gets 403.
-        if mime.starts_with("text/html") && s.platform == "android" {
+        // Loopback is shared with every local process (on Windows incl.
+        // other users'), so never serve the token-bearing HTML document to
+        // an unauthenticated GET — on any platform. The native hosts send
+        // `X-Todnet-Boot: <token>` on the initial navigation (Android via
+        // WebView.loadUrl headers, Windows via wry `with_headers`); anyone
+        // else gets an empty 403. SEC-W-01.
+        if mime.starts_with("text/html") {
             let boot = headers
                 .get("x-todnet-boot")
                 .and_then(|v| v.to_str().ok())
@@ -2640,17 +2641,46 @@ pub async fn maybe_auto_connect(s: &Arc<AppState>) {
 }
 
 /// Bind the control server on 127.0.0.1 and return (addr, handle).
+///
+/// The API token is never written to disk here (SEC-W-01): the native
+/// hosts receive it in-process (Android over JNI, Windows via the
+/// `AppState` the shell already holds) and present it as the boot header
+/// on the initial navigation. The one exception is the explicitly
+/// operator-invoked headless diagnostics mode (`serve_publishing_token_file`),
+/// whose same-user operator script reads the file to drive `/api/quit`.
 pub async fn serve(
     state: Arc<AppState>,
     port: u16,
 ) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    serve_inner(state, port, false).await
+}
+
+/// Like [`serve`], but also publishes the per-process token to the
+/// `api-token` file. Reserved for the Windows `--headless` diagnostics
+/// service, which has no native WebView to carry the boot header and is
+/// only ever started explicitly by the operator (or the smoke script).
+#[cfg(not(target_os = "android"))]
+pub async fn serve_publishing_token_file(
+    state: Arc<AppState>,
+    port: u16,
+) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    serve_inner(state, port, true).await
+}
+
+async fn serve_inner(
+    state: Arc<AppState>,
+    port: u16,
+    publish_token_file: bool,
+) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let addr = listener.local_addr()?;
     *state.api_host.lock() = addr.to_string();
-    // On Android the token travels over JNI (nativeApiToken), never via a
-    // file other apps could read; only publish it on desktop.
     #[cfg(not(target_os = "android"))]
-    write_api_token_file(&state.api_token);
+    if publish_token_file {
+        write_api_token_file(&state.api_token);
+    }
+    #[cfg(target_os = "android")]
+    let _ = publish_token_file;
     let app = router(state);
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -2658,10 +2688,11 @@ pub async fn serve(
     Ok((addr, handle))
 }
 
-/// Published so a second copy of the app can ask the first one to show its
-/// window. The directory is under the user's profile, which already carries
-/// the profile's user-only ACL; the token itself is never logged or sent to
-/// any other origin. Desktop-only: Android passes the token over JNI.
+/// Published only by the explicit `--headless` diagnostics service (see
+/// `serve_publishing_token_file`), so its operator script can drive the
+/// local API. The GUI never publishes it: the token reaches the WebView
+/// as the boot header, and a second GUI copy focuses the first through
+/// its native window instead (SEC-W-01).
 #[cfg(not(target_os = "android"))]
 fn write_api_token_file(token: &str) {
     let path = tod_core::appdir::path(API_TOKEN_FILE);
@@ -2866,11 +2897,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn served_page_carries_the_token_but_static_files_do_not() {
+    async fn served_page_requires_the_boot_header_on_every_platform() {
+        // SEC-W-01: the token-bearing page must never be served to an
+        // unauthenticated loopback client — on any platform, via `/`, an
+        // unknown path fallback, or the `/api` miss (which the `/api/`
+        // middleware prefix does not cover). Only the native host, which
+        // sends `X-Todnet-Boot`, may receive it.
         let app = router(test_state(HostHooks::default()));
+        for uri in ["/", "/anything", "/api"] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "uri={uri}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(!String::from_utf8_lossy(&body).contains("test-token"), "uri={uri}");
+        }
+
         let response = app
             .clone()
-            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("x-todnet-boot", "test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -2920,6 +2975,7 @@ mod tests {
                 Request::builder()
                     .uri("/")
                     .header("host", "127.0.0.1:4242")
+                    .header("x-todnet-boot", "test-token")
                     .body(Body::empty())
                     .unwrap(),
             )

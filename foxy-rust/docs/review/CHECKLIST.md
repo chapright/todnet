@@ -39,7 +39,7 @@ Statuses: TODO / DONE / DONE-NEEDS-DEVICE-TEST / NOT-REPRODUCED / BLOCKED / NEED
 
 | # | Finding | Sev | Plat | Short title | Status | Commit | How verified |
 |---|---|---|---|---|---|---|---|
-| 1 | SEC-W-01 ⬆FIRST | Critical | W | API token served via `GET /` (any local/cross-user process) + plaintext `api-token` file; same token authorises elevated instance | TODO | | |
+| 1 | SEC-W-01 ⬆FIRST | Critical | W | API token served via `GET /` (any local/cross-user process) + plaintext `api-token` file; same token authorises elevated instance | DONE-NEEDS-DEVICE-TEST | fix(SEC-W-01): boot-header gate on all platforms; no GUI token file | unit: served_page_requires_the_boot_header (failed before: 200 vs 403; passes after); 91 Rust tests pass; windows release + android check build; GUI launch/focus/quit in MANUAL_TESTS |
 | 2 | UX-W-01 ⬆FIRST | Critical | Both | Silent broken tunnel: `st.error` invisible while Connected; Windows forwarder death unnotified; Android shade says "connected" for every state | TODO | | |
 | 3 | REL-A-01 | High | A | Intended-connected not persisted: process death / system Always-on start never reconnects; revoke can false-publish blocked | TODO | | |
 | 4 | REL-A-02 | High | A | QS tile cold-start cannot connect (never starts service/requests consent), silent 6 s failure; tile state mapping wrong | TODO | | |

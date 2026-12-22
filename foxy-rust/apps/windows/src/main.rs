@@ -293,7 +293,10 @@ async fn run_headless(verbose: bool) -> anyhow::Result<()> {
         "windows".to_string(),
         hooks,
     );
-    let (addr, handle) = serve(state.clone(), 0).await?;
+    // Headless diagnostics is the one mode that publishes the token file:
+    // it has no WebView to carry the boot header, and it is only started
+    // explicitly by the operator (SEC-W-01 keeps the GUI from doing so).
+    let (addr, handle) = tod_api::server::serve_publishing_token_file(state.clone(), 0).await?;
     println!("Todnet control server listening on http://{addr}/");
     write_port_file(&addr);
     let sink: Arc<dyn Fn(tod_core::log::LogEntry) + Send + Sync> =
@@ -319,8 +322,21 @@ fn request_quit_via_api() -> bool {
     let token =
         match std::fs::read_to_string(tod_core::appdir::path(tod_api::server::API_TOKEN_FILE)) {
             Ok(t) => t.trim().to_string(),
-            Err(_) => return false,
+            Err(_) => String::new(),
         };
+    if token.is_empty() {
+        // A GUI instance no longer publishes a token file (SEC-W-01); ask
+        // its window to quit instead. The token-file path above remains
+        // for the explicitly-started headless diagnostics service.
+        #[cfg(windows)]
+        {
+            return win32::request_quit_via_window();
+        }
+        #[cfg(not(windows))]
+        {
+            return false;
+        }
+    }
     let socket_addr: std::net::SocketAddr = match addr.parse() {
         Ok(a) => a,
         Err(_) => return false,
