@@ -227,6 +227,12 @@ default route (interface name/index, gateway, metric). A second adapter
 named "Todnet" must not receive our sinkhole/address configuration
 (if_index-addressed paths only).
 
+## PLT-W-09 — session/power events (Windows VM)
+
+Lock/unlock mid-session → probe on unlock (log). Kill Explorer
+(`taskkill /f /im explorer.exe`, relaunch) → tray icon re-appears without
+relaunching Todnet. Headless: suspend/resume → probe logged (REL-W-20).
+
 ## PLT-W-07 — tray failure surfacing + FA tray (Windows VM)
 
 Unelevated, `tunMode=true`, window hidden to tray: tray Connect must show

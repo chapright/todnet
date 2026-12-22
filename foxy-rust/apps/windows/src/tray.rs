@@ -286,6 +286,22 @@ pub fn poll_events(
     false
 }
 
+/// PLT-W-09: re-assert icon + tooltip after Explorer restarts
+/// ("TaskbarCreated") — the old icon vanished with the old shell.
+pub fn reassert(tray: &Tray, fa: bool) {
+    let connected = tray.last_state.0 == tod_core::ConnState::Connected;
+    let _ = tray._tray.set_icon(Some(crate::icons::tray_icon(
+        if connected {
+            crate::icons::APP_ICON
+        } else {
+            crate::icons::TRAY_OFF_ICON
+        },
+        tray_icon_size(),
+    )));
+    let (_, tooltip) = tray_label_and_tip_for(tray.last_state.0, tray.last_state.1, fa);
+    let _ = tray._tray.set_tooltip(Some(tooltip));
+}
+
 /// Show a short tray notice. The tray-icon crate does not expose a balloon
 /// API, so the message is put in the tooltip for a few seconds — it is visible
 /// on hover and, unlike the previous no-op, it is never silently discarded.

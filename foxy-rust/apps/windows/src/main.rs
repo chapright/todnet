@@ -336,6 +336,10 @@ async fn run_headless(verbose: bool) -> anyhow::Result<()> {
         ),
     );
     let engine = Engine::new();
+    // PLT-W-09/REL-W-20: headless power/session watcher (resume probe,
+    // session-end recovery) on a message-only window.
+    #[cfg(windows)]
+    win32::install_headless_power_watcher(&engine);
     let hooks = HostHooks::default();
     // PLT-W-03: headless must apply launch-at-startup changes too (the
     // hook was GUI-only, so a headless save silently wrote no Run value).

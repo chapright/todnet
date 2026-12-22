@@ -50,6 +50,29 @@ const WM_ENDSESSION: u32 = 0x0016;
 const WM_POWERBROADCAST: u32 = 0x0218;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+// PLT-W-09 session/power coverage.
+const WM_QUERYENDSESSION: u32 = 0x0011;
+const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+const WTS_CONSOLE_CONNECT: usize = 1;
+const WTS_REMOTE_CONNECT: usize = 3;
+const WTS_SESSION_LOGON: usize = 5;
+const WTS_SESSION_LOCK: usize = 7;
+const WTS_SESSION_UNLOCK: usize = 8;
+
+static TASKBAR_CREATED_MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+fn taskbar_created_msg() -> u32 {
+    *TASKBAR_CREATED_MSG.get_or_init(|| unsafe {
+        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(
+            windows::core::w!("TaskbarCreated"),
+        )
+    })
+}
+
+/// Event-loop proxy for subclass-posted events (TaskbarCreated).
+static SUBCLASS_PROXY: std::sync::Mutex<
+    Option<tao::event_loop::EventLoopProxy<NativeWindowEvent>>,
+> = std::sync::Mutex::new(None);
 
 unsafe extern "system" fn lifecycle_subclass_proc(
     hwnd: windows::Win32::Foundation::HWND,
@@ -83,14 +106,61 @@ unsafe extern "system" fn lifecycle_subclass_proc(
         }
         return windows::Win32::Foundation::LRESULT(0);
     }
+    // PLT-W-09: session-end query and Explorer-restart broadcast.
+    if msg == WM_QUERYENDSESSION {
+        tod_core::log::info_at(
+            tod_core::log::Layer::Platform,
+            "session ending (WM_QUERYENDSESSION); reaping will run at WM_ENDSESSION",
+        );
+        return windows::Win32::Foundation::LRESULT(1);
+    }
+    if taskbar_created_msg() != 0 && msg == taskbar_created_msg() {
+        if let Ok(guard) = SUBCLASS_PROXY.lock() {
+            if let Some(proxy) = guard.as_ref() {
+                let _ = proxy.send_event(NativeWindowEvent::TaskbarCreated);
+            }
+        }
+        return windows::Win32::Foundation::LRESULT(0);
+    }
     match msg {
+        WM_WTSSESSION_CHANGE => {
+            match wparam.0 {
+                WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT | WTS_SESSION_LOGON
+                | WTS_SESSION_UNLOCK => {
+                    // Back from lock/switch/logon: the session may be stale.
+                    if let Ok(guard) = SUBCLASS_ENGINE.lock() {
+                        if let Some(eng) = guard.as_ref() {
+                            eng.request_probe();
+                        }
+                    }
+                }
+                WTS_SESSION_LOCK => {
+                    tod_core::log::info_at(
+                        tod_core::log::Layer::Platform,
+                        "session locked; tunnel state unchanged",
+                    );
+                }
+                _ => {}
+            }
+        }
         WM_ENDSESSION if wparam.0 != 0 => {
             // Best-effort synchronous cleanup before Windows terminates us on
             // shutdown or logoff: restore proxy settings and remove any
             // leftover kill-switch blocks so connectivity recovers on boot.
+            // PLT-W-09: bound the work — registry restore first (fast),
+            // subprocess block-rule recovery only if budget remains;
+            // next launch's recovery covers the rest.
+            let started = std::time::Instant::now();
             let _ = tod_net::sysproxy::SystemProxy::recover();
             broadcast_settings_change();
-            tod_net::tun::netcfg::recover_block_rules();
+            if started.elapsed() < std::time::Duration::from_secs(2) {
+                tod_net::tun::netcfg::recover_block_rules();
+            } else {
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Platform,
+                    "session-end budget nearly spent; deferring block-rule recovery to next launch",
+                );
+            }
         }
         WM_POWERBROADCAST
             if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND =>
@@ -151,6 +221,8 @@ enum NativeWindowEvent {
     /// Generic wake-up posted by tray/icon handlers and watchers so the
     /// loop syncs tray state without a fast polling tick.
     TrayWake,
+    /// PLT-W-09: Explorer restarted ("TaskbarCreated") — re-assert tray.
+    TaskbarCreated,
 }
 
 /// Tear the tunnel down, drop the port file and end the process.
@@ -720,6 +792,75 @@ pub fn launch_at_startup_registered() -> bool {
     found
 }
 
+/// PLT-W-09/REL-W-20: headless has no GUI window to subclass, so give it
+/// a message-only window carrying the same lifecycle proc (power resume,
+/// session change, session-end recovery). Process-lifetime; idempotent.
+pub fn install_headless_power_watcher(engine: &Arc<Engine>) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, RegisterClassW, HWND_MESSAGE, WNDCLASSW,
+    };
+    static WATCHER: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    if WATCHER.get().is_some() {
+        return;
+    }
+    if let Ok(mut slot) = SUBCLASS_ENGINE.lock() {
+        *slot = Some(engine.clone());
+    }
+    // windows-rs DefWindowProcW is a plain unsafe fn; WNDPROC wants an
+    // extern "system" pointer — shim it.
+    unsafe extern "system" fn watcher_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+    unsafe {
+        let class_name = windows::core::w!("TodnetPowerWatch");
+        let mut wc = WNDCLASSW::default();
+        wc.lpfnWndProc = Some(watcher_wndproc);
+        wc.lpszClassName = class_name;
+        let _ = RegisterClassW(&wc);
+        let hwnd = match CreateWindowExW(
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
+            class_name,
+            windows::core::w!("TodnetPowerWatch"),
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                tod_core::log::warn_at(
+                    tod_core::log::Layer::Platform,
+                    format!("headless power watcher window failed: {e}"),
+                );
+                return;
+            }
+        };
+        let _ = windows::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(lifecycle_subclass_proc), 2, 0);
+        if let Err(e) =
+            windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(
+                hwnd,
+                windows::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION,
+            )
+        {
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
+                format!("headless session notification registration failed: {e}"),
+            );
+        }
+        let _ = WATCHER.set(hwnd.0 as isize);
+    }
+}
+
 pub fn broadcast_settings_change() {
     use windows::Win32::Networking::WinInet::InternetSetOptionW;
     unsafe {
@@ -1140,6 +1281,9 @@ pub fn run_window(
     if let Ok(mut slot) = SUBCLASS_STATE.lock() {
         *slot = Some(state.clone());
     }
+    if let Ok(mut slot) = SUBCLASS_PROXY.lock() {
+        *slot = Some(window_proxy.clone());
+    }
     unsafe {
         let _ = windows::Win32::UI::Shell::SetWindowSubclass(
             HWND(hwnd as *mut _),
@@ -1147,6 +1291,17 @@ pub fn run_window(
             1,
             0,
         );
+        // PLT-W-09: session notifications (lock/unlock/switch/logon) to
+        // the subclass above.
+        if let Err(e) = windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(
+            HWND(hwnd as *mut _),
+            windows::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION,
+        ) {
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Platform,
+                format!("could not register session notifications: {e}"),
+            );
+        }
     }
     state.window_maximized.store(
         unsafe { IsZoomed(HWND(hwnd as *mut _)).as_bool() },
@@ -1425,6 +1580,12 @@ pub fn run_window(
             }
             Event::UserEvent(NativeWindowEvent::TrayWake) => {
                 // State sync already ran above via poll_events.
+            }
+            Event::UserEvent(NativeWindowEvent::TaskbarCreated) => {
+                // PLT-W-09: Explorer restarted — re-assert the tray icon.
+                if let Some(t) = tray.as_ref() {
+                    crate::tray::reassert(t, state_arc.settings.get().language == "fa");
+                }
             }
             Event::UserEvent(NativeWindowEvent::Command { request, reply }) => {
                 let modal = request.action.is_modal();
