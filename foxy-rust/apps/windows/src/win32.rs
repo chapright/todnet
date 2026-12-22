@@ -181,10 +181,18 @@ pub fn request_quit(engine: &Arc<Engine>, rt: &tokio::runtime::Handle, own_addr:
             .await
             .is_err()
         {
+            // REL-W-16: the timeout dropped the disconnect future at its
+            // await point. Do not exit leaving the system proxy / NRPT /
+            // suppressed routes pointing at this dying process until the
+            // next launch — run the same idempotent synchronous recovery
+            // as the WM_ENDSESSION path right now.
             tod_core::log::warn_at(
                 tod_core::log::Layer::Platform,
-                "tunnel disconnect timed out while shutting down; system state may need cleanup",
+                "tunnel disconnect timed out while shutting down; running synchronous proxy/DNS recovery before exit",
             );
+            let _ = tod_net::sysproxy::SystemProxy::recover();
+            broadcast_settings_change();
+            tod_net::tun::netcfg::recover_block_rules();
         }
         // Only drop the port file if it still points at *our* listener:
         // another Todnet build may share %APPDATA% and own it now.

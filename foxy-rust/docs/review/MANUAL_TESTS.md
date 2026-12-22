@@ -87,6 +87,12 @@ Before/after not live-measured here (code-derived: ~33-location list +
 clone+serialize every 1 s → omitted on matching revision). On device:
 `curl /api/state` vs `/api/state?rev=<n>` ×10 (sizes), confirm the
 Locations view still populates/refreshes and the session clock ticks.
+
+## REL-W-16 — quit timeout recovery (Windows VM)
+
+VM with artificially slow teardown (e.g. delayed route removal): Quit the
+app; confirm DNS/proxy are sane **without** relaunching Todnet
+(`route print`, system proxy settings, NRPT policy all restored).
 On the user's machine: verbose-log timestamps across two connects (normal +
 blocked-reconnect) — warm step must no longer serialise the normal path.
 
