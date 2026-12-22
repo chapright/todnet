@@ -33,7 +33,7 @@ Statuses: TODO / DONE / DONE-NEEDS-DEVICE-TEST / NOT-REPRODUCED / BLOCKED / NEED
 | 11 | PLT-W-10 | Low | W | Tray 6 s notice expiry never scheduled → tooltip sticks indefinitely | DONE-NEEDS-DEVICE-TEST | fix(PLT-W-10): schedule delayed TrayWake at notice expiry | windows tests 6/6 pass (new notice_expired boundaries); windows release build; VM hover test in MANUAL_TESTS |
 | 12 | SEC-A-07 | Low | A | Foreground notification defaults public on lockscreen (shows connected + exit country) | DONE-NEEDS-DEVICE-TEST | fix(SEC-A-07): private lockscreen visibility with generic public version | Java compiles (aapt2 R + javac); lockscreen rendering needs device (MANUAL_TESTS) |
 | 13 | UX-W-15 | Low | Both | Signed-out Settings/Logs tabs silently reroute to VPN view | DONE-NEEDS-DEVICE-TEST | fix(UX-W-15): locked signed-out tabs with explanatory toast | JS 22/22 (new regression); windows release + android check build; signed-out click check in MANUAL_TESTS |
-| 14 | CQ-A-12 | Low | A | Signing passwords accepted on command line/retained in env; `.gitignore` misses `*.p12`/`*.pfx` | TODO | | |
+| 14 | CQ-A-12 | Low | A | Signing passwords accepted on command line/retained in env; `.gitignore` misses `*.p12`/`*.pfx` | DONE | fix(CQ-A-12): env-only signing passwords, cleared after signing; ignore *.p12/*.pfx | script parses; -StorePass now NamedParameterNotFound (CmdletBinding); git check-ignore hits dummy.p12/.pfx; CI unaffected (env-only already) |
 
 ## Phase 1
 

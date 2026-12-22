@@ -11,6 +11,8 @@ personal/
 # Android app lives only in the gitignored dist/ folder)
 *.keystore
 *.jks
+*.p12
+*.pfx
 *-password.txt
 
 # Editor/agent local configuration

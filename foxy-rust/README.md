@@ -163,7 +163,8 @@ Prereqs: JDK 17+, Android SDK (platform 34, build-tools 34) + NDK r26+,
 
 ```powershell
 rustup target add aarch64-linux-android
-powershell -ExecutionPolicy Bypass -File tools/build-apk.ps1 -Abi arm64-v8a -Keystore C:\secure\todnet.jks -StorePass $env:TODNET_ANDROID_STORE_PASS -KeyAlias todnet
+$env:TODNET_ANDROID_STORE_PASS = '<store password>' # env-only; the script has no password parameter
+powershell -ExecutionPolicy Bypass -File tools/build-apk.ps1 -Abi arm64-v8a -Keystore C:\secure\todnet.jks -KeyAlias todnet
 ```
 
 A release keystore is **required** — the old debug-key fallback was removed so

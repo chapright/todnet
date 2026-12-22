@@ -8,13 +8,16 @@
 # Credentials can come from env vars instead of the command line:
 #   TODNET_ANDROID_KEYSTORE, TODNET_ANDROID_STORE_PASS, TODNET_ANDROID_KEY_PASS
 
+[CmdletBinding()]
 param(
     [string]$Version = "",
     [string]$Abi = "arm64-v8a",
     [string]$Keystore = $env:TODNET_ANDROID_KEYSTORE,
-    [string]$StorePass = $env:TODNET_ANDROID_STORE_PASS,
-    [string]$KeyAlias = "todnet",
-    [string]$KeyPass = $env:TODNET_ANDROID_KEY_PASS
+    # CQ-A-12: signing passwords are env-only (TODNET_ANDROID_STORE_PASS /
+    # TODNET_ANDROID_KEY_PASS). There is deliberately no -StorePass/-KeyPass
+    # parameter: plaintext passwords on a command line land in process
+    # listings and shell history.
+    [string]$KeyAlias = "todnet"
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,8 +31,9 @@ if (-not (Get-Command java -ErrorAction SilentlyContinue)) {
 if (-not $Keystore -or -not (Test-Path $Keystore)) {
     throw "A release keystore is required. Pass -Keystore <path> or set TODNET_ANDROID_KEYSTORE."
 }
-if (-not $StorePass) { throw "Set -StorePass or TODNET_ANDROID_STORE_PASS." }
-if (-not $KeyPass) { $KeyPass = $StorePass }
+if (-not $env:TODNET_ANDROID_STORE_PASS) {
+    throw "Set TODNET_ANDROID_STORE_PASS in the environment (signing passwords are env-only; there is no -StorePass parameter)."
+}
 
 $Root = Split-Path -Parent $PSScriptRoot | Join-Path -ChildPath "." | Resolve-Path
 Set-Location $Root
@@ -244,19 +248,19 @@ if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
 
 Write-Host "Signing with the release keystore..." -ForegroundColor Cyan
 # Passwords go through the environment (env:), never "pass:" CLI args that
-# would expose them in process listings. Param values are copied into the
-# env vars first so apksigner only ever reads env:.
-if (-not $env:TODNET_ANDROID_STORE_PASS -and $StorePass) {
-    $env:TODNET_ANDROID_STORE_PASS = $StorePass
-}
+# would expose them in process listings (CQ-A-12). The key password
+# defaults to the store password. Both env vars are cleared in `finally`
+# so an interactive session that ran this script does not retain them.
 if (-not $env:TODNET_ANDROID_KEY_PASS) {
-    $env:TODNET_ANDROID_KEY_PASS = if ($KeyPass) { $KeyPass } else { $env:TODNET_ANDROID_STORE_PASS }
+    $env:TODNET_ANDROID_KEY_PASS = $env:TODNET_ANDROID_STORE_PASS
 }
-if (-not $env:TODNET_ANDROID_STORE_PASS) {
-    throw "Set TODNET_ANDROID_STORE_PASS (env) or pass -StorePass; signing passwords are never put on the apksigner command line."
+try {
+    & $apksigner sign --ks $Keystore --ks-key-alias $KeyAlias --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --ks-pass "env:TODNET_ANDROID_STORE_PASS" --key-pass "env:TODNET_ANDROID_KEY_PASS" $Aligned
+    if ($LASTEXITCODE -ne 0) { throw "apksigner failed" }
+} finally {
+    Remove-Item Env:TODNET_ANDROID_STORE_PASS -ErrorAction SilentlyContinue
+    Remove-Item Env:TODNET_ANDROID_KEY_PASS -ErrorAction SilentlyContinue
 }
-& $apksigner sign --ks $Keystore --ks-key-alias $KeyAlias --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --ks-pass "env:TODNET_ANDROID_STORE_PASS" --key-pass "env:TODNET_ANDROID_KEY_PASS" $Aligned
-if ($LASTEXITCODE -ne 0) { throw "apksigner failed" }
 Copy-Item $Aligned $Apk -Force
 if (Test-Path "$Aligned.idsig") { Remove-Item "$Aligned.idsig" -Force }
 
