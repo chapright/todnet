@@ -344,6 +344,14 @@ test('connecting shows phase, elapsed, reconnecting state (UX-W-04)', () => {
   }
 });
 
+test('android bypass controls are manual package entry, not hidden (REL-A-08)', () => {
+  const app = source('js/app.js');
+  assert.match(app, /bypassDomainsBlock\.hidden = false;/);
+  assert.match(app, /pkgRow\.hidden = !isAndroid;/);
+  assert.match(app, /chooseAppsBtn\.hidden = isAndroid;/);
+  assert.match(app, /set\.pkgInvalid/);
+});
+
 test('Android mode dialog does not offer Restart as Admin', () => {
   const app = source('js/app.js');
   assert.match(app, /function openTunDialog\(\)[\s\S]*state\.platform === 'android'/);

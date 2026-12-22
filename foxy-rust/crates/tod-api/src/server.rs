@@ -1817,7 +1817,11 @@ async fn handle_settings_post(
         || current.socks_port != previous.socks_port
         || current.http_port != previous.http_port
         || current.transport != previous.transport
-        || current.doh_endpoint != previous.doh_endpoint);
+        || current.doh_endpoint != previous.doh_endpoint
+        // REL-A-08: bypass pins/exclusions are connect-time state.
+        || current.bypass_domains != previous.bypass_domains
+        || (s.platform == "android"
+            && current.bypass_processes != previous.bypass_processes));
 
     tod_core::log::set_verbose(s.settings.get().verbose_logs);
     if !file_changed && s.settings.get().verbose_logs != previous.verbose_logs {

@@ -382,6 +382,27 @@ pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeCurrentPort(
     }
 }
 
+/// REL-A-08: configured per-app bypass entries (";"-joined) for the
+/// Java Builder's addDisallowedApplication exclusion. Entries are
+/// package names on Android; anything else is skipped Java-side.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeBypassPackages(
+    env: jni::JNIEnv,
+    _this: jni::objects::JObject,
+) -> jni::sys::jstring {
+    let state = APP_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let joined = state
+        .map(|s| s.settings.get().bypass_processes.join(";"))
+        .unwrap_or_default();
+    env.new_string(joined)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 /// Quick Settings tile: boot the runtime+engine headlessly (same
 /// idempotent path as Always-On service start).
 #[cfg(target_os = "android")]

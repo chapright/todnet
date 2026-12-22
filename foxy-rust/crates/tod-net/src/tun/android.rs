@@ -275,6 +275,37 @@ fn ipv4_of(ip: std::net::IpAddr) -> Option<std::net::Ipv4Addr> {
     }
 }
 
+/// REL-A-08: resolve configured bypass domains to IPs for per-flow
+/// matching in the Android TUN handler (flows carry bare IPs).
+async fn resolve_bypass_ips(
+    dialer: &Dialer,
+) -> std::collections::HashSet<std::net::IpAddr> {
+    let mut ips = std::collections::HashSet::new();
+    for pattern in dialer.bypass_patterns() {
+        let host = pattern.strip_prefix("*.").unwrap_or(&pattern).to_string();
+        if host.is_empty() {
+            continue;
+        }
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::lookup_host((host.as_str(), 443)),
+        )
+        .await;
+        if let Ok(Ok(addrs)) = resolved {
+            for addr in addrs {
+                ips.insert(addr.ip());
+            }
+        }
+    }
+    if !ips.is_empty() {
+        tod_core::log::info_at(
+            tod_core::log::Layer::Network,
+            format!("tun(android): {} bypass destination IP(s) pinned", ips.len()),
+        );
+    }
+    ips
+}
+
 pub async fn start(
     dialer: Arc<Dialer>,
     stats: Arc<Stats>,
@@ -347,6 +378,10 @@ pub async fn start(
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let drain = Arc::new(AtomicBool::new(false));
     let closing = Arc::new(AtomicBool::new(false));
+    // REL-A-08: resolve bypass domains to IPs now (own process is
+    // excluded from the TUN, so physical DNS works). Flows to these IPs
+    // dial direct over protected sockets, like Windows DestPins.
+    let bypass_ips = Arc::new(resolve_bypass_ips(&dialer).await);
     let task = tokio::spawn(forward_loop_android(
         stack,
         dialer,
@@ -356,6 +391,7 @@ pub async fn start(
         shutdown_rx,
         drain.clone(),
         closing.clone(),
+        bypass_ips,
     ));
     tod_core::log::info_at(
         tod_core::log::Layer::DataLink,
@@ -382,6 +418,7 @@ async fn forward_loop_android(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     drain: Arc<AtomicBool>,
     _closing: Arc<AtomicBool>,
+    bypass_ips: Arc<std::collections::HashSet<std::net::IpAddr>>,
 ) {
     let mut children = tokio::task::JoinSet::new();
     // Warm the DoH relay now so the first user query doesn't pay setup.
@@ -426,8 +463,9 @@ async fn forward_loop_android(
                         let dialer = dialer.clone();
                         let stats = stats.clone();
                         let dns = dns.clone();
+                        let bypass_ips = bypass_ips.clone();
                         children.spawn(async move {
-                            handle_tcp_android(tcp, dialer, stats, dns).await;
+                            handle_tcp_android(tcp, dialer, stats, dns, bypass_ips).await;
                         });
                     }
                     Ok(ipstack::IpStackStream::Udp(udp)) => {
@@ -466,6 +504,7 @@ async fn handle_tcp_android(
     dialer: Arc<Dialer>,
     stats: Arc<Stats>,
     dns: Arc<dns::DnsRelay>,
+    bypass_ips: Arc<std::collections::HashSet<std::net::IpAddr>>,
 ) {
     let flow_id = tod_core::log::next_flow_id();
     let client = tcp.local_addr();
@@ -501,8 +540,15 @@ async fn handle_tcp_android(
         std::net::IpAddr::V6(v6) => format!("[{v6}]:{}", dest.port()),
     };
 
+    // REL-A-08: domain bypass — destination IP pinned from the configured
+    // bypass domains at TUN start; direct over a protected socket.
+    let domain_bypass = !dialer.is_blocked() && bypass_ips.contains(&dest.ip());
+
     // Per-app bypass: on Android the direct socket is protected at dial
     // time (see Dialer::dial_direct_bypass), no route pinning needed.
+    // (Per-flow attribution can never match on Android — no UID in TUN
+    // packets — the Builder-level package exclusion in TodnetVpnService
+    // is the platform mechanism; this gate stays for parity.)
     let bypass_exe = if dialer.has_process_bypass() && !dialer.is_blocked() {
         dialer
             .exe_for_tuple(client, dest)
@@ -516,6 +562,13 @@ async fn handle_tcp_android(
             tokio::time::timeout(
                 Duration::from_secs(40),
                 dialer.dial_direct_bypass(authority.clone(), flow_id, exe),
+            )
+            .await
+        }
+        None if domain_bypass => {
+            tokio::time::timeout(
+                Duration::from_secs(40),
+                dialer.dial_direct_bypass(authority.clone(), flow_id, "domain-bypass"),
             )
             .await
         }

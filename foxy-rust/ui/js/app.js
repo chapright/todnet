@@ -1504,8 +1504,9 @@ function buildSettingsView() {
   startupRow.classList.add('win-only');
   const minimizedRow = row(t('set.minimized'), minimized);
   minimizedRow.classList.add('win-only');
-  // Bypass controls are desktop mechanisms (route pins / owner-PID table);
-  // on Android they would silently do nothing, so they are hidden there.
+  // Bypass controls: desktop uses route pins / owner-PID matching; Android
+  // uses pinned IPs (domains) and Builder package exclusion (apps) —
+  // both apply at connect time (REL-A-08).
   const bypassDomainsBlock = el('div', { class: 'win-only-block' }, [
     el('div', { class: 'row-sub', text: t('set.bypass') }),
     el('div', { class: 'toolbar', style: 'margin:6px 0 0' }, [
@@ -1514,12 +1515,28 @@ function buildSettingsView() {
     ]),
     bypassChips,
   ]);
+  // REL-A-08: on Android there is no process picker (and no per-flow
+  // attribution) — apps are excluded at the Builder level by package
+  // name, entered manually here and applied at (re)establish.
+  const pkgIn = el('input', { class: 'input mono', type: 'text', placeholder: 'com.example.app' });
+  const addPkg = () => {
+    const v = pkgIn.value.trim();
+    if (!/^[A-Za-z][\w]*(\.[\w]+)+$/.test(v)) { toast(t('set.pkgInvalid'), 'error'); return; }
+    const cur = [...((state.settings && state.settings.bypassProcesses) || [])];
+    if (!cur.some((p) => procKey(p) === procKey(v))) save({ bypassProcesses: [...cur, v] });
+    pkgIn.value = '';
+  };
+  pkgIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addPkg(); } });
+  const pkgRow = el('div', { class: 'toolbar', style: 'margin:6px 0 0' }, [
+    el('div', { style: 'flex:1 1 auto' }, [pkgIn]),
+    btn(t('set.add'), { onClick: addPkg }),
+  ]);
+  const chooseAppsBtn = btn(t('set.chooseApps'), { onClick: toggleProcPicker });
   const bypassAppsBlock = el('div', { class: 'win-only-block' }, [
     el('div', { class: 'row-sub', style: 'margin-top:12px', text: t('set.bypassApps') }),
     el('div', { class: 'row-sub', text: t('set.bypassAppsHint') }),
-    el('div', { class: 'toolbar', style: 'margin:6px 0 0' }, [
-      btn(t('set.chooseApps'), { onClick: toggleProcPicker }),
-    ]),
+    pkgRow,
+    el('div', { class: 'toolbar', style: 'margin:6px 0 0' }, [chooseAppsBtn]),
     procPicker,
     procChips,
   ]);
@@ -1603,8 +1620,13 @@ function buildSettingsView() {
     sysProxyRow.hidden = isAndroid;
     startupRow.hidden = isAndroid;
     minimizedRow.hidden = isAndroid;
-    bypassDomainsBlock.hidden = isAndroid;
-    bypassAppsBlock.hidden = isAndroid;
+    // REL-A-08: domain bypass works on Android now (pinned IPs at connect);
+    // per-app bypass is Builder-level package exclusion (manual entry,
+    // reconnect to apply) instead of the Windows process picker.
+    bypassDomainsBlock.hidden = false;
+    bypassAppsBlock.hidden = false;
+    pkgRow.hidden = !isAndroid;
+    chooseAppsBtn.hidden = isAndroid;
     startup.setAttribute('aria-checked', String(!!cfg.launchAtStartup));
     minimized.setAttribute('aria-checked', String(!!cfg.startMinimized));
 

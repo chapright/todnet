@@ -502,6 +502,11 @@ impl Dialer {
     pub fn has_bypass(&self) -> bool {
         !self.bypass.is_empty()
     }
+
+    /// Configured bypass domain patterns (for Android TUN IP pinning).
+    pub fn bypass_patterns(&self) -> Vec<String> {
+        self.bypass.patterns()
+    }
 }
 
 async fn direct_dial(authority: &str) -> std::io::Result<tokio::net::TcpStream> {

@@ -166,6 +166,15 @@ Connect → disconnect in-app → swipe app away: no lingering `todnet-rt`
 runtime in `dumpsys activity processes`, no unexpected auto-connect
 attempts in logcat, service not sticky-resurrected while disconnected.
 
+## REL-A-08 — Android bypass (device)
+
+1. Domain: add a bypass domain for a test host, connect TUN — route
+   events for that host show direct bypass, its exit IP is physical.
+2. Per-app: add a test app's package name in Settings (Android shows the
+   manual entry), reconnect — that app's exit IP is physical while a
+   second app's is tunnelled. Invalid package names are skipped+logged.
+3. Lockdown on: excluded app is blocked entirely (documented behavior).
+
 ## REL-W-05 — kill switch must fail closed (proxy mode)
 
 1. Windows VM: make the Internet Settings registry key read-only for the

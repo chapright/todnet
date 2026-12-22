@@ -65,6 +65,7 @@ public class TodnetVpnService extends VpnService {
     private native void nativeNetworkLost();
     private native String nativeApiToken();
     private native int nativeCurrentPort();
+    private native String nativeBypassPackages();
 
     /** REL-A-06: called from Rust (JNI) when the tunnel fd is closed by a
      *  disconnect/teardown, so this mirror of tunnel state can clear —
@@ -177,6 +178,31 @@ public class TodnetVpnService extends VpnService {
             android.util.Log.e("TodnetVpn",
                     "addDisallowedApplication(self) failed; refusing to establish tunnel", e);
             return -1;
+        }
+        // REL-A-08: Builder-level per-app exclusion from the configured
+        // bypass list (package names; applied at establish time, so
+        // changes need a reconnect). Invalid entries (e.g. migrated
+        // Windows exe paths) are skipped with a warning, never fatal.
+        // NOTE lockdown (PLT-A-03): excluded apps lose connectivity
+        // entirely while "Block connections without VPN" is on.
+        try {
+            String joined = nativeBypassPackages();
+            if (joined != null && !joined.isEmpty()) {
+                for (String pkg : joined.split(";")) {
+                    String name = pkg.trim();
+                    if (name.isEmpty() || name.equals(getPackageName())) {
+                        continue;
+                    }
+                    try {
+                        builder.addDisallowedApplication(name);
+                    } catch (Exception e) {
+                        android.util.Log.w("TodnetVpn",
+                                "skipping invalid bypass package: " + name, e);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            android.util.Log.w("TodnetVpn", "bypass package lookup failed", e);
         }
         tunnel = builder.establish();
         if (tunnel == null) {
