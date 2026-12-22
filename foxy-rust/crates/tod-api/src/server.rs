@@ -474,6 +474,18 @@ fn api_err_code(status: StatusCode, msg: impl Into<String>, code: &str) -> Respo
     res
 }
 
+/// CQ-W-01: a failed `accounts.save()` after a token rotation is fatal to
+/// the *next* launch (FxA has already invalidated the on-disk refresh
+/// token), so token-bearing saves must never be discarded silently. The
+/// stable `save-failed` code lets the UI map it to a localised message.
+fn account_save_err(what: &str, e: &anyhow::Error) -> Response {
+    api_err_code(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("could not save {what}: {e}"),
+        "save-failed",
+    )
+}
+
 /// Record the control-plane boundary: method, path, status and latency.
 /// Request bodies and query strings are deliberately excluded because they
 /// can contain credentials or account identifiers.
@@ -1001,7 +1013,12 @@ async fn finalize_login(
     inner.accounts.active = email_resolved.clone();
     inner.accounts.signed_out = false;
     inner.accounts.upsert(account.clone());
-    inner.accounts.save().ok();
+    // CQ-W-01: do not report a successful sign-in whose tokens could not
+    // be persisted — the next launch would silently sign the user out
+    // with the (already rotated) saved refresh token dead.
+    if let Err(e) = inner.accounts.save() {
+        return account_save_err("your sign-in", &e);
+    }
     inner.auth = Some(auth_from_account(&account));
     inner.email = email_resolved.clone();
     inner.user = user_from_account(&account);
@@ -1126,7 +1143,9 @@ async fn handle_switch_account(
             if let Some(m) = inner.accounts.find_mut(&email) {
                 m.last_used = Some(Utc::now().to_rfc3339());
             }
-            let _ = inner.accounts.save();
+            if let Err(e) = inner.accounts.save() {
+                return account_save_err("the account switch", &e);
+            }
         }
     }
     let _ = s.engine.disconnect().await;
@@ -2586,7 +2605,25 @@ where
             if inner.email.eq_ignore_ascii_case(&email) {
                 inner.auth = Some(auth.clone());
             }
-            let _ = inner.accounts.save();
+            // CQ-W-01: the refresh token has already rotated server-side;
+            // losing this save means the next launch cannot sign in. Keep
+            // the (working) in-memory session, but surface the failure in
+            // the log and the engine status instead of discarding it.
+            if let Err(e) = inner.accounts.save() {
+                tod_core::log::error_at(
+                    tod_core::log::Layer::Security,
+                    format!(
+                        "could not save rotated tokens for {email}: {e}; \
+                         the sign-in will not survive a restart"
+                    ),
+                );
+                s.engine.update_status(|st| {
+                    st.error = Some(
+                        "could not save your sign-in; you may need to sign in again"
+                            .to_string(),
+                    );
+                });
+            }
             Some(auth)
         }
         Err(_) => None,
@@ -2854,6 +2891,35 @@ mod tests {
         apply_patch(&mut settings, &patch);
         assert_eq!(settings.socks_port, 1080);
         assert_eq!(settings.http_port, 8080);
+    }
+
+    #[tokio::test]
+    async fn account_save_failure_maps_to_a_stable_save_failed_code() {
+        // CQ-W-01: token-bearing save failures surface as a distinct,
+        // mappable 500 instead of a silent sign-in that cannot persist.
+        let app = router(test_state(HostHooks::default()));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/accounts/switch")
+                    .header(API_TOKEN_HEADER, "test-token")
+                    .header("content-type", "application/json")
+                    .method("POST")
+                    .body(Body::from(r#"{"email":"nobody@example.com"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let response = account_save_err("your sign-in", &anyhow::anyhow!("disk full"));
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["code"], "save-failed");
+        assert!(value["error"].as_str().unwrap().contains("could not save your sign-in"));
     }
 
     #[tokio::test]

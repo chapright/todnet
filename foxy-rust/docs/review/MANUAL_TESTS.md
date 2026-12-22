@@ -71,6 +71,15 @@ renderer/GPU CPU; compare with reduced-motion forced on (delta = cost).
 Device: finish the Activity (swipe away / destroy without keep-alive),
 reopen, tap an external link (create-account / forgot-password) ×20 cycles.
 Expect the browser every time, no crash, no stale-Activity leak.
+
+## CQ-W-01 — save failures must surface
+
+VM/device: make `%APPDATA%\Todnet` (or the Android files dir) read-only /
+fill the disk, then sign in and trigger a token refresh. Expect a visible
+"could not save your sign-in" error (code `save-failed`) at login/switch,
+and an error log + degraded status on refresh — never a silent success.
+Android: Keystore encryption failure must error the save (no plaintext
+secret blob written; blob prefix stays `KS1` on success paths).
 On the user's machine: verbose-log timestamps across two connects (normal +
 blocked-reconnect) — warm step must no longer serialise the normal path.
 

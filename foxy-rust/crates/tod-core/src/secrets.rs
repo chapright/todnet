@@ -174,10 +174,15 @@ fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
             blob.extend_from_slice(&ciphertext);
             return Ok(blob);
         }
-        crate::log::warn_at(
+        // CQ-A-02: with hooks registered, an encryption failure must fail
+        // closed (the save errors and the caller surfaces it) — silently
+        // writing plaintext made a failed encryption indistinguishable
+        // from a successful save. (Hooks-absent boot window: SEC-A-03.)
+        crate::log::error_at(
             crate::log::Layer::Security,
-            "Android Keystore encryption failed; falling back to app-private plaintext secrets",
+            "Android Keystore encryption failed; refusing to save plaintext secrets",
         );
+        return Err(anyhow::anyhow!("Android Keystore encryption failed"));
     }
     Ok(data.to_vec())
 }
