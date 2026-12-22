@@ -1358,6 +1358,24 @@ function buildLocationsView() {
   );
   searchIn.addEventListener('input', () => draw(true));
 
+  // UX-A-14: pull-to-refresh — a downward pull starting at the very top of
+  // the viewport while Locations is showing force-refreshes the list
+  // (the reflexive gesture previously did nothing and read as a hang).
+  let pullStartY = null;
+  wrap.addEventListener('touchstart', (e) => {
+    const vp = document.querySelector('.viewport');
+    pullStartY = (activeView === 'locations' && vp && vp.scrollTop <= 0 && e.touches.length === 1)
+      ? e.touches[0].clientY
+      : null;
+  }, { passive: true });
+  wrap.addEventListener('touchend', (e) => {
+    if (pullStartY == null) return;
+    const dy = e.changedTouches[0].clientY - pullStartY;
+    pullStartY = null;
+    const vp = document.querySelector('.viewport');
+    if (dy > 72 && (!vp || vp.scrollTop <= 0)) loadLocations(true);
+  }, { passive: true });
+
   const draw = (force = false) => {
     const countries = collapseCountries(state.locations || []);
     const chosenCc = String((state.settings && state.settings.countryCode) || '').toUpperCase();

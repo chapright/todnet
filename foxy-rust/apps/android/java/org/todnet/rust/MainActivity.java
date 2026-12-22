@@ -200,7 +200,8 @@ public class MainActivity extends Activity {
         ws.setSupportZoom(false);
         ws.setBuiltInZoomControls(false);
         ws.setDisplayZoomControls(false);
-        webView.setOverScrollMode(android.view.View.OVER_SCROLL_NEVER);
+        // UX-A-14: default OVER_SCROLL_IF_CONTENT_SCROLLS — the end-of-list
+        // glow is the platform "that's the end" signal; NEVER removed it.
         // SEC-A-10: no JS bridge at creation. It is attached only from
         // onPageFinished when the loaded document is exactly the trusted
         // loopback origin (syncBridge below), and removed on error/data

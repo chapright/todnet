@@ -256,7 +256,8 @@ test('Android CSS hides Windows-only rows from first paint and uses lighter blur
   assert.doesNotMatch(css, /body\.flag-active \.topbar\s*\{[^}]*backdrop-filter:/);
   assert.match(css, /\.topbar\s*\{\s*position:\s*relative;\s*z-index:\s*30;/);
   assert.match(css, /-webkit-tap-highlight-color:\s*transparent/);
-  assert.match(css, /overscroll-behavior:\s*contain/);
+  // UX-A-14 supersedes the old overscroll-behavior: contain expectation
+  // (see the dedicated overscroll/PTR guard below).
 });
 
 test('connected-with-error renders degraded, never Protected (UX-W-01)', () => {
@@ -503,6 +504,20 @@ test('router has an explicit body limit and login backoff (SEC-W-12)', () => {
   assert.match(server, /struct LoginThrottle/);
   assert.match(server, /Too many sign-in attempts; try again in/);
   assert.match(server, /"too-many-attempts"/);
+});
+
+test('overscroll glow restored and Locations supports pull-to-refresh (UX-A-14)', () => {
+  const java = readFileSync(
+    resolve(uiRoot, '../apps/android/java/org/todnet/rust/MainActivity.java'),
+    'utf8',
+  );
+  assert.doesNotMatch(java, /OVER_SCROLL_NEVER/);
+  const css = source('app.css');
+  assert.doesNotMatch(css, /overscroll-behavior:/);
+  const app = source('js/app.js');
+  assert.match(app, /pull-to-refresh/);
+  assert.match(app, /activeView === 'locations' && vp && vp\.scrollTop <= 0/);
+  assert.match(app, /if \(dy > 72 .*\) loadLocations\(true\)/);
 });
 
 test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {

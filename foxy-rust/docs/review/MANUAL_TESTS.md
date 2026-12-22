@@ -548,3 +548,8 @@ build-release.ps1 now prints Artifact sizes for all three on every run.
 1. icacls %APPDATA%\Todnet and secrets\*.bin: owner-only (no inherited broad ACEs); cross-user CryptUnprotectData still fails (expected).
 2. Legacy fixture: pre-entropy DPAPI blob loads once and is re-saved with entropy (verify by unprotect-without-entropy failing afterwards).
 3. Logout with network: FxA refresh token revoked (log line FxA refresh token revoked); sign-out works offline too (best-effort, 5 s bound).
+
+## UX-A-14 - Overscroll glow + pull-to-refresh (Android device)
+
+1. Scroll country/log lists to their ends: native glow shows (no more silent hard stop).
+2. On Locations at the top, pull down >72px and release: list force-refreshes (button disables during load).
