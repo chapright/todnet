@@ -3,6 +3,10 @@
 import { t } from './i18n.js';
 
 function readToken() {
+  // SEC-A-06: the token no longer lives in the DOM — the server sets it as
+  // an httpOnly cookie on the boot-authorized page and same-origin fetches
+  // carry it automatically. The meta read remains as a fallback for a
+  // cached older HTML shell (header credential still accepted).
   const el = document.querySelector('meta[name="todnet-api-token"]');
   return el ? el.getAttribute('content') || '' : '';
 }
@@ -26,7 +30,7 @@ async function req(path, opts = {}, expectText = false) {
   if (rest.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
 
   try {
-    const res = await fetch(path, { ...rest, headers, signal: ctrl.signal, cache: 'no-store' });
+    const res = await fetch(path, { ...rest, headers, signal: ctrl.signal, cache: 'no-store', credentials: 'same-origin' });
     if (expectText) {
       if (!res.ok) throw new ApiError(`Request failed (${res.status})`, { status: res.status });
       return { data: await res.text(), headers: res.headers };

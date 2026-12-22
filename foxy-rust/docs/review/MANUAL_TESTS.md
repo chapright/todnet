@@ -525,3 +525,10 @@ Measured 2026-12-22 on this host after a full tools/build-release.ps1 -AllowUnsi
 - Todnet-1.3.17-windows-x64.zip: 4,810,840 bytes (4.59 MiB)
 - Todnet-1.3.17-setup.exe: 5,313,539 bytes (5.07 MiB)
 build-release.ps1 now prints Artifact sizes for all three on every run.
+
+## SEC-A-06 - Cookie credential + rotation (Windows + Android device)
+
+1. Launch app: page loads, DevTools/document shows no token in DOM; Network shows todnet_boot httpOnly cookie on the HTML response and on JS/CSS + /api requests.
+2. Port scan from a second app: /, /js/*, /css/* without credential all return identical empty 403 (no asset oracle content).
+3. Lockdown regression check: logout -> old token (header) must 401; UI keeps working via refreshed cookie after account switch.
+4. Windows WebView2 + Android WebView subresource cookie behaviour is the device-dependent part.

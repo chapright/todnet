@@ -421,6 +421,22 @@ test('installer waits for old process exit and warns on downgrade (PLT-W-16)', (
   assert.match(ci, /NRPT TodnetDnsAll rule remains after uninstall/);
 });
 
+test('API credential rides the httpOnly boot cookie, not the DOM (SEC-A-06)', () => {
+  const api = source('js/api.js');
+  assert.match(api, /credentials: 'same-origin'/);
+  const server = readFileSync(
+    resolve(uiRoot, '../crates/tod-api/src/server.rs'),
+    'utf8',
+  );
+  assert.match(server, /pub const BOOT_COOKIE: &str = "todnet_boot"/);
+  assert.match(server, /HttpOnly; SameSite=Strict/);
+  assert.match(server, /fn rotate_api_token/);
+  assert.match(server, /let token = rotate_api_token\(&s\);/);
+  // Token is no longer injected into served HTML.
+  assert.doesNotMatch(server, /inject_api_token/);
+  assert.doesNotMatch(server, /todnet-api-token\\"/);
+});
+
 test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {
   const { endpoints } = await import('../js/api.js');
   // A coded error message must be replaced by its localised text; the

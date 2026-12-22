@@ -196,10 +196,13 @@ pub struct AppState {
     /// sidebar and the Home tile must agree, and the periodic state poll is
     /// not a good reason to rewrite `accounts.json` every second.
     pub quota_saved: Mutex<Option<std::time::Instant>>,
-    /// Per-process secret. It is injected into the served HTML and required
-    /// on every `/api/*` call, so a page from another origin cannot drive the
-    /// local VPN even though the control server listens on loopback.
-    pub api_token: String,
+    /// Per-process secret, rotated on logout/account switch (SEC-A-06).
+    /// Delivered to the native WebView as an httpOnly cookie set on the
+    /// boot-authorized page (never in the DOM) and required — as that
+    /// cookie or the `x-todnet-token` header — on every `/api/*` call, so
+    /// a page from another origin cannot drive the local VPN even though
+    /// the control server listens on loopback.
+    pub api_token: Mutex<String>,
     /// The `Host` header of the listener, filled in by `serve()`. Requests
     /// bearing a different Host (DNS rebinding) or an Origin that disagrees
     /// with it (cross-origin POST) are rejected.
@@ -360,13 +363,7 @@ pub fn new_state(
         metrics_last_read: Mutex::new(None),
         started_at: std::time::Instant::now(),
         quota_saved: Mutex::new(None),
-        // Two independent v4 UUIDs: 244 bits of OS-CSPRNG entropy (64 hex
-        // chars) for the token that gates the whole local control plane.
-        api_token: format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        ),
+        api_token: Mutex::new(new_api_token()),
         api_host: Mutex::new(String::new()),
     });
     // Nothing here touches the network on purpose. This runs before the native
@@ -554,20 +551,87 @@ async fn log_api_request(req: Request, next: Next) -> Response {
     response
 }
 
+/// SEC-A-06: httpOnly cookie carrying the boot credential to the native
+/// WebView. Set on the boot-authorized HTML response (and refreshed on
+/// token rotation), sent automatically on same-origin subresource/API
+/// requests, and never readable from page JavaScript — the token no
+/// longer lives in the DOM. Header credentials remain accepted for the
+/// native shells and non-browser clients.
+pub const BOOT_COOKIE: &str = "todnet_boot";
+const BOOT_HEADER: &str = "x-todnet-boot";
+
+/// Two independent v4 UUIDs: 244 bits of OS-CSPRNG entropy (64 hex chars).
+fn new_api_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+fn current_api_token(s: &AppState) -> String {
+    s.api_token.lock().clone()
+}
+
+/// SEC-A-06: rotate the control-plane token (logout / account switch), so
+/// a token disclosed under the previous sign-in stops authorising calls.
+/// The caller hands the new value to the live page as a fresh cookie.
+fn rotate_api_token(s: &Arc<AppState>) -> String {
+    let token = new_api_token();
+    *s.api_token.lock() = token.clone();
+    #[cfg(not(target_os = "android"))]
+    write_api_token_file(&token);
+    token
+}
+
+fn boot_cookie_value(headers: &HeaderMap) -> String {
+    let Some(raw) = headers.get("cookie").and_then(|v| v.to_str().ok()) else {
+        return String::new();
+    };
+    for part in raw.split(';') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix("todnet_boot=") {
+            return v.trim().to_string();
+        }
+    }
+    String::new()
+}
+
+/// The credential presented via `header_name` or, failing that, the boot
+/// cookie. Either form proves possession of the same per-process token.
+fn presented_credential(headers: &HeaderMap, header_name: &str) -> String {
+    if let Some(v) = headers.get(header_name).and_then(|v| v.to_str().ok()) {
+        if !v.is_empty() {
+            return v.to_string();
+        }
+    }
+    boot_cookie_value(headers)
+}
+
+fn boot_cookie_header(token: &str) -> axum::http::HeaderValue {
+    axum::http::HeaderValue::from_str(&format!(
+        "{BOOT_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400"
+    ))
+    .unwrap_or_else(|_| axum::http::HeaderValue::from_static("todnet_boot="))
+}
+
+fn with_boot_cookie(mut res: Response, token: &str) -> Response {
+    res.headers_mut()
+        .insert(axum::http::header::SET_COOKIE, boot_cookie_header(token));
+    res
+}
+
 /// Loopback is a network location, not an authorization boundary. A page
 /// served from any origin can post to `127.0.0.1`, so the control plane also
-/// requires the per-process token injected into our own page and checks that
+/// requires the per-process token (header or boot cookie) and checks that
 /// the request names the listener we actually bound.
 async fn require_local_token(State(s): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     if !req.uri().path().starts_with("/api/") {
         return next.run(req).await;
     }
     let headers = req.headers();
-    let presented = headers
-        .get(API_TOKEN_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !constant_time_eq(presented.as_bytes(), s.api_token.as_bytes()) {
+    let presented = presented_credential(headers, API_TOKEN_HEADER);
+    if !constant_time_eq(presented.as_bytes(), current_api_token(&s).as_bytes()) {
         return api_err(StatusCode::UNAUTHORIZED, "local service token required");
     }
     // `serve()` fills this in; tests that call `router()` directly leave it
@@ -1202,7 +1266,10 @@ async fn handle_logout(State(s): State<Arc<AppState>>) -> Response {
             format!("could not save the sign-out: {e}"),
         );
     }
-    api_json(serde_json::json!({ "ok": true }))
+    // SEC-A-06: sign-out rotates the control-plane token; the live page
+    // receives the new one as its refreshed boot cookie.
+    let token = rotate_api_token(&s);
+    with_boot_cookie(api_json(serde_json::json!({ "ok": true })), &token)
 }
 
 #[derive(Deserialize)]
@@ -1245,7 +1312,13 @@ async fn handle_switch_account(
     }
     drop(_accounts_guard);
     let _ = s.engine.disconnect().await;
-    api_json(serde_json::json!({ "ok": true }))
+    let mut res = api_json(serde_json::json!({ "ok": true }));
+    if switched {
+        // SEC-A-06: account switch rotates the control-plane token.
+        let token = rotate_api_token(&s);
+        res = with_boot_cookie(res, &token);
+    }
+    res
 }
 
 #[axum::debug_handler]
@@ -2647,7 +2720,7 @@ async fn handle_tray_notice(
 }
 
 pub fn api_token(s: &Arc<AppState>) -> String {
-    s.api_token.clone()
+    current_api_token(s)
 }
 
 pub fn tray_notice(s: &Arc<AppState>) -> (String, String) {
@@ -2682,34 +2755,28 @@ async fn serve_static(
         crate::static_files::lookup(target).or_else(|| crate::static_files::lookup("index.html"));
     if let Some((data, mime)) = served {
         // Loopback is shared with every local process (on Windows incl.
-        // other users'), so never serve the token-bearing HTML document to
-        // an unauthenticated GET — on any platform. The native hosts send
+        // other users'), so never serve any UI file to an unauthenticated
+        // GET — on any platform. The native hosts send
         // `X-Todnet-Boot: <token>` on the initial navigation (Android via
         // WebView.loadUrl headers, Windows via wry `with_headers`); anyone
-        // else gets an empty 403. SEC-W-01.
-        if mime.starts_with("text/html") {
-            let boot = headers
-                .get("x-todnet-boot")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if !constant_time_eq(boot.as_bytes(), s.api_token.as_bytes()) {
-                // Empty body: a distinctive JSON error would let any local
-                // app fingerprint that Todnet is running on this port.
-                let mut res = StatusCode::FORBIDDEN.into_response();
-                add_minor_security_headers(res.headers_mut());
-                return res;
-            }
+        // else gets an empty 403. SEC-W-01, extended to assets by SEC-A-06:
+        // a port scan previously distinguished Todnet by its freely served
+        // JS/CSS/fonts. Subresources of the authorized page carry the boot
+        // cookie set below.
+        let presented = presented_credential(&headers, BOOT_HEADER);
+        let token = current_api_token(&s);
+        if !constant_time_eq(presented.as_bytes(), token.as_bytes()) {
+            // Empty body: a distinctive JSON error would let any local
+            // app fingerprint that Todnet is running on this port.
+            let mut res = StatusCode::FORBIDDEN.into_response();
+            add_minor_security_headers(res.headers_mut());
+            return res;
         }
-        // The token is injected into the page we serve, not shipped in the
-        // bundle: a script on another origin cannot read this response, so it
-        // cannot learn the secret needed to use the control plane.
-        let body: axum::body::Bytes = if mime.starts_with("text/html") {
-            axum::body::Bytes::from(inject_api_token(data, &s.api_token))
-        } else {
-            match data {
-                std::borrow::Cow::Borrowed(bytes) => axum::body::Bytes::from_static(bytes),
-                std::borrow::Cow::Owned(vec) => axum::body::Bytes::from(vec),
-            }
+        // SEC-A-06: the served HTML is token-less; the credential travels
+        // only as the httpOnly boot cookie on this response.
+        let body: axum::body::Bytes = match data {
+            std::borrow::Cow::Borrowed(bytes) => axum::body::Bytes::from_static(bytes),
+            std::borrow::Cow::Owned(vec) => axum::body::Bytes::from(vec),
         };
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -2718,15 +2785,15 @@ async fn serve_static(
                 axum::http::HeaderValue::from_static("application/octet-stream")
             }),
         );
-        // HTML (which carries the injected API token) is never cached.
-        // Immutable bundle assets (css/js/fonts/svg) get a day of caching —
-        // they only change when the binary is rebuilt, and browsers/WebView
-        // revalidate after that window. Previously everything was no-store,
-        // re-downloading the 133KB font and scripts on every launch.
+        // HTML is never cached. Credential-gated bundle assets
+        // (css/js/fonts/svg) get a day of private caching — they only
+        // change when the binary is rebuilt, and WebViews revalidate after
+        // that window. Previously everything was no-store, re-downloading
+        // the 133KB font and scripts on every launch.
         let cache_control = if mime.starts_with("text/html") {
             "no-store"
         } else {
-            "public, max-age=86400"
+            "private, max-age=86400"
         };
         headers.insert(
             axum::http::header::CACHE_CONTROL,
@@ -2744,51 +2811,19 @@ async fn serve_static(
                     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
                 ),
             );
+            // SEC-A-06: hand the credential to the WebView as an httpOnly
+            // cookie (subresources + same-origin API fetches carry it);
+            // the HTML itself stays token-less.
+            headers.insert(
+                axum::http::header::SET_COOKIE,
+                boot_cookie_header(&token),
+            );
         }
         return (StatusCode::OK, headers, body).into_response();
     }
     api_err(StatusCode::NOT_FOUND, "not found")
 }
 
-fn inject_api_token(data: std::borrow::Cow<'_, [u8]>, token: &str) -> Vec<u8> {
-    let data = data.into_owned();
-    fn escape(value: &str) -> String {
-        value
-            .replace('&', "&amp;")
-            .replace('"', "&quot;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-    }
-
-    match String::from_utf8(data) {
-        Ok(html) => {
-            // Locate the opening <head> tag case-insensitively and insert
-            // after its closing '>', so `<head lang="en">` works too. A
-            // literal lowercase search silently broke every API call if the
-            // template ever changed casing.
-            let lower = html.to_ascii_lowercase();
-            let Some(start) = lower.find("<head") else {
-                tod_core::log::error_at(
-                    tod_core::log::Layer::Application,
-                    "the embedded page has no <head> tag; the API token was not injected",
-                );
-                return html.into_bytes();
-            };
-            let Some(rel_end) = lower[start..].find('>') else {
-                return html.into_bytes();
-            };
-            let end = start + rel_end + 1;
-            let mut out = String::with_capacity(html.len() + token.len() + 64);
-            out.push_str(&html[..end]);
-            out.push_str("\n  <meta name=\"todnet-api-token\" content=\"");
-            out.push_str(&escape(token));
-            out.push_str("\">");
-            out.push_str(&html[end..]);
-            out.into_bytes()
-        }
-        Err(e) => e.into_bytes(),
-    }
-}
 
 /// Ensure a valid auth for the active (or given) account, refreshing when
 /// needed. Returns the auth to use for Guardian calls.
@@ -3022,7 +3057,7 @@ async fn serve_inner(
     *state.api_host.lock() = addr.to_string();
     #[cfg(not(target_os = "android"))]
     if publish_token_file {
-        write_api_token_file(&state.api_token);
+        write_api_token_file(&current_api_token(&state));
     }
     #[cfg(target_os = "android")]
     let _ = publish_token_file;
@@ -3102,7 +3137,7 @@ mod tests {
             metrics_last_read: Mutex::new(None),
             started_at: std::time::Instant::now(),
             quota_saved: Mutex::new(None),
-            api_token: "test-token".to_string(),
+            api_token: Mutex::new("test-token".to_string()),
             api_host: Mutex::new(String::new()),
         })
     }
@@ -3148,13 +3183,67 @@ mod tests {
     }
 
     #[test]
-    fn token_injection_handles_head_attributes_and_escapes() {
-        let page = b"<HTML><HEAD lang=\"en\"><title>x</title></HEAD><body></body></HTML>".to_vec();
-        let out =
-            String::from_utf8(inject_api_token(std::borrow::Cow::Owned(page), "tok\"&<")).unwrap();
-        assert!(out.contains("<meta name=\"todnet-api-token\" content=\"tok&quot;&amp;&lt;\">"));
-        assert!(out.contains("<title>x</title>"));
-        assert_eq!(out.matches("todnet-api-token").count(), 1);
+    fn boot_cookie_parsing_and_header_shape() {
+        // SEC-A-06: the cookie is httpOnly + SameSite=Strict, and parsing
+        // finds todnet_boot among other cookies without matching lookalikes.
+        let value = boot_cookie_header("abc123").to_str().unwrap().to_string();
+        assert!(value.starts_with("todnet_boot=abc123;"));
+        assert!(value.contains("HttpOnly"));
+        assert!(value.contains("SameSite=Strict"));
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", axum::http::HeaderValue::from_static("other=1; todnet_boot=abc123; x=y"));
+        assert_eq!(boot_cookie_value(&headers), "abc123");
+        headers.insert("cookie", axum::http::HeaderValue::from_static("todnet_bootx=zzz"));
+        assert_eq!(boot_cookie_value(&headers), "");
+        headers.insert("cookie", axum::http::HeaderValue::from_static("todnet_boot="));
+        assert_eq!(boot_cookie_value(&headers), "");
+    }
+
+    #[tokio::test]
+    async fn api_accepts_boot_cookie_and_rotation_invalidates_old_token() {
+        // SEC-A-06: /api/* accepts the httpOnly cookie; after rotation the
+        // old token (header or cookie) is dead and the new cookie works.
+        let state = test_state(HostHooks::default());
+        let app = router(state.clone());
+        let with_cookie = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/state")
+                    .header("cookie", "todnet_boot=test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_cookie.status(), StatusCode::OK);
+
+        let new_token = rotate_api_token(&state);
+        assert_ne!(new_token, "test-token");
+        let stale = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/state")
+                    .header(API_TOKEN_HEADER, "test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+        let fresh = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/state")
+                    .header("cookie", format!("todnet_boot={new_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fresh.status(), StatusCode::OK);
+        remove_api_token_file();
     }
 
     #[test]
@@ -3480,13 +3569,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        // SEC-A-06: the HTML is token-less; the credential arrives only as
+        // the httpOnly boot cookie on this response.
+        let set_cookie = response
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(set_cookie.starts_with("todnet_boot=test-token;"), "{set_cookie}");
+        assert!(set_cookie.contains("HttpOnly"));
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         let html = String::from_utf8(body.to_vec()).unwrap();
-        assert!(html.contains("name=\"todnet-api-token\" content=\"test-token\""));
+        assert!(!html.contains("test-token"), "token must not be in the DOM");
+        assert!(!html.contains("todnet-api-token"));
 
-        let response = app
+        // SEC-A-06: assets are credential-gated too (no free fingerprint).
+        let anon = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/js/api.js")
@@ -3495,11 +3597,22 @@ mod tests {
             )
             .await
             .unwrap();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        assert_eq!(anon.status(), StatusCode::FORBIDDEN);
+        let authed = app
+            .oneshot(
+                Request::builder()
+                    .uri("/js/api.js")
+                    .header("cookie", "todnet_boot=test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
-        // The JS source mentions the meta name, but must not carry a token.
-        assert!(!String::from_utf8_lossy(&body).contains("content=\"test-token\""));
+        assert_eq!(authed.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(authed.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("test-token"));
     }
 
     #[tokio::test]
