@@ -80,6 +80,13 @@ fill the disk, then sign in and trigger a token refresh. Expect a visible
 and an error log + degraded status on refresh — never a silent success.
 Android: Keystore encryption failure must error the save (no plaintext
 secret blob written; blob prefix stays `KS1` on success paths).
+
+## RES-W-02 — state poll payload
+
+Before/after not live-measured here (code-derived: ~33-location list +
+clone+serialize every 1 s → omitted on matching revision). On device:
+`curl /api/state` vs `/api/state?rev=<n>` ×10 (sizes), confirm the
+Locations view still populates/refreshes and the session clock ticks.
 On the user's machine: verbose-log timestamps across two connects (normal +
 blocked-reconnect) — warm step must no longer serialise the normal path.
 

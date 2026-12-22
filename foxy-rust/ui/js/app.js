@@ -348,12 +348,17 @@ async function refreshState() {
   if (pollInFlight) return;
   pollInFlight = true;
   try {
-    const fresh = await endpoints.state();
+    const prevLocations = state.locations;
+    const fresh = await endpoints.state(state.locationsRevision ?? null);
     if (!fresh) return;
     offline = false;
     const prevLang = getLocale();
     const prevStatus = state.status && state.status.state;
     state = { ...fresh, settings: fresh.settings || {} };
+    // RES-W-02: an omitted list means "your copy is still current".
+    if (fresh.locationsOmitted && Array.isArray(prevLocations)) {
+      state.locations = prevLocations;
+    }
     document.body.classList.toggle('is-android', state.platform === 'android');
     if (state.settings.theme && state.settings.theme !== lastAppliedTheme) {
       lastAppliedTheme = state.settings.theme;
@@ -1215,16 +1220,11 @@ function buildVpnView() {
     }
   };
 
-  const timerId = setInterval(() => {
-    const st = state.status;
-    if (activeView === 'vpn' && st && st.state === 'connected' && st.connectedAt) {
-      setText(timerEl, formatDuration(Date.now() - new Date(st.connectedAt).getTime()));
-    }
-  }, 1000);
+  // RES-W-02: the session clock renders from the 1 Hz state poll (update()
+  // above sets timerEl from status.connectedAt) — the former second 1 s
+  // interval only duplicated it.
 
-  // dispose clears the timer; mountAllViews rebuilds views on language
-  // change and previously leaked one interval per rebuild.
-  return { root: wrap, update, dispose: () => clearInterval(timerId) };
+  return { root: wrap, update, dispose: () => {} };
 }
 
 function buildLocationsView() {
@@ -1242,6 +1242,7 @@ function buildLocationsView() {
     try {
       const res = await endpoints.locations(force);
       if (res && Array.isArray(res.data)) state.locations = res.data;
+      if (res && res.revision != null) state.locationsRevision = res.revision;
       draw(true);
     } catch (e) { if (force) toast((e && e.message) || t('loc.empty'), 'error'); }
     finally { refreshing = false; refreshBtn.disabled = false; }

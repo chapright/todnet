@@ -62,7 +62,9 @@ export const api = (path, opts) => req(path, opts, false).then((r) => r.data);
 export const apiText = (path, opts) => req(path, opts, true).then((r) => r.data);
 
 export const endpoints = {
-  state: () => api('/api/state', { timeoutMs: 5000 }),
+  // RES-W-02: presenting the held locations revision lets the server omit
+  // the unchanged list from the 1 Hz poll body.
+  state: (rev) => api('/api/state' + (rev != null ? '?rev=' + encodeURIComponent(rev) : ''), { timeoutMs: 5000 }),
   connect: (body = {}) => api('/api/connect', { method: 'POST', body: JSON.stringify(body), timeoutMs: 120000 }),
   cancel: () => api('/api/cancel', { method: 'POST', timeoutMs: 5000 }),
   disconnect: () => api('/api/disconnect', { method: 'POST', timeoutMs: 30000 }),

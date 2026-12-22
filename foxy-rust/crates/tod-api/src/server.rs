@@ -280,6 +280,10 @@ pub struct StateResponse {
     pub locations: Vec<Location>,
     #[serde(rename = "locationsRevision")]
     pub locations_revision: u64,
+    /// RES-W-02: true when the client presented the current revision and
+    /// `locations` was omitted from this response (client keeps its copy).
+    #[serde(rename = "locationsOmitted", skip_serializing_if = "is_false")]
+    pub locations_omitted: bool,
     /// Set when settings.json existed but could not be read. The UI shows it
     /// so a permissions error is not mistaken for a reset configuration.
     #[serde(rename = "settingsError", skip_serializing_if = "Option::is_none")]
@@ -291,6 +295,10 @@ pub struct StateResponse {
     pub elevated: bool,
     pub maximized: bool,
     pub rounded: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 pub fn new_state(
@@ -558,7 +566,17 @@ async fn handle_status(State(s): State<Arc<AppState>>) -> Response {
     api_json(s.engine.status())
 }
 
-async fn handle_state(State(s): State<Arc<AppState>>) -> Response {
+#[derive(Debug, Default, Deserialize)]
+struct StateQuery {
+    /// RES-W-02: the locations revision this client already holds; when it
+    /// matches the current revision, `locations` is omitted from the body.
+    rev: Option<u64>,
+}
+
+async fn handle_state(
+    State(s): State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<StateQuery>,
+) -> Response {
     let status = s.engine.status();
     let settings = s.settings.get();
     let (user, accounts_view, quota_snapshot) = {
@@ -578,9 +596,22 @@ async fn handle_state(State(s): State<Arc<AppState>>) -> Response {
             );
         }
     }
-    let (locations, locations_revision) = {
+    let (locations, locations_revision, locations_omitted) = {
         let snapshot = s.location_cache.lock();
-        (snapshot.locations.clone(), snapshot.revision)
+        // RES-W-02: omit the ~33-entry list on the 1 Hz poll when the
+        // client already holds this exact revision (never at revision 0,
+        // where "empty" is also the legitimately-unknown state).
+        let omitted =
+            q.rev.is_some_and(|rev| rev != 0 && rev == snapshot.revision);
+        (
+            if omitted {
+                Vec::new()
+            } else {
+                snapshot.locations.clone()
+            },
+            snapshot.revision,
+            omitted,
+        )
     };
     let resp = StateResponse {
         status,
@@ -589,6 +620,7 @@ async fn handle_state(State(s): State<Arc<AppState>>) -> Response {
         accounts: accounts_view,
         locations,
         locations_revision,
+        locations_omitted,
         settings_error: s.settings.load_error(),
         version: s.version.clone(),
         platform: s.platform.clone(),
@@ -2948,6 +2980,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn state_omits_locations_when_revision_matches() {
+        // RES-W-02: the 1 Hz poll must not re-ship the whole location list
+        // when the client's revision is still current.
+        let state = test_state(HostHooks::default());
+        {
+            let mut cache = state.location_cache.lock();
+            cache.revision = 7;
+            cache.locations = vec![Location {
+                country_name: "Germany".to_string(),
+                country_code: "DE".to_string(),
+                city_name: "Frankfurt".to_string(),
+                city_code: "fra".to_string(),
+                host: "edge.example.invalid:2499".to_string(),
+                latency_ms: Some(42),
+            }];
+        }
+        let app = router(state);
+        let get = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .header(API_TOKEN_HEADER, "test-token")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            }
+        };
+        // No revision presented: full list, not omitted.
+        let full = get("/api/state").await;
+        assert_eq!(full["locations"].as_array().unwrap().len(), 1);
+        assert_ne!(full["locationsOmitted"], true);
+        // Stale revision: full list again.
+        let stale = get("/api/state?rev=3").await;
+        assert_eq!(stale["locations"].as_array().unwrap().len(), 1);
+        assert_ne!(stale["locationsOmitted"], true);
+        // Current revision: omitted, empty, revision echoed.
+        let omitted = get("/api/state?rev=7").await;
+        assert_eq!(omitted["locationsOmitted"], true);
+        assert_eq!(omitted["locations"].as_array().unwrap().len(), 0);
+        assert_eq!(omitted["locationsRevision"], 7);
     }
 
     #[tokio::test]
