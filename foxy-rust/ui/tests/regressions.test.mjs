@@ -297,6 +297,25 @@ test('vpn denial surfaces an in-UI notice and connect primes the dialog (PLT-A-0
   assert.equal(i18n.split("'err.vpnPriming'").length - 1, 2);
 });
 
+test('pending connect survives Activity recreation and resumes once (REL-A-12)', () => {
+  const app = source('js/app.js');
+  assert.match(app, /function clearAndroidPendingConnect\(\)/);
+  assert.match(app, /function resumeConnectAfterPerm\(\)/);
+  assert.match(app, /window\.__todnetResumePendingConnect = \(\) =>/);
+  assert.match(app, /resumeConnectAfterPerm\(\);\s*\n\s*\} catch \{/);
+  assert.match(app, /clearAndroidPendingConnect\(\);\s*\n\s*connectInFlight = true;/);
+  const java = readFileSync(
+    resolve(uiRoot, '../apps/android/java/org/todnet/rust/MainActivity.java'),
+    'utf8',
+  );
+  assert.match(java, /KEY_PENDING_CONNECT = "pending_connect"/);
+  assert.match(java, /setPendingConnect\(true\);\s*\n\s*runOnUiThread\(\(\) ->/);
+  assert.match(java, /public void clearPendingConnect\(\)/);
+  assert.match(java, /void onPageFinished\(WebView v, String url\)[\s\S]*maybeResumePendingConnect\(\)/);
+  assert.match(java, /window\.__todnetResumePendingConnect/);
+  assert.match(java, /setPendingConnect\(false\);/);
+});
+
 test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {
   const { endpoints } = await import('../js/api.js');
   // A coded error message must be replaced by its localised text; the

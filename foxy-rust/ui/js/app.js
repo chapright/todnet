@@ -416,6 +416,8 @@ async function refreshState() {
       // reachable.
       navigate('vpn');
     }
+    // REL-A-12: continue a permission-gated connect once state is known.
+    resumeConnectAfterPerm();
   } catch {
     offline = true;
     updateTopbar();
@@ -446,10 +448,42 @@ function updateRate(st) {
 let connectInFlight = false;
 let pendingConnectAfterPerm = false;
 
-window.__todnetOnVpnPermission = (granted) => {
-  if (granted && pendingConnectAfterPerm) {
+function clearAndroidPendingConnect() {
+  try { window.TodnetAndroid?.clearPendingConnect?.(); } catch { /* ignore */ }
+}
+
+// REL-A-12: the pending-connect intent persists in Java SharedPreferences
+// across Activity/WebView recreation. Once the resumed page has state (and
+// is signed in), continue exactly once; if a connect already started or
+// finished, or the user signed out, just consume the stored intent.
+function resumeConnectAfterPerm() {
+  if (!pendingConnectAfterPerm || !firstStateLoaded) return;
+  const status = (state.status && state.status.state) || 'disconnected';
+  if (!(state.user && state.user.signedIn)) {
     pendingConnectAfterPerm = false;
-    doConnect();
+    clearAndroidPendingConnect();
+    return;
+  }
+  if (connectInFlight || disconnectInFlight
+      || status === 'connected' || status === 'connecting' || status === 'disconnecting') {
+    pendingConnectAfterPerm = false;
+    clearAndroidPendingConnect();
+    return;
+  }
+  pendingConnectAfterPerm = false;
+  doConnect();
+}
+
+function queueConnectAfterPermission() {
+  pendingConnectAfterPerm = true;
+  resumeConnectAfterPerm();
+}
+
+window.__todnetOnVpnPermission = (granted) => {
+  if (granted) {
+    // Only reported after the permission flow a connect tap armed. Also
+    // fires for a recreated page whose volatile JS flag was lost.
+    queueConnectAfterPermission();
   } else {
     const wasPending = pendingConnectAfterPerm;
     pendingConnectAfterPerm = false;
@@ -457,6 +491,10 @@ window.__todnetOnVpnPermission = (granted) => {
     // an unchanged screen. Surface a localised, persistent-enough notice.
     if (!granted && wasPending) toast(t('err.vpnDenied'), 'error');
   }
+};
+
+window.__todnetResumePendingConnect = () => {
+  queueConnectAfterPermission();
 };
 
 window.__todnetHandleBack = () => {
@@ -500,6 +538,9 @@ async function doConnect() {
       return;
     }
   }
+  // REL-A-12: permission is settled and this connect attempt (or its
+  // proxy-mode equivalent) consumes the stored pending intent.
+  clearAndroidPendingConnect();
   connectInFlight = true;
   syncViews();
   try {

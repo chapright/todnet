@@ -212,6 +212,22 @@ Set `TODNET_GUARDIAN_URL=http://127.0.0.1:<capture-port>`, elevate,
 connect: capture server receives **no** Bearer token (real Guardian
 used). Unelevated, the loopback override is honoured as before.
 
+## REL-A-12 — Consent continuation survives recreation (Android device)
+
+1. Fresh install (clear app data): sign in, tap Connect; grant POST_NOTIFICATIONS
+   if asked, then the system VPN consent dialog appears. Rotate the device or
+   enable Developer options → "Don't keep activities", press Home during the
+   consent dialog, return to Todnet, then tap Allow. Expect exactly one connect
+   attempt (service foreground notification, then Connecting → Protected);
+   logcat shows no duplicate consent dialogs.
+2. Repeat but tap Deny: expect the denial notice, no auto-connect, and no
+   pending connect on the next launch.
+3. With notification permission undecided, recreate the Activity during the
+   notification prompt; grant notifications and then VPN consent. The flow
+   should continue into exactly one connect.
+4. Force-stop the app while the consent dialog is up, reopen, tap Connect:
+   no stuck pending state; a fresh consent request/connect works.
+
 ## CQ-A-08 — JNI pending-exception hygiene (Android debug build)
 
 1. Fault-inject an exception in `secretEncrypt` (debug hook): logcat shows

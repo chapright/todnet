@@ -53,7 +53,12 @@ public class MainActivity extends Activity {
     // PLT-A-07: a connect that asked for POST_NOTIFICATIONS first resumes
     // into the VPN-consent step from onRequestPermissionsResult, so the
     // user never faces two system dialogs at once.
-    private volatile boolean pendingConsentAfterNotif = false;
+    // REL-A-12: both that handoff and the pending-connect intent are stored
+    // in SharedPreferences so they survive Activity/WebView recreation while
+    // a system permission dialog is up.
+    private static final String PREFS = "todnet_ui_state";
+    private static final String KEY_PENDING_CONNECT = "pending_connect";
+    private static final String KEY_CONSENT_AFTER_NOTIF = "consent_after_notif";
     private volatile int serverPort = 0;
     private static final int VPN_PREP_REQUEST = 1;
     private static final int NOTIF_PERM_REQUEST = 2;
@@ -80,7 +85,8 @@ public class MainActivity extends Activity {
                             != android.content.pm.PackageManager.PERMISSION_GRANTED
                     && !notifRequested) {
                 notifRequested = true;
-                pendingConsentAfterNotif = true;
+                setPref(KEY_CONSENT_AFTER_NOTIF, true);
+                setPendingConnect(true);
                 runOnUiThread(() -> {
                     if (!isFinishing()) {
                         requestPermissions(new String[]{
@@ -96,6 +102,13 @@ public class MainActivity extends Activity {
         /** PLT-A-09: deep-link to this app's system settings (battery /
          *  background guidance). No exemption is requested — the user
          *  decides in Settings. */
+        /** REL-A-12: JS consumed the stored pending connect (it is now
+         *  actually connecting, already connected, or signed out). */
+        @JavascriptInterface
+        public void clearPendingConnect() {
+            setPendingConnect(false);
+        }
+
         @JavascriptInterface
         public void openBatterySettings() {
             runOnUiThread(() -> {
@@ -199,6 +212,14 @@ public class MainActivity extends Activity {
                 android.util.Log.e("Todnet", "WebView renderer gone, finishing activity");
                 finish();
                 return true;
+            }
+
+            @Override
+            public void onPageFinished(WebView v, String url) {
+                super.onPageFinished(v, url);
+                // REL-A-12: a consent result may have arrived while this
+                // WebView was still loading; replay the stored intent now.
+                maybeResumePendingConnect();
             }
         });
         setContentView(webView);
@@ -335,12 +356,35 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean pref(String key, boolean fallback) {
+        return getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(key, fallback);
+    }
+
+    private void setPref(String key, boolean value) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(key, value).apply();
+    }
+
+    private boolean pendingConnect() {
+        return pref(KEY_PENDING_CONNECT, false);
+    }
+
+    private void setPendingConnect(boolean pending) {
+        setPref(KEY_PENDING_CONNECT, pending);
+    }
+
     /** VPN-consent step, run only after any notification prompt settles.
      *  Returns true when consent already exists and the service started. */
     private boolean launchVpnConsentOrStart() {
         Intent intent = VpnService.prepare(MainActivity.this);
         if (intent != null) {
-            runOnUiThread(() -> startActivityForResult(intent, VPN_PREP_REQUEST));
+            // REL-A-12: remember the intent before the dialog; the result
+            // may return to a recreated Activity/WebView.
+            setPendingConnect(true);
+            runOnUiThread(() -> {
+                if (!isFinishing()) {
+                    startActivityForResult(intent, VPN_PREP_REQUEST);
+                }
+            });
             return false;
         }
         try {
@@ -349,9 +393,13 @@ public class MainActivity extends Activity {
             // CQ-A-05/REL-A-12: report the refusal to JS instead of leaving
             // the pending connect armed for a callback that will never come.
             android.util.Log.w("Todnet", "could not start VpnService from bridge", e);
+            setPendingConnect(false);
             runOnUiThread(() -> reportVpnPermissionToJs(false));
             return false;
         }
+        // On success the pending flag is cleared by JS once it actually
+        // starts the connect (or by maybeResumePendingConnect if the report
+        // was delivered while the WebView was being recreated).
         return true;
     }
 
@@ -362,6 +410,21 @@ public class MainActivity extends Activity {
                             + ready + ")",
                     null);
         }
+    }
+
+    /** REL-A-12: finish a stored pending connect after Activity/WebView
+     *  recreation. Only auto-continue once VPN consent is actually granted;
+     *  if the consent dialog is still up, its result callback drives it. */
+    private void maybeResumePendingConnect() {
+        if (webView == null || !pendingConnect() || isFinishing()) {
+            return;
+        }
+        if (VpnService.prepare(this) != null) {
+            return;
+        }
+        webView.evaluateJavascript(
+                "window.__todnetResumePendingConnect && window.__todnetResumePendingConnect()",
+                null);
     }
 
     @Override
@@ -381,8 +444,8 @@ public class MainActivity extends Activity {
             // PLT-A-07: notification denial is non-fatal — proceed to the
             // VPN-consent step now (one dialog at a time), and report its
             // outcome to the pending JS connect.
-            if (pendingConsentAfterNotif) {
-                pendingConsentAfterNotif = false;
+            if (pref(KEY_CONSENT_AFTER_NOTIF, false)) {
+                setPref(KEY_CONSENT_AFTER_NOTIF, false);
                 if (launchVpnConsentOrStart()) {
                     reportVpnPermissionToJs(true);
                 }
@@ -405,9 +468,11 @@ public class MainActivity extends Activity {
                     // when the service did not start.
                     android.util.Log.w("Todnet", "could not start VpnService after consent", e);
                     started = false;
+                    setPendingConnect(false);
                 }
                 reportVpnPermissionToJs(started);
             } else {
+                setPendingConnect(false);
                 Toast.makeText(this,
                         getString(R.string.vpn_denied),
                         Toast.LENGTH_LONG).show();
