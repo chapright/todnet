@@ -1883,6 +1883,9 @@ fn open_url(url: &str) -> Result<(), String> {
 #[cfg(target_os = "android")]
 static ANDROID_CONTEXT_READY: AtomicBool = AtomicBool::new(false);
 
+/// # Safety
+/// `vm` must be a valid process-lifetime `JavaVM*`, and `activity` must be a
+/// valid JNI global reference kept alive by the caller for the process lifetime.
 #[cfg(target_os = "android")]
 pub unsafe fn init_android_context(vm: *mut std::ffi::c_void, activity: *mut std::ffi::c_void) {
     static INIT: std::sync::Once = std::sync::Once::new();

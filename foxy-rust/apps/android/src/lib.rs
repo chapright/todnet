@@ -487,10 +487,7 @@ pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeCurrentPort(
     _env: jni::JNIEnv,
     _this: jni::objects::JObject,
 ) -> jni::sys::jint {
-    match *PORT.lock().unwrap_or_else(|e| e.into_inner()) {
-        Some(port) => port,
-        None => -1,
-    }
+    (*PORT.lock().unwrap_or_else(|e| e.into_inner())).unwrap_or(-1)
 }
 
 /// REL-A-08: configured per-app bypass entries (";"-joined) for the

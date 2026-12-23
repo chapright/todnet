@@ -1043,6 +1043,7 @@ pub(crate) fn notify_tunnel_lost(reason: &str) {
 /// Rust-side disconnect/teardown never clears it, and stickiness/boot
 /// decisions follow a stale flag forever.
 #[cfg(target_os = "android")]
+#[allow(clippy::type_complexity)]
 static TUNNEL_CLOSED_HOOK: std::sync::OnceLock<
     std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 > = std::sync::OnceLock::new();
@@ -1059,6 +1060,7 @@ pub fn set_tunnel_closed_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
 /// foreground *at connect initiation*, not seconds later at establish
 /// (or up to a poll cycle later) — the pre-tunnel window is killable.
 #[cfg(target_os = "android")]
+#[allow(clippy::type_complexity)]
 static CONNECTING_HOOK: std::sync::OnceLock<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> =
     std::sync::OnceLock::new();
 
