@@ -577,6 +577,23 @@ test('DPAPI output slices are null/zero guarded (CQ-W-15)', () => {
   assert.match(secrets, /dpapi_output_bytes\(output\.pbData, output\.cbData\)/);
 });
 
+test('windows crate declared once in workspace deps; rebuild helpers extracted (CQ-W-16)', () => {
+  const root = readFileSync(resolve(uiRoot, '../Cargo.toml'), 'utf8');
+  assert.match(root, /windows = \{ version = "0\.62", features = \[/);
+  for (const p of ['../crates/tod-core/Cargo.toml', '../crates/tod-net/Cargo.toml', '../crates/tod-api/Cargo.toml', '../apps/windows/Cargo.toml']) {
+    const m = readFileSync(resolve(uiRoot, p), 'utf8');
+    assert.match(m, /windows\.workspace = true/, p);
+    assert.doesNotMatch(m, /windows = \{ version/, p);
+  }
+  const rebuild = readFileSync(
+    resolve(uiRoot, '../crates/tod-net/src/engine/rebuild.rs'),
+    'utf8',
+  );
+  assert.match(rebuild, /pub\(crate\) const REBUILD_BUDGET/);
+  assert.match(rebuild, /pub\(crate\) fn jittered_rebuild_delay/);
+  assert.match(rebuild, /pub\(crate\) fn next_renewal_at/);
+});
+
 test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {
   const { endpoints } = await import('../js/api.js');
   // A coded error message must be replaced by its localised text; the

@@ -24,6 +24,14 @@ use crate::process_bypass::{ProcessResolver, SharedProcessBypass};
 use crate::socks5::SocksServer;
 use crate::stats::Stats;
 
+/// CQ-W-16: rebuild-budget/renewal helpers extracted to a submodule.
+pub(crate) mod rebuild;
+pub(crate) use rebuild::{
+    cap_phase_timeout, jittered_rebuild_delay, next_renewal_at, rebuild_remaining,
+    REBUILD_BUDGET, REBUILD_FIRST_DELAY, REBUILD_MAX_DELAY, REBUILD_MIN_ATTEMPT_REMAINING,
+    REBUILD_SLEEP_SLICE,
+};
+
 pub trait TunnelStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> TunnelStream for T {}
 pub type AnyStream = Box<dyn TunnelStream>;
@@ -876,66 +884,11 @@ pub struct Engine {
     quota_anchor: Mutex<Option<(i64, i64)>>,
 }
 
-/// How long the engine keeps trying to replace a closed upstream session
-/// before it reports the failure to the user. The edge needs a moment to
-/// release the previous connection, and a redial that starts too early is
-/// answered with an immediate TLS EOF, so retries are spread over this
-/// window instead of being burned in one burst.
-const REBUILD_BUDGET: Duration = Duration::from_secs(60);
-
 /// REL-W-09: overall ceiling for one connect attempt. Generous vs the
 /// per-phase caps (slow-but-working machines), but bounded well under
 /// the UI's 120 s client abort so a dead resolver/edge names its phase
 /// instead of hanging past the user's own timeout.
 const CONNECT_BUDGET: Duration = Duration::from_secs(100);
-
-/// Grace period before the first replacement dial. The edge (or a local
-/// resolver proxy) drops connections that arrive while the closed session is
-/// still being torn down.
-const REBUILD_FIRST_DELAY: Duration = Duration::from_millis(1200);
-
-/// Upper bound for the exponential retry backoff.
-const REBUILD_MAX_DELAY: Duration = Duration::from_secs(8);
-
-/// REL-W-15: rebuild sleeps are waited in slices so a disconnect (generation
-/// bump) or the budget deadline is noticed within this interval instead of
-/// after an up-to-8 s uninterruptible sleep.
-const REBUILD_SLEEP_SLICE: Duration = Duration::from_millis(250);
-
-/// REL-W-15: do not start a dial (or keep dialling) with less than this much
-/// rebuild budget left — a pass refresh / TLS dial capped to a few ms cannot
-/// succeed and only prolongs the `Connecting` state.
-const REBUILD_MIN_ATTEMPT_REMAINING: Duration = Duration::from_millis(500);
-
-/// REL-W-15: ±20% jitter on a rebuild backoff delay so many clients retrying
-/// a sick edge do not do so in lockstep. Deterministic for a given seed
-/// (splitmix64 over attempt + wall-clock nanos), which keeps it testable.
-fn jittered_rebuild_delay(base: Duration, seed: u64) -> Duration {
-    let mut x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^= x >> 31;
-    // Map into [80%, 120%] of the base (in whole milliseconds).
-    let base_ms = base.as_millis() as u64;
-    if base_ms == 0 {
-        return Duration::ZERO;
-    }
-    let permille = 800 + (x % 401) as u128; // 800..=1200
-    let ms = (base_ms as u128 * permille) / 1000;
-    Duration::from_millis(ms as u64)
-}
-
-/// REL-W-15: cap one attempt phase (pass refresh, edge dial) to whatever
-/// rebuild budget remains, so a single attempt cannot overrun the budget by
-/// its full phase timeout (previously up to ~35 s past 60 s).
-fn cap_phase_timeout(cap: Duration, remaining: Duration) -> Duration {
-    cap.min(remaining)
-}
-
-/// REL-W-15: how much rebuild budget is left (zero once the deadline passed).
-fn rebuild_remaining(deadline: std::time::Instant) -> Duration {
-    deadline.saturating_duration_since(std::time::Instant::now())
-}
 
 /// REL-W-17: drop the previous session's verified exit identity whenever a
 /// session dies or a replacement publishes — until the new exit probe
@@ -3922,18 +3875,6 @@ pub async fn pin_control_plane_hosts() -> HostPins {
         );
     }
     HostPins(pins)
-}
-
-/// When the next pass renewal should fire. Normally two minutes before the
-/// current pass expires (Go's `proxyPassRenewLead`); always at least 30 s out
-/// so a short-dated pass or retry after a failure can never spin the loop.
-fn next_renewal_at(
-    expires: chrono::DateTime<chrono::Utc>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> chrono::DateTime<chrono::Utc> {
-    let lead = expires - chrono::Duration::seconds(120);
-    let floor = now + chrono::Duration::seconds(30);
-    lead.max(floor)
 }
 
 /// Whether a saved allowance estimate still belongs to the current
