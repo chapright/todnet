@@ -1605,15 +1605,21 @@ function buildSettingsView() {
   // system setting is actually on. Strict mode's outcome is OEM-dependent
   // (fail-closed vs fallback, resolver hostname resolution through the VPN
   // DNS); this documents it in-app instead of special-casing port 853.
+  // SEC-A-10/CQ-A-14 follow-up: the bridge attaches at onPageFinished,
+  // which can be AFTER this view is built — read the mode lazily in
+  // update() (cheap JNI) instead of snapshotting 'unknown' at build time.
   let privateDnsMode = 'unknown';
-  try {
-    if (window.TodnetAndroid && window.TodnetAndroid.privateDnsMode) {
-      privateDnsMode = String(window.TodnetAndroid.privateDnsMode() || 'unknown');
-    }
-  } catch { privateDnsMode = 'unknown'; }
+  const readPrivateDnsMode = () => {
+    try {
+      if (window.TodnetAndroid && window.TodnetAndroid.privateDnsMode) {
+        return String(window.TodnetAndroid.privateDnsMode() || 'unknown');
+      }
+    } catch { /* bridge not attached yet; retry next update */ }
+    return 'unknown';
+  };
   const privateDnsSub = el('div', {
     class: 'row-sub',
-    text: privateDnsMode === 'strict' ? t('set.privateDnsStrictSub') : t('set.privateDnsOppSub'),
+    text: t('set.privateDnsOppSub'),
   });
   const privateDnsRow = row(t('set.privateDns'), el('span', {}), privateDnsSub);
   // Bypass controls: desktop uses route pins / owner-PID matching; Android
@@ -1745,7 +1751,11 @@ function buildSettingsView() {
     pkgRow.hidden = !isAndroid;
     chooseAppsBtn.hidden = isAndroid;
     batteryRow.hidden = !isAndroid;
+    privateDnsMode = readPrivateDnsMode();
     privateDnsRow.hidden = !isAndroid || (privateDnsMode !== 'strict' && privateDnsMode !== 'opportunistic');
+    if (!privateDnsRow.hidden) {
+      setText(privateDnsSub, privateDnsMode === 'strict' ? t('set.privateDnsStrictSub') : t('set.privateDnsOppSub'));
+    }
     startup.setAttribute('aria-checked', String(!!cfg.launchAtStartup));
     minimized.setAttribute('aria-checked', String(!!cfg.startMinimized));
 
