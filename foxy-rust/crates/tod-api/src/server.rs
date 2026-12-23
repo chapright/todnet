@@ -2157,8 +2157,12 @@ fn validate_settings_patch(
         let s = v
             .as_str()
             .ok_or_else(|| "transport must be a string".to_string())?;
-        if !matches!(s, "auto" | "h2" | "h3") {
-            return Err(format!("invalid transport: {s}"));
+        // CQ-W-12: h3 is not implemented in this build — reject at
+        // validation (400 invalid-settings) instead of failing at connect.
+        if !matches!(s, "auto" | "h2") {
+            return Err(format!(
+                "invalid transport: {s} (this build implements HTTP/2 only)"
+            ));
         }
     }
     let parse_port = |key: &str| -> Result<Option<u16>, String> {
@@ -3426,6 +3430,23 @@ mod tests {
             .unwrap();
         assert_eq!(fresh.status(), StatusCode::OK);
         remove_api_token_file();
+    }
+
+    #[test]
+    fn settings_patch_rejects_h3_transport() {
+        // CQ-W-12: h3 must fail validation (400 invalid-settings upstream),
+        // not save cleanly and fail minutes later at connect.
+        let current = Settings::default();
+        let patch = |v: &str| {
+            let mut m = serde_json::Map::new();
+            m.insert("transport".into(), serde_json::json!(v));
+            validate_settings_patch(&m, &current)
+        };
+        let err = patch("h3").unwrap_err();
+        assert!(err.contains("HTTP/2 only"), "{err}");
+        assert!(patch("auto").is_ok());
+        assert!(patch("h2").is_ok());
+        assert!(patch("h4").is_err());
     }
 
     #[test]

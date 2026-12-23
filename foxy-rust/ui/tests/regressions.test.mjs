@@ -561,6 +561,12 @@ test('service GlobalRef is cloned out from under the lock before JNI calls (CQ-A
   assert.doesNotMatch(lib, /let guard = SERVICE\.lock\(\)\.unwrap_or_else\(\|e\| e\.into_inner\(\)\);\s*\n\s*let service = guard\.as_ref\(\)\?;/);
 });
 
+test('transport picker no longer offers unimplementable HTTP/3 (CQ-W-12)', () => {
+  const app = source('js/app.js');
+  assert.doesNotMatch(app, /\['h3', 'HTTP\/3'\]/);
+  assert.match(app, /no HTTP\/3 option — this build is HTTP\/2-only/);
+});
+
 test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {
   const { endpoints } = await import('../js/api.js');
   // A coded error message must be replaced by its localised text; the

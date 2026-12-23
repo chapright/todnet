@@ -1558,7 +1558,8 @@ function buildSettingsView() {
     renderProcList();
   };
 
-  const transportSeg = seg([['auto', t('transport.auto')], ['h2', 'HTTP/2'], ['h3', 'HTTP/3']], 'auto', t('set.transport'), (v) => save({ transport: v }));
+  // CQ-W-12: no HTTP/3 option — this build is HTTP/2-only (auto == h2).
+  const transportSeg = seg([['auto', t('transport.auto')], ['h2', 'HTTP/2']], 'auto', t('set.transport'), (v) => save({ transport: v }));
   const socksIn = el('input', { class: 'input input-sm num', type: 'number', min: '1', max: '65535' });
   const httpIn = el('input', { class: 'input input-sm num', type: 'number', min: '1', max: '65535' });
   const commitPorts = () => {

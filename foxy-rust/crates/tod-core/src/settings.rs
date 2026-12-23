@@ -15,7 +15,7 @@ pub struct Settings {
     pub country_code: String,
     #[serde(rename = "cityCode")]
     pub city_code: String,
-    pub transport: String, // "auto" | "h2" | "h3"
+    pub transport: String, // "auto" | "h2" (CQ-W-12: h3 rejected; legacy stored h3 heals to auto)
     #[serde(rename = "verifyExit")]
     pub verify_exit: bool,
     #[serde(rename = "socksPort")]
@@ -301,9 +301,12 @@ impl Store {
         if next.language.is_empty() {
             next.language = "en".into();
         }
+        // CQ-W-12: "h3" used to validate here but could never connect
+        // (this build is HTTP/2-only) — reject it at save time with the
+        // engine's own explanation instead of a delayed connect failure.
         anyhow::ensure!(
-            ["auto", "h2", "h3"].contains(&next.transport.as_str()),
-            "transport must be auto, h2 or h3"
+            ["auto", "h2"].contains(&next.transport.as_str()),
+            "transport must be auto or h2 (this build implements HTTP/2 only; HTTP/3 is not available)"
         );
         // A direct fallback would bypass the kill switch as soon as the
         // upstream session drops. Persist a coherent configuration instead of
@@ -354,7 +357,16 @@ fn clean_host(value: String) -> String {
 
 fn pick_transport(t: &str) -> String {
     match t {
-        "h2" | "h3" | "auto" => t.to_string(),
+        "h2" | "auto" => t.to_string(),
+        // CQ-W-12: stored-config migration — a legacy "h3" can never
+        // connect in this build; heal it to "auto" (HTTP/2) and say so.
+        "h3" => {
+            crate::log::warn_at(
+                crate::log::Layer::Application,
+                "stored transport=h3 is not supported by this build; falling back to auto (HTTP/2)",
+            );
+            "auto".to_string()
+        }
         _ => "auto".to_string(),
     }
 }
@@ -393,6 +405,24 @@ mod tests {
         let store = Store::with_path(path);
         assert!(store.get().save_logs_to_file);
         assert!(store.load_error().is_none());
+    }
+
+    #[test]
+    fn transport_h3_is_rejected_on_save_and_healed_on_load() {
+        // CQ-W-12: h3 can never connect in this build — save must refuse
+        // it, and a legacy stored h3 heals to auto on load.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = Store::with_path(path.clone());
+        let bad = Settings {
+            transport: "h3".into(),
+            ..Settings::default()
+        };
+        assert!(store.save(bad).is_err(), "h3 must not validate");
+        std::fs::write(&path, r#"{"transport":"h3"}"#).unwrap();
+        let healed = Store::with_path(path);
+        assert_eq!(healed.get().transport, "auto");
+        assert!(healed.load_error().is_none());
     }
 
     #[test]
