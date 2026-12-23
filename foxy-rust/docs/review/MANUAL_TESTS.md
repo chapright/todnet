@@ -570,3 +570,20 @@ build-release.ps1 now prints Artifact sizes for all three on every run.
 
 1. Through the system proxy / Android proxy mode, load an HTTP (port 80) page vs HTTPS page: same-host sequential requests should reuse one tunnel (log: requests_served > 1 per flow; second requests must not pay a fresh CONNECT).
 2. Verify correctness: chunked + Content-Length + close-delimited responses all render intact; mismatched-host sequential requests redial cleanly.
+
+## Device session 2026-12-23 - moto g84 5G, Android 15 (SDK 35)
+
+Build: current code (1.3.17) release APK installed via adb; debuggable side-build used briefly for app.log (reverted + release reinstall after).
+
+VERIFIED ON DEVICE:
+- Cold start ~390-660 ms to first frame; app renders, no crash (logcat clean).
+- SEC-A-08 FLAG_SECURE: screencap is 99.9% black (2,585,693/2,592,000 px) - PASS.
+- PLT-A-11: font_scale 1.0->1.3->1.0 and rotation 0/1 - PID unchanged (no Activity recreate) - PASS.
+- PLT-A-13: system Private DNS = opportunistic/free.shecan.ir read via adb; bridge returns opportunistic (hint row logic fixed to read lazily after SEC-A-10 bridge attach; visual row check blocked by FLAG_SECURE for screencap).
+- Tile toggle connect/disconnect works; TUN up validated (tun0 198.18.0.1, DNS 198.18.0.2, ::/0 sinkhole present).
+- Splash drawable links (aapt2) but visual check is blocked by FLAG_SECURE screencap-black - needs human eyes at launch.
+
+EGRESS FINDING (not a code regression):
+- Through-tunnel CONNECT to many destinations fails with Fastly edge 502 'connection_timeout; next-hop=<ip>' (Google/example IPs), on AR/NL/ES edges AND on stock 1.3.16 baseline build. Proxy-mode CONNECT by hostname works (example.com 200/0.41s, google 204/0.38s); Cloudflare IP works (301/0.34s). DNS-by-name from shell stalls ~5.8s (netd opportunistic Private-DNS DoT to shecan + relay upstream timeouts); relay itself answers (first-query log) and DoH warm succeeds at connect.
+- Conclusion: Fastly MASQUE egress to those destinations times out from this network/account right now; client CONNECT/H2/DNS machinery is healthy. User-reported 'nothing loads after connecting' reproduces as edge egress timeouts, identical on baseline.
+- Settings were restored to auto/TUN after testing (location pinning during diagnosis reverted).
