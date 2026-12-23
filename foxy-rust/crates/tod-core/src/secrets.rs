@@ -244,6 +244,19 @@ fn unprotect(data: &[u8]) -> (Option<Vec<u8>>, bool) {
     }
 }
 
+/// CQ-W-15: copy a DPAPI output blob without ever forming a slice from a
+/// null pointer or a zero length (both would be UB); empty/null output
+/// yields an empty Vec and callers handle that as their error/empty case.
+#[cfg(target_os = "windows")]
+fn dpapi_output_bytes(pb_data: *mut u8, cb_data: u32) -> Vec<u8> {
+    if pb_data.is_null() || cb_data == 0 {
+        return Vec::new();
+    }
+    // SAFETY: CryptProtectData/CryptUnprotectData returned success with a
+    // non-null buffer of exactly cb_data bytes owned by the caller.
+    unsafe { std::slice::from_raw_parts(pb_data, cb_data as usize).to_vec() }
+}
+
 #[cfg(target_os = "windows")]
 fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
     use windows::core::PCWSTR;
@@ -275,7 +288,7 @@ fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
             &mut output,
         )
         .map_err(|e| anyhow::anyhow!("DPAPI protect failed: {e}"))?;
-        let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        let bytes = dpapi_output_bytes(output.pbData, output.cbData);
         LocalFree(Some(HLOCAL(output.pbData.cast())));
         Ok(bytes)
     }
@@ -325,9 +338,10 @@ fn unprotect(data: &[u8]) -> (Option<Vec<u8>>, bool) {
         } else {
             with_entropy
         };
-        let Some(bytes) = result.ok().map(|_| {
-            std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec()
-        }) else {
+        let Some(bytes) = result
+            .ok()
+            .map(|_| dpapi_output_bytes(output.pbData, output.cbData))
+        else {
             return (None, false);
         };
         LocalFree(Some(HLOCAL(output.pbData.cast())));
@@ -416,6 +430,25 @@ mod tests {
         let (_plain, legacy) = unprotect(&migrated);
         assert!(!legacy, "migrated blob must carry entropy");
         remove(&key);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn empty_plaintext_round_trip_never_forms_bad_slice() {
+        // CQ-W-15: zero-length plaintext must either round-trip or error
+        // cleanly — never UB via a null/zero-length slice. (DPAPI blobs
+        // carry a header, so success with an empty decode is expected;
+        // an API refusal is equally acceptable.)
+        match protect(b"") {
+            Ok(blob) => {
+                let (plain, legacy) = unprotect(&blob);
+                assert_eq!(plain, Some(Vec::new()));
+                assert!(!legacy);
+            }
+            Err(_) => {}
+        }
+        assert!(dpapi_output_bytes(std::ptr::null_mut(), 0).is_empty());
+        assert!(dpapi_output_bytes(std::ptr::null_mut(), 16).is_empty());
     }
 
     #[test]

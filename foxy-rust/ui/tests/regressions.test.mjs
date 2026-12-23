@@ -567,6 +567,16 @@ test('transport picker no longer offers unimplementable HTTP/3 (CQ-W-12)', () =>
   assert.match(app, /no HTTP\/3 option — this build is HTTP\/2-only/);
 });
 
+test('DPAPI output slices are null/zero guarded (CQ-W-15)', () => {
+  const secrets = readFileSync(
+    resolve(uiRoot, '../crates/tod-core/src/secrets.rs'),
+    'utf8',
+  );
+  assert.match(secrets, /fn dpapi_output_bytes/);
+  assert.match(secrets, /pb_data\.is_null\(\) \|\| cb_data == 0/);
+  assert.match(secrets, /dpapi_output_bytes\(output\.pbData, output\.cbData\)/);
+});
+
 test('coded API errors are localised by err.code.* keys (UX-W-02)', async () => {
   const { endpoints } = await import('../js/api.js');
   // A coded error message must be replaced by its localised text; the

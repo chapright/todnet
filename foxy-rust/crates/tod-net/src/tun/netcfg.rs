@@ -172,6 +172,10 @@ fn delete_ip_forward(
     let do_delete = |table: *mut MIB_IPFORWARD_TABLE2| -> Result<(), String> {
         unsafe {
             let count = (*table).NumEntries as usize;
+            // SAFETY (CQ-W-15): GetIpForwardTable2 succeeded and table is
+            // non-null (checked by caller); NumEntries is the OS-reported
+            // row count of its own Table array. Rows are copied out by
+            // value before FreeMibTable.
             let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
             for row in rows {
                 if row.InterfaceIndex == if_index
@@ -1319,6 +1323,8 @@ fn remove_ipv6_sinkhole_native(if_index: u32) -> Result<(), String> {
     let mut result = Ok(());
     unsafe {
         let count = (*table).NumEntries as usize;
+        // SAFETY (CQ-W-15): same invariant as the IPv4 table walk above —
+        // success + non-null checked, OS-reported count, copied before free.
         let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
         for row in rows {
             if row.InterfaceIndex == if_index

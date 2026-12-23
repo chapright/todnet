@@ -781,6 +781,9 @@ pub fn webview2_available() -> bool {
             continue;
         }
         let alloc = (len.min(data.len() as u32) as usize) / 2;
+        // SAFETY (CQ-W-15): `data` is a fixed 128-byte stack array;
+        // RegQueryValueExW wrote at most `len` bytes into it and len is
+        // clamped to the array size above, so alloc u16s stay in bounds.
         let version = String::from_utf16_lossy(unsafe {
             std::slice::from_raw_parts(data.as_ptr() as *const u16, alloc)
         });
@@ -1189,6 +1192,8 @@ pub fn supports_rounded_corners() -> bool {
         return false;
     }
     let alloc = (len.min(data.len() as u32) as usize) / 2;
+    // SAFETY (CQ-W-15): fixed 32-byte stack array; len clamped to its size
+    // above before the u16 slice is formed.
     let text = String::from_utf16_lossy(unsafe {
         std::slice::from_raw_parts(data.as_ptr() as *const u16, alloc)
     });
