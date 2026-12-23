@@ -1,4 +1,4 @@
-# Todnet - Android APK exporter.
+﻿# Todnet - Android APK exporter.
 # Requires: JDK 17+ on PATH, ANDROID_HOME set (SDK with platform + NDK),
 #           rustup target aarch64-linux-android installed, and a release
 #           keystore. The old debug-key fallback has been removed: a debug
@@ -213,7 +213,11 @@ $ClassFiles = Get-ChildItem $ClassesDir -Recurse -Filter *.class | ForEach-Objec
 if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 if (-not (Test-Path (Join-Path $DexDir "classes.dex"))) { throw "d8 produced no classes.dex" }
 
-Write-Host "Adding native lib (uncompressed STORED)..." -ForegroundColor Cyan
+# RES-A-08: keep libtodnet_android.so STORED (uncompressed) for the sideload
+# APK. AndroidManifest sets extractNativeLibs="false" so the dynamic loader
+# mmaps the 16 KB-aligned .so straight from the APK without extracting a copy
+# to /data on install; trading ~2x download size for faster install/cold load.
+Write-Host "Adding native lib (uncompressed STORED for direct mmap)..." -ForegroundColor Cyan
 if (-not (Get-Command jar -ErrorAction SilentlyContinue)) { throw "jar not found on PATH. Install JDK 17+." }
 & jar uf0 $Unsigned -C $Stage "lib/$Abi/libtodnet_android.so"
 if ($LASTEXITCODE -ne 0) { throw "jar failed to store native lib" }
@@ -273,4 +277,7 @@ if ($LASTEXITCODE -ne 0) { throw "zipalign verification failed" }
 Remove-Item $Aligned -Force
 Remove-Item $Unsigned -Force
 Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue
+$ApkBytes = (Get-Item $Apk).Length
+$SoBytes = (Get-Item $SoSrc).Length
+Write-Host ("Artifact sizes: APK {0:N0} B ({1:N2} MiB), .so (STORED) {2:N0} B ({3:N2} MiB)" -f $ApkBytes, ($ApkBytes / 1MB), $SoBytes, ($SoBytes / 1MB)) -ForegroundColor Gray
 Write-Host "Wrote $Apk" -ForegroundColor Green

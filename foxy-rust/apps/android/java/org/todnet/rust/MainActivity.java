@@ -202,8 +202,10 @@ public class MainActivity extends Activity {
         ws.setAllowFileAccessFromFileURLs(false);
         ws.setAllowUniversalAccessFromFileURLs(false);
         ws.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        ws.setSupportZoom(false);
-        ws.setBuiltInZoomControls(false);
+        // UX-A-04: allow pinch-to-zoom (no on-screen +/- overlay buttons) so
+        // low-vision users can enlarge text and the captcha image.
+        ws.setSupportZoom(true);
+        ws.setBuiltInZoomControls(true);
         ws.setDisplayZoomControls(false);
         // UX-A-14: default OVER_SCROLL_IF_CONTENT_SCROLLS — the end-of-list
         // glow is the platform "that's the end" signal; NEVER removed it.
@@ -377,6 +379,15 @@ public class MainActivity extends Activity {
             });
             decor.requestApplyInsets();
         }
+    }
+
+    /** UX-W-17: re-sync system bars and WebView backdrop when the OS toggles
+     *  dark/light mode (uiMode is absorbed via configChanges). */
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        int night = newConfig.uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+        applySystemBarAppearance(night != android.content.res.Configuration.UI_MODE_NIGHT_YES);
     }
 
     private void applySystemBarAppearance(boolean light) {

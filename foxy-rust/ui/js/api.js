@@ -84,7 +84,8 @@ export const endpoints = {
   settings: (patch) => api('/api/settings', { method: 'POST', body: JSON.stringify(patch), timeoutMs: 10000 }),
   processes: () => api('/api/processes', { timeoutMs: 15000 }),
   locations: async (force) => {
-    const r = await req('/api/locations' + (force ? '?refresh=1' : ''), { timeoutMs: 20000 }, false);
+    // UX-W-05: align client timeout with the server's 45 s fetch cap.
+    const r = await req('/api/locations' + (force ? '?refresh=1' : ''), { timeoutMs: 46000 }, false);
     const rev = Number(r.headers.get('x-locations-revision'));
     return { data: r.data, revision: Number.isSafeInteger(rev) ? rev : null };
   },

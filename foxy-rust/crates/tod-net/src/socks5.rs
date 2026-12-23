@@ -19,6 +19,10 @@ pub struct SocksServer {
     closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// RES-A-06 / RES-W-09: hard cap on concurrent client tasks per loopback
+/// SOCKS5 listener so a runaway local client cannot grow memory unboundedly.
+const MAX_CONCURRENT_CLIENTS: usize = 512;
+
 impl SocksServer {
     pub async fn bind(addr: &str, dialer: Arc<Dialer>, stats: Arc<Stats>) -> std::io::Result<Self> {
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -70,6 +74,15 @@ impl SocksServer {
                 let stats = stats.clone();
                 let mut clients = clients.lock().await;
                 while clients.try_join_next().is_some() {}
+                if clients.len() >= MAX_CONCURRENT_CLIENTS {
+                    tod_core::log::throttled_at(
+                        tod_core::log::Layer::Transport,
+                        "socks5:max-clients",
+                        format!("socks5: client cap reached ({MAX_CONCURRENT_CLIENTS}), dropping connection"),
+                    );
+                    drop(socket);
+                    continue;
+                }
                 clients.spawn(async move {
                     let _ = handle_client(socket, dialer, stats).await;
                 });

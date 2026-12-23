@@ -51,6 +51,10 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [UninstallDelete]
 Type: files; Name: "{app}\autostart-seeded.txt"
+; PLT-W-01: clean up the staged Wintun DLL on uninstall (user profile/data
+; under %APPDATA%\Todnet is preserved across reinstalls).
+Type: files; Name: "{commonappdata}\Todnet\wintun.dll"
+Type: dirifempty; Name: "{commonappdata}\Todnet"
 
 [Code]
 // PLT-W-03: when the autostart task is ticked, drop a marker the app
@@ -114,6 +118,32 @@ begin
   end
   else
     Result := False;
+end;
+
+// PLT-W-01: ask any running instance to disconnect and quit gracefully
+// before uninstall removes the binary so system proxy, NRPT, and suppressed
+// routes are restored instead of stranded. Also clear the per-user Run key
+// unconditionally (it may have been written by the app rather than this setup).
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
+  WaitedMs: Integer;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    if FileExists(ExpandConstant('{app}\{#MyAppExeName}')) then
+    begin
+      Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--quit', '', SW_HIDE,
+           ewWaitUntilTerminated, ResultCode);
+      WaitedMs := 0;
+      while SingleInstanceHeld and (WaitedMs < 12000) do
+      begin
+        Sleep(250);
+        WaitedMs := WaitedMs + 250;
+      end;
+    end;
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Todnet');
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

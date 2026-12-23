@@ -33,6 +33,10 @@ pub struct HttpProxyServer {
     closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// RES-A-06 / RES-W-09: hard cap on concurrent client tasks per loopback
+/// HTTP proxy listener so a runaway local client cannot grow memory unboundedly.
+const MAX_CONCURRENT_CLIENTS: usize = 512;
+
 impl HttpProxyServer {
     pub async fn bind(addr: &str, dialer: Arc<Dialer>, stats: Arc<Stats>) -> std::io::Result<Self> {
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -84,6 +88,15 @@ impl HttpProxyServer {
                 let stats = stats.clone();
                 let mut clients = clients.lock().await;
                 while clients.try_join_next().is_some() {}
+                if clients.len() >= MAX_CONCURRENT_CLIENTS {
+                    tod_core::log::throttled_at(
+                        tod_core::log::Layer::Transport,
+                        "httpproxy:max-clients",
+                        format!("http proxy: client cap reached ({MAX_CONCURRENT_CLIENTS}), dropping connection"),
+                    );
+                    drop(socket);
+                    continue;
+                }
                 clients.spawn(async move {
                     let _ = handle_client(socket, dialer, stats).await;
                 });

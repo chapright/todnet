@@ -141,10 +141,15 @@ impl AsyncRead for AndroidDevice {
         // Read straight into the caller's buffer on readable readiness: no
         // reader thread, channel, or per-packet heap copy (the TUN fd is
         // datagram-like, so one read returns exactly one packet).
+        //
+        // CRITICAL: Tokio's AsyncFd uses edge-triggered epoll (EPOLLET).
+        // Clearing readiness on `Ok(n)` leaves any additional already-queued
+        // packets stranded in the kernel until another unrelated packet
+        // arrives — stalling DNS, TCP handshakes, and TLS ClientHellos by
+        // seconds or hanging them outright. Only clear readiness on WouldBlock.
         loop {
             match reader.poll_read_ready(cx) {
                 Poll::Ready(Ok(mut guard)) => {
-                    guard.clear_ready();
                     let mut file_ref = &reader.get_ref().0;
                     let filled = out.initialize_unfilled();
                     match file_ref.read(filled) {
@@ -153,8 +158,14 @@ impl AsyncRead for AndroidDevice {
                             return Poll::Ready(Ok(()));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                        Err(e) => return Poll::Ready(Err(e)),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            guard.clear_ready();
+                            continue;
+                        }
+                        Err(e) => {
+                            guard.clear_ready();
+                            return Poll::Ready(Err(e));
+                        }
                     }
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -409,6 +420,10 @@ pub async fn start(
     Ok(handle)
 }
 
+/// RES-A-06: hard cap on concurrent TUN flow tasks so a runaway local app
+/// cannot exhaust memory with unbounded spawned streams.
+const MAX_CONCURRENT_FLOWS: usize = 512;
+
 #[allow(clippy::too_many_arguments)]
 async fn forward_loop_android(
     mut stack: ipstack::IpStack,
@@ -460,6 +475,15 @@ async fn forward_loop_android(
                 while children.try_join_next().is_some() {}
                 match res {
                     Ok(ipstack::IpStackStream::Tcp(tcp)) => {
+                        if children.len() >= MAX_CONCURRENT_FLOWS {
+                            tod_core::log::throttled_at(
+                                tod_core::log::Layer::Transport,
+                                "tun(android):max-flows",
+                                format!("tun(android): flow cap reached ({MAX_CONCURRENT_FLOWS}), dropping TCP flow"),
+                            );
+                            drop(tcp);
+                            continue;
+                        }
                         let dialer = dialer.clone();
                         let stats = stats.clone();
                         let dns = dns.clone();
@@ -470,6 +494,15 @@ async fn forward_loop_android(
                         });
                     }
                     Ok(ipstack::IpStackStream::Udp(udp)) => {
+                        if children.len() >= MAX_CONCURRENT_FLOWS {
+                            tod_core::log::throttled_at(
+                                tod_core::log::Layer::Transport,
+                                "tun(android):max-flows",
+                                format!("tun(android): flow cap reached ({MAX_CONCURRENT_FLOWS}), dropping UDP flow"),
+                            );
+                            drop(udp);
+                            continue;
+                        }
                         let dns = dns.clone();
                         let raw = raw.clone();
                         children.spawn(async move {
@@ -557,6 +590,18 @@ async fn handle_tcp_android(
         std::net::IpAddr::V6(v6) => format!("[{v6}]:{}", dest.port()),
     };
 
+    // Fast path: if this IP came from our own DoH relay, CONNECT by hostname
+    // immediately with zero peek/sniff delay (Fastly MASQUE egress often
+    // times out on IP-literal CONNECTs while answering hostnames in ~100 ms).
+    let dns_authority = dns
+        .hostname_for(dest.ip())
+        .map(|host| format!("{host}:{}", dest.port()));
+
+    // SNI/Host sniffing happens inside dial_tunnel_sniff_retry as fallback when
+    // no DNS reverse-map hit exists; consumed bytes accumulate in first_chunk.
+    let mut tcp = tcp;
+    let mut first_chunk: Vec<u8> = Vec::new();
+
     // REL-A-08: domain bypass — destination IP pinned from the configured
     // bypass domains at TUN start; direct over a protected socket.
     let domain_bypass = !dialer.is_blocked() && bypass_ips.contains(&dest.ip());
@@ -590,11 +635,30 @@ async fn handle_tcp_android(
             .await
         }
         None => {
-            tokio::time::timeout(
-                Duration::from_secs(40),
-                dialer.dial_tunnel_flow(authority.clone(), flow_id),
-            )
-            .await
+            if let Some(host_auth) = dns_authority {
+                tod_core::log::debug_at(
+                    tod_core::log::Layer::Transport,
+                    format!("flow={flow_id} tun: CONNECT by dns-hostname {host_auth} (dest {authority})"),
+                );
+                tokio::time::timeout(
+                    Duration::from_secs(40),
+                    dialer.dial_tunnel_flow(host_auth, flow_id),
+                )
+                .await
+            } else {
+                tokio::time::timeout(
+                    Duration::from_secs(40),
+                    super::dial_tunnel_sniff_retry(
+                        &dialer,
+                        flow_id,
+                        &authority,
+                        dest.port(),
+                        &mut tcp,
+                        &mut first_chunk,
+                    ),
+                )
+                .await
+            }
         }
     };
     let upstream = match dial_result {
@@ -621,16 +685,25 @@ async fn handle_tcp_android(
     };
 
     let _connection = stats.connection();
-    let _ = splice_android(tcp, upstream, stats.clone()).await;
+    let _ = splice_android(tcp, upstream, stats.clone(), first_chunk).await;
 }
 
 async fn splice_android(
     client: ipstack::IpStackTcpStream,
     upstream: crate::engine::AnyStream,
     stats: Arc<Stats>,
+    first_chunk: Vec<u8>,
 ) -> (u64, u64) {
     let (mut client_read, mut client_write) = tokio::io::split(client);
     let (mut up_read, mut up_write) = tokio::io::split(upstream);
+    // Replay the sniffed first chunk before the splice copies take over.
+    if !first_chunk.is_empty() {
+        use tokio::io::AsyncWriteExt as _;
+        if up_write.write_all(&first_chunk).await.is_err() {
+            return (0, 0);
+        }
+        stats.add_up(first_chunk.len().min(i64::MAX as usize) as i64);
+    }
     let up_stats = stats.clone();
     let up = async {
         crate::stats::copy_counted(

@@ -306,12 +306,20 @@ impl Drop for ExchangeGuard<'_> {
 }
 
 type DnsCache = HashMap<Vec<u8>, (Vec<u8>, Instant)>;
+type IpHostMap = HashMap<std::net::Ipv4Addr, (String, Instant)>;
+
+const MAX_IP_HOST_ENTRIES: usize = 2048;
 
 /// Relays DNS queries from the tunnel to a DoH resolver, through the tunnel.
 pub struct DnsRelay {
     dialer: Arc<Dialer>,
     endpoints: Vec<DohEndpoint>,
     cache: Mutex<DnsCache>,
+    /// Fastly MASQUE egress often times out on IP-literal CONNECTs while
+    /// accepting hostname CONNECTs in ~100 ms. Recording A-record answers
+    /// here lets TUN TCP handlers CONNECT by hostname immediately with zero
+    /// sniff/peek delay.
+    ip_hosts: Mutex<IpHostMap>,
     in_flight: Mutex<HashMap<Vec<u8>, SharedExchange>>,
     next_exchange: AtomicU64,
     request_limit: Arc<Semaphore>,
@@ -382,6 +390,7 @@ impl DnsRelay {
             dialer,
             endpoints,
             cache: Mutex::new(HashMap::new()),
+            ip_hosts: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
             next_exchange: AtomicU64::new(1),
             request_limit: Arc::new(Semaphore::new(DNS_MAX_IN_FLIGHT)),
@@ -699,6 +708,7 @@ impl DnsRelay {
             match self.post(*idx, query, budget, *probe).await {
                 Ok(resp) => {
                     self.mark_up(*idx);
+                    self.record_ip_hosts(query, &resp);
                     if is_cacheable_dns_response(&resp) {
                         if let Some(key) = semantic_key(query) {
                             self.cache_put(&key, &resp);
@@ -1080,6 +1090,49 @@ impl DnsRelay {
         }
         cache.insert(key.to_vec(), (resp.to_vec(), expires));
     }
+
+    fn record_ip_hosts(&self, query: &[u8], resp: &[u8]) {
+        let Some(host) = question_hostname(query) else {
+            return;
+        };
+        let addrs = extract_ipv4_answers(resp);
+        if addrs.is_empty() {
+            return;
+        }
+        let ttl = min_ttl(resp)
+            .unwrap_or(60)
+            .clamp(30, DNS_CACHE_MAX_TTL.as_secs() as u32);
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(ttl as u64);
+        let mut map = self.ip_hosts.lock();
+        if map.len() + addrs.len() > MAX_IP_HOST_ENTRIES {
+            map.retain(|_, (_, exp)| *exp > now);
+            if map.len() + addrs.len() > MAX_IP_HOST_ENTRIES {
+                map.clear();
+            }
+        }
+        for ip in addrs {
+            map.insert(ip, (host.clone(), expires));
+        }
+    }
+
+    /// Returns the most recently resolved DNS hostname for `ip`, if still
+    /// fresh. Used so TUN TCP flows can send `CONNECT <host>:<port>` instead
+    /// of raw IP literals (which time out at Fastly's MASQUE egress).
+    pub fn hostname_for(&self, ip: std::net::IpAddr) -> Option<String> {
+        let std::net::IpAddr::V4(v4) = ip else {
+            return None;
+        };
+        let mut map = self.ip_hosts.lock();
+        match map.get(&v4) {
+            Some((host, exp)) if *exp > Instant::now() => Some(host.clone()),
+            Some(_) => {
+                map.remove(&v4);
+                None
+            }
+            None => None,
+        }
+    }
 }
 
 /// Answers queries arriving on the tunnel's resolver address.
@@ -1373,6 +1426,74 @@ fn min_ttl(resp: &[u8]) -> Option<u32> {
         min = Some(min.map_or(ttl, |m: u32| m.min(ttl)));
     }
     min
+}
+
+/// Extracts the lowercased question hostname from a DNS query/response packet.
+fn question_hostname(msg: &[u8]) -> Option<String> {
+    if msg.len() < 13 || u16::from_be_bytes([msg[4], msg[5]]) == 0 {
+        return None;
+    }
+    let mut i = 12;
+    let mut labels = Vec::new();
+    while i < msg.len() {
+        let len = msg[i] as usize;
+        if len == 0 {
+            if labels.is_empty() {
+                return None;
+            }
+            return Some(labels.join("."));
+        }
+        if len & 0xc0 != 0 || i + 1 + len > msg.len() {
+            return None;
+        }
+        let label = std::str::from_utf8(&msg[i + 1..i + 1 + len]).ok()?;
+        labels.push(label.to_ascii_lowercase());
+        i += 1 + len;
+    }
+    None
+}
+
+/// Extracts all IPv4 `A` record addresses from the answer section.
+fn extract_ipv4_answers(resp: &[u8]) -> Vec<std::net::Ipv4Addr> {
+    if resp.len() < 12 {
+        return Vec::new();
+    }
+    let qd = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let an = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    let mut i = 12;
+    for _ in 0..qd {
+        let Some(next) = skip_name(resp, i) else {
+            return Vec::new();
+        };
+        i = next + 4;
+    }
+    let mut out = Vec::new();
+    for _ in 0..an {
+        let Some(next) = skip_name(resp, i) else {
+            break;
+        };
+        i = next;
+        if i + 10 > resp.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([resp[i], resp[i + 1]]);
+        let rclass = u16::from_be_bytes([resp[i + 2], resp[i + 3]]);
+        let rdlen = u16::from_be_bytes([resp[i + 8], resp[i + 9]]) as usize;
+        i += 10;
+        if i + rdlen > resp.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            out.push(std::net::Ipv4Addr::new(
+                resp[i],
+                resp[i + 1],
+                resp[i + 2],
+                resp[i + 3],
+            ));
+        }
+        i += rdlen;
+    }
+    out
 }
 
 /// The offset just past a (possibly compressed) name.

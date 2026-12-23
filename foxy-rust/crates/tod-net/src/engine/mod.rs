@@ -2280,9 +2280,21 @@ impl Engine {
                         st.exit_error = None;
                         st.verifying = false;
                     });
+                    // SEC-W-08: keep the verified exit IP out of default-level
+                    // logs; emit the full IP only when verbose logging is on.
+                    let logged_ip = if tod_core::log::is_verbose() {
+                        ip.as_str()
+                    } else {
+                        "<redacted>"
+                    };
                     tod_core::log::info_at(
                         tod_core::log::Layer::Network,
-                        format!("exit verified through the tunnel: {ip}"),
+                        match ms {
+                            Some(ms) => format!(
+                                "exit verified through the tunnel: {logged_ip} (exit_check_ms={ms})"
+                            ),
+                            None => format!("exit verified through the tunnel: {logged_ip}"),
+                        },
                     );
                 }
                 Err(e) => {

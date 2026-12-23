@@ -62,11 +62,32 @@ async fn main() -> anyhow::Result<()> {
     let connect_tun = args
         .iter()
         .any(|a| a == "--connect-tun" || a == "-connect-tun");
+    // PLT-W-02: warn if UAC authenticated a different Windows account than
+    // the one that initiated elevation (settings/accounts/HKCU are per-user).
+    let expected_user = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--expected-user="))
+        .map(str::to_string);
     // An elevated restart passes this: the old process is still releasing
     // the single-instance lock when the new one starts.
     let wait_prev = args
         .iter()
         .any(|a| a == "--wait-instance" || a == "-wait-instance");
+
+    if let Some(expected) = expected_user.as_deref() {
+        let current = std::env::var("USERNAME").unwrap_or_default();
+        if !expected.is_empty() && !current.is_empty() && !expected.eq_ignore_ascii_case(&current) {
+            let msg = format!(
+                "Todnet was elevated as '{current}' instead of '{expected}'.\n\n\
+                 Settings, accounts, and autostart are stored per Windows user, so this elevated \
+                 window uses a separate profile. Close it and use Proxy mode or elevate as '{expected}'."
+            );
+            #[cfg(windows)]
+            win32::message_box(&msg, "Todnet — Different account");
+            #[cfg(not(windows))]
+            eprintln!("{msg}");
+        }
+    }
 
     if headless {
         return run_headless(verbose).await;
@@ -133,21 +154,22 @@ async fn main() -> anyhow::Result<()> {
         ),
     );
 
-    // A previous process may have been killed while TUN owned the default
-    // route, leaving the system-wide IPv6 block behind. Clear it before
-    // anything else, alongside the proxy recovery.
-    #[cfg(windows)]
-    tod_net::tun::netcfg::recover_block_rules();
-
-    // Proxy crash recovery before anything else.
-    if SystemProxy::recover() {
-        tod_core::log::info_at(
-            tod_core::log::Layer::Platform,
-            "restored Windows proxy settings left over from a previous run",
-        );
+    // RES-W-08: run crash recovery off the startup critical path so slow or
+    // AV-scanned `route.exe`/`netsh` subprocesses cannot delay first paint.
+    // Auto-connect waits on `recovery_task` before dialing.
+    let recovery_task = tokio::task::spawn_blocking(|| {
         #[cfg(windows)]
-        win32::broadcast_settings_change();
-    }
+        tod_net::tun::netcfg::recover_block_rules();
+
+        if SystemProxy::recover() {
+            tod_core::log::info_at(
+                tod_core::log::Layer::Platform,
+                "restored Windows proxy settings left over from a previous run",
+            );
+            #[cfg(windows)]
+            win32::broadcast_settings_change();
+        }
+    });
 
     #[cfg(windows)]
     {
@@ -226,10 +248,15 @@ async fn main() -> anyhow::Result<()> {
     if connect_tun && tod_api::server::is_elevated() {
         let st = state.clone();
         tokio::spawn(async move {
+            let _ = recovery_task.await;
             let _ = tod_api::server::connect_default(&st).await;
         });
     } else {
-        tod_api::server::maybe_auto_connect(&state).await;
+        let st = state.clone();
+        tokio::spawn(async move {
+            let _ = recovery_task.await;
+            tod_api::server::maybe_auto_connect(&st).await;
+        });
     }
 
     let url = format!(

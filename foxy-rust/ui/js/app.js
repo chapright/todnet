@@ -510,9 +510,10 @@ window.__todnetHandleBack = () => {
     return true;
   }
   // Any non-home tab goes back to the VPN tab first; only a back press on
-  // the home tab backgrounds the app.
+  // the home tab backgrounds the app. Use navigate() so location.hash stays
+  // in sync with WebView history (UX-A-06).
   if (activeView !== 'vpn') {
-    showView('vpn');
+    navigate('vpn');
     return true;
   }
   return false;
@@ -721,8 +722,8 @@ function openLoginModal({ add = false } = {}) {
 function openCaptchaModal(email, password, image) {
   const safeImg = typeof image === 'string' && image.startsWith('data:image/') ? image : '';
   const imgEl = el('img', { class: 'captcha-img', src: safeImg, alt: t('acct.captchaAlt') });
-  const ansIn = el('input', { class: 'input', type: 'text', autocomplete: 'off', 'aria-label': t('acct.captchaTitle') });
-  const errEl = el('div', { class: 'err-text', hidden: true });
+  const ansIn = el('input', { class: 'input', type: 'text', autocomplete: 'off', enterkeyhint: 'done', 'aria-label': t('acct.captchaTitle') });
+  const errEl = el('div', { class: 'err-text', role: 'alert', hidden: true });
   const goBtn = btn(t('acct.captchaSubmit'), { variant: 'primary', type: 'submit', cls: 'cta is-primary' });
   const form = el('form', { class: 'form-stack' }, [
     el('p', { class: 'row-sub', text: t('acct.captchaHint') }),
@@ -743,6 +744,9 @@ function openCaptchaModal(email, password, image) {
       if (res && res.needsCaptcha) {
         imgEl.src = typeof res.captchaImage === 'string' && res.captchaImage.startsWith('data:image/') ? res.captchaImage : '';
         ansIn.value = '';
+        // UX-A-11: tell the user their previous answer was not accepted.
+        errEl.hidden = false;
+        errEl.textContent = t('err.captchaRetry');
         return;
       }
       if (res && res.needsVerification) { close(); openVerifyModal(email); return; }
@@ -759,8 +763,8 @@ function openCaptchaModal(email, password, image) {
 }
 
 function openVerifyModal(email) {
-  const codeIn = el('input', { class: 'input num', type: 'text', inputmode: 'numeric', maxlength: '6', placeholder: '000000', 'aria-label': t('acct.verifyTitle') });
-  const errEl = el('div', { class: 'err-text', hidden: true });
+  const codeIn = el('input', { class: 'input num', type: 'text', inputmode: 'numeric', autocomplete: 'one-time-code', enterkeyhint: 'done', maxlength: '6', placeholder: '000000', 'aria-label': t('acct.verifyTitle') });
+  const errEl = el('div', { class: 'err-text', role: 'alert', hidden: true });
   const goBtn = btn(t('acct.verifySubmit'), { variant: 'primary', type: 'submit', cls: 'cta is-primary' });
   const form = el('form', { class: 'form-stack' }, [
     el('p', { class: 'row-sub', text: t('acct.verifyHint', { email }) }),
@@ -1164,6 +1168,9 @@ function buildVpnView() {
     } else if (connected && st.exitIp) {
       exitPill.hidden = false;
       exitPill.className = 'exit-pill ltr';
+      // SPD-W-08: exitLatencyMs is a full HTTPS check through the tunnel,
+      // not bare edge RTT — surface a clear tooltip distinguishing it.
+      exitPill.title = st.exitLatencyMs ? t('exit.checkTip') : '';
       const ms = st.exitLatencyMs ? ` · ${st.exitLatencyMs}ms` : '';
       const cc = st.exitCountry ? ` · ${st.exitCountry}` : '';
       // Middle-truncate long IPv6 exits so country/latency/Copy stay visible.
@@ -1172,6 +1179,7 @@ function buildVpnView() {
       setText(exitPill, `${shownIp}${cc}${ms} · ${t('common.copy')}`);
       exitPill.onclick = () => copyText(st.exitIp, t('common.copied'));
     } else {
+      exitPill.title = '';
       exitPill.hidden = true;
     }
 
@@ -1268,6 +1276,10 @@ function buildVpnView() {
           if (state.platform !== 'android') {
             actions.push(btn(t('mode.elevate'), { variant: 'primary', size: 'sm', onClick: () => endpoints.elevate().catch(() => {}) }));
           }
+        } else if (info.code === 'quota' || info.code === 'auth') {
+          // UX-W-07: quota/auth errors belong in Accounts, not Locations.
+          actions.push(btn(t('acct.title'), { variant: 'primary', size: 'sm', onClick: openAccountsModal }));
+          actions.push(btn(t('set.diag'), { variant: 'ghost', size: 'sm', onClick: async () => copyText(await endpoints.diagnostics(), t('set.diagCopied')) }));
         } else {
           actions.push(btn(t('nav.locations'), { size: 'sm', onClick: () => navigate('locations') }));
           actions.push(btn(t('set.diag'), { variant: 'ghost', size: 'sm', onClick: async () => copyText(await endpoints.diagnostics(), t('set.diagCopied')) }));
@@ -1305,6 +1317,9 @@ function buildVpnView() {
       const max = Number(st.quotaMax) || Number(acc.quotaMax) || 0;
       const left = Number.isFinite(Number(st.quotaLeft)) && max > 0 ? Number(st.quotaLeft) : (Number(acc.quotaLeft) || 0);
       setText(quotaVal, max > 0 ? formatBytes(left) : '—');
+      // UX-W-11: flag low quota (<10% remaining) visually before the user hits 0.
+      const lowQuota = max > 0 && left / max < 0.1;
+      quotaVal.style.color = lowQuota ? 'var(--danger)' : '';
       setText(quotaTot, max > 0 ? t('metrics.of', { total: formatBytes(max) }) : '');
 
       const rows = [
@@ -1341,6 +1356,10 @@ function buildLocationsView() {
     if (refreshing) return;
     refreshing = true;
     refreshBtn.disabled = true;
+    // UX-W-05: show loading state instead of rendering an empty list.
+    if (!(state.locations || []).length) {
+      listEl.replaceChildren(el('div', { class: 'empty-row', text: t('state.connecting') }));
+    }
     try {
       const res = await endpoints.locations(force);
       if (res && Array.isArray(res.data)) state.locations = res.data;
@@ -1389,6 +1408,7 @@ function buildLocationsView() {
       listEl.append(el('button', {
         class: `loc-item ${!chosenCc ? 'is-selected' : ''}`,
         type: 'button',
+        'aria-pressed': String(!chosenCc),
         onClick: () => selectLocation({ countryCode: '', cityCode: '' }),
       }, [
         ccBadge('REC'),

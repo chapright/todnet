@@ -1675,6 +1675,17 @@ pub async fn pin_bypass_hosts(hosts: &[String], gateway: Ipv4Addr, if_index: u32
                 ),
             }
         }
+        if !added.is_empty() {
+            // SEC-W-09: bypass host pins stay direct for the whole session and
+            // may cover shared CDN IPs; reconnect to refresh after DNS moves.
+            tod_core::log::warn_at(
+                tod_core::log::Layer::Security,
+                format!(
+                    "tun: pinned {} bypass IPv4 route(s) for this session (shared CDN IPs bypass the tunnel until disconnect)",
+                    added.len()
+                ),
+            );
+        }
         added
     })
     .await
@@ -1753,6 +1764,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "CQ-W-06: queries the live Windows adapter table"]
     fn enumerates_the_adapters() {
         let adapters = list_adapters().expect("adapters");
         assert!(!adapters.is_empty(), "Windows reported no adapters");
@@ -1821,6 +1833,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CQ-W-06: queries the live Windows routing table"]
     fn finds_the_physical_gateway() {
         // A machine with a default route is the normal case; the assertion
         // is only that the lookup does not panic and does not pick the

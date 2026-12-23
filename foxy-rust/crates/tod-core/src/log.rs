@@ -86,9 +86,14 @@ struct State {
     seq: i64,
     verbose: bool,
     sinks: Vec<std::sync::Arc<dyn Fn(LogEntry) + Send + Sync>>,
-    file: Option<std::fs::File>,
+    file: Option<std::io::BufWriter<std::fs::File>>,
     file_path: String,
     file_error: Option<String>,
+    /// RES-W-03: tracked approximate file length so rotation doesn't call
+    /// `metadata()` on every single log record.
+    bytes_written: u64,
+    /// Records written since the last `metadata()` / periodic flush check.
+    records_since_stat: u32,
 }
 
 /// CQ-A-01/CQ-W-03: poison-tolerant lock. A panic while holding the log
@@ -109,6 +114,8 @@ fn state() -> &'static Mutex<State> {
             file: None,
             file_path: String::new(),
             file_error: None,
+            bytes_written: 0,
+            records_since_stat: 0,
         })
     })
 }
@@ -116,6 +123,9 @@ fn state() -> &'static Mutex<State> {
 const RING_SIZE: usize = 2_000;
 const FILE_MAX: u64 = 8 << 20;
 const FILE_SUFFIX: &str = ".old";
+/// RES-W-03: refresh file size via `metadata()` and flush buffered INFO/DEBUG
+/// lines at most once every N records (WARN/ERROR always flush immediately).
+const STAT_INTERVAL: u32 = 64;
 
 static FLOW_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -155,8 +165,11 @@ pub fn enable_file_logging(path: &str) -> std::io::Result<()> {
             return Err(std::io::Error::new(e.kind(), error));
         }
     };
+    let initial_len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mut s = lock_state();
-    s.file = Some(f);
+    s.file = Some(std::io::BufWriter::new(f));
+    s.bytes_written = initial_len;
+    s.records_since_stat = 0;
     s.file_error = rotation_error;
     Ok(())
 }
@@ -164,7 +177,11 @@ pub fn enable_file_logging(path: &str) -> std::io::Result<()> {
 /// Stop persisting new records. The path remains available for diagnostics.
 pub fn disable_file_logging() {
     let mut s = lock_state();
-    s.file = None;
+    if let Some(mut f) = s.file.take() {
+        let _ = f.flush();
+    }
+    s.bytes_written = 0;
+    s.records_since_stat = 0;
     s.file_error = None;
 }
 
@@ -257,6 +274,15 @@ pub fn debug_at(layer: Layer, message: impl Into<String>) {
         return;
     }
     record(layer, Level::DEBUG, message);
+}
+
+/// RES-W-03: lazy debug helper — avoids evaluating `format!(...)` when verbose
+/// logging is disabled (default).
+pub fn debug_at_lazy<S: Into<String>>(layer: Layer, make_message: impl FnOnce() -> S) {
+    if !VERBOSE_FAST.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    record(layer, Level::DEBUG, make_message());
 }
 
 pub fn info_at(layer: Layer, message: impl Into<String>) {
@@ -354,22 +380,43 @@ fn push(level: Level, message: String) {
         s.ring.pop_front();
     }
     let sinks = s.sinks.clone();
-    let should_rotate = s
-        .file
-        .as_ref()
-        .and_then(|file| file.metadata().ok())
-        .map(|meta| meta.len() >= FILE_MAX)
-        .unwrap_or(false);
+    let should_rotate = if s.file.is_some() {
+        s.records_since_stat = s.records_since_stat.saturating_add(1);
+        let check_stat = s.bytes_written >= FILE_MAX || s.records_since_stat >= STAT_INTERVAL;
+        if check_stat {
+            s.records_since_stat = 0;
+            // Flush before stat so buffered INFO/DEBUG bytes are reflected in
+            // the on-disk file length (otherwise metadata() under-reports).
+            if let Some(w) = s.file.as_mut() {
+                let _ = w.flush();
+            }
+            if let Some(len) = s
+                .file
+                .as_ref()
+                .and_then(|w| w.get_ref().metadata().ok())
+                .map(|m| m.len())
+            {
+                s.bytes_written = len;
+            }
+        }
+        s.bytes_written >= FILE_MAX
+    } else {
+        false
+    };
     if should_rotate {
         let path = s.file_path.clone();
-        // Drop the handle before renaming: Windows does not allow renaming an
-        // open log file. Reopen the new generation immediately so persistence
-        // continues without a gap.
-        s.file = None;
+        // Flush and drop the handle before renaming: Windows does not allow
+        // renaming an open log file. Reopen the new generation immediately so
+        // persistence continues without a gap.
+        if let Some(mut f) = s.file.take() {
+            let _ = f.flush();
+        }
         match rotate_file(&path) {
             Ok(()) => match open_log_file(&path) {
                 Ok(file) => {
-                    s.file = Some(file);
+                    s.bytes_written = file.metadata().map(|m| m.len()).unwrap_or(0);
+                    s.records_since_stat = 0;
+                    s.file = Some(std::io::BufWriter::new(file));
                     s.file_error = None;
                 }
                 Err(e) => {
@@ -381,7 +428,11 @@ fn push(level: Level, message: String) {
                 // Rotation can fail while the current file is still usable.
                 // Reopen it and keep recording rather than losing the log.
                 match open_log_file(&path) {
-                    Ok(file) => s.file = Some(file),
+                    Ok(file) => {
+                        s.bytes_written = file.metadata().map(|m| m.len()).unwrap_or(0);
+                        s.records_since_stat = 0;
+                        s.file = Some(std::io::BufWriter::new(file));
+                    }
                     Err(open_error) => {
                         s.file_error = Some(format!(
                             "rotating {}: {e}; reopening failed: {open_error}",
@@ -392,11 +443,16 @@ fn push(level: Level, message: String) {
             }
         }
     }
+    let flush_now = matches!(level, Level::WARN | Level::ERROR) || s.records_since_stat == 0;
     if let Some(f) = &mut s.file {
-        if let Err(e) =
-            writeln!(f, "{} {} {}", entry.time, entry.level, entry.message).and_then(|_| f.flush())
-        {
+        let line_bytes =
+            (entry.time.len() + 1 + 5 + 1 + entry.message.len() + 1) as u64;
+        let write_res = writeln!(f, "{} {} {}", entry.time, entry.level, entry.message)
+            .and_then(|_| if flush_now { f.flush() } else { Ok(()) });
+        if let Err(e) = write_res {
             s.file_error = Some(format!("writing {}: {e}", s.file_path));
+        } else {
+            s.bytes_written = s.bytes_written.saturating_add(line_bytes);
         }
     }
     drop(s);
@@ -522,6 +578,29 @@ mod tests {
             .any(|r| r.entry.message.contains("after poison")));
         // Throttle map is poison-tolerant too.
         throttled_info_at(Layer::Platform, "probe", "after poison throttle".to_string());
+    }
+
+    #[test]
+    fn debug_at_lazy_skips_closure_when_verbose_is_off() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let prev = is_verbose();
+        set_verbose(false);
+        let mut called = false;
+        debug_at_lazy(Layer::Transport, || {
+            called = true;
+            "should not evaluate".to_string()
+        });
+        assert!(!called, "debug_at_lazy must not evaluate closure when verbose is off");
+        set_verbose(true);
+        debug_at_lazy(Layer::Transport, || {
+            called = true;
+            "lazy verbose probe".to_string()
+        });
+        set_verbose(prev);
+        assert!(called);
+        assert!(since(0)
+            .iter()
+            .any(|r| r.entry.message.contains("lazy verbose probe")));
     }
 
     #[test]

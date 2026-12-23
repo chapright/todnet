@@ -255,5 +255,14 @@ jobs:
         run: |
           $apk = Get-ChildItem ./dist/Todnet-*-android-*.apk | Select-Object -First 1
           $hash = (Get-FileHash $apk.FullName -Algorithm SHA256).Hash.ToLower()
-          "$hash  $($apk.Name)" | Out-File -Append -Encoding utf8 ./dist/SHA256SUMS.txt
-          gh release upload "${{ github.ref_name }}" $apk.FullName ./dist/SHA256SUMS.txt --clobber
+          # CQ-A-10: download the release's existing SHA256SUMS.txt first so
+          # --clobber merges the Android entry instead of dropping Windows hashes.
+          $sums = "./dist/SHA256SUMS.txt"
+          Remove-Item $sums -ErrorAction SilentlyContinue
+          gh release download "${{ github.ref_name }}" -p SHA256SUMS.txt -D ./dist --clobber 2>$null
+          if (Test-Path $sums) {
+            $kept = Get-Content $sums | Where-Object { $_ -notmatch [regex]::Escape($apk.Name) }
+            $kept | Set-Content -Encoding utf8 $sums
+          }
+          "$hash  $($apk.Name)" | Out-File -Append -Encoding utf8 $sums
+          gh release upload "${{ github.ref_name }}" $apk.FullName $sums --clobber

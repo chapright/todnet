@@ -90,6 +90,10 @@ Windows (app-private files on Android); a legacy plaintext token in
 - **Windows TUN** requires administrator rights. The Wintun adapter and
   userspace TCP/IP relay are implemented; proxy mode remains the default for
   non-elevated use.
+- **TUN single-flow throughput ceiling**: the bundled userspace TCP/IP stack
+  (`ipstack`) advertises a `u16` receive window with no TCP window scaling, so
+  a single TUN flow is capped at roughly 64 KiB per RTT (parallel flows each
+  get their own window; proxy mode does not have this ceiling).
 - **Android TUN** (`VpnService`): system-wide tunnel is wired via `TodnetVpnService` (IPv4 `0.0.0.0/0` + IPv6 sinkhole `::/0` + DoH DNS `198.18.0.2`), with a foreground service notification. Proxy mode (`127.0.0.1:1080` SOCKS5 / `127.0.0.1:8080` HTTP) remains available as an option.
 - **Android UI**: `MainActivity` embeds the same `ui/` bundle in an in-app `WebView` and talks to the in-process Rust control server over loopback (no external browser hop).
 

@@ -567,6 +567,29 @@ pub async fn focus_existing_instance() -> bool {
     valid
 }
 
+/// SEC-W-04: return true only when `exe` lives under an admin-ACL
+/// installation directory (`%ProgramFiles%` or `%ProgramFiles(x86)%`),
+/// preventing a same-user implant in a writable folder (e.g. Downloads)
+/// from obtaining UAC elevation under Todnet's prompt.
+pub fn is_trusted_elevation_path(
+    exe: &std::path::Path,
+    program_files: Option<&std::path::Path>,
+    program_files_x86: Option<&std::path::Path>,
+) -> bool {
+    let norm = |p: &std::path::Path| p.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    let exe_norm = norm(exe);
+    for base in [program_files, program_files_x86].into_iter().flatten() {
+        let mut base_norm = norm(base);
+        if !base_norm.ends_with('\\') {
+            base_norm.push('\\');
+        }
+        if base_norm.len() > 1 && exe_norm.starts_with(&base_norm) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Start another copy of the app through the UAC prompt. Mirrors Go's
 /// `RelaunchElevated`: the caller is expected to exit afterwards.
 pub fn relaunch_elevated(args: &str) -> Result<(), String> {
@@ -576,12 +599,35 @@ pub fn relaunch_elevated(args: &str) -> Result<(), String> {
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let exe = std::env::current_exe().map_err(|e| format!("locating the executable: {e}"))?;
+    let pf = std::env::var_os("ProgramFiles").map(std::path::PathBuf::from);
+    let pf86 = std::env::var_os("ProgramFiles(x86)").map(std::path::PathBuf::from);
+    if !is_trusted_elevation_path(&exe, pf.as_deref(), pf86.as_deref()) {
+        tod_core::log::warn_at(
+            tod_core::log::Layer::Security,
+            format!(
+                "refusing UAC elevation from writable location: {}",
+                exe.display()
+            ),
+        );
+        return Err(
+            "For security, TUN elevation is only allowed when Todnet is installed in Program Files. Run the installer, or use Proxy mode."
+                .to_string(),
+        );
+    }
+    // PLT-W-02: pass the launching user's name so the elevated copy can warn
+    // if UAC authenticated a different admin account (separate profile/HKCU).
+    let expected_user = std::env::var("USERNAME").unwrap_or_default();
+    let full_args = if !expected_user.is_empty() && !args.contains("--expected-user=") {
+        format!("{args} --expected-user={expected_user}")
+    } else {
+        args.to_string()
+    };
     let exe_w: Vec<u16> = exe
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let args_w: Vec<u16> = std::ffi::OsStr::new(args)
+    let args_w: Vec<u16> = std::ffi::OsStr::new(&full_args)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
@@ -1657,7 +1703,9 @@ pub fn run_window(
             .spawn(move || {
                 let mut last: Option<(tod_core::ConnState, bool)> = None;
                 loop {
-                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    // RES-W-05: 2 s interval cuts perpetual tray-resident
+                    // wakeups 4x vs 500 ms while keeping tray icon lag minimal.
+                    std::thread::sleep(std::time::Duration::from_millis(2000));
                     if QUIT_READY.load(Ordering::SeqCst) {
                         return;
                     }
@@ -2084,5 +2132,31 @@ mod tests {
         assert!(!parse_build_number("19045\0"));
         assert!(!parse_build_number(""));
         assert!(!parse_build_number("not-a-number\0"));
+    }
+
+    #[test]
+    fn trusted_elevation_path_requires_program_files() {
+        let pf = std::path::Path::new(r"C:\Program Files");
+        let pf86 = std::path::Path::new(r"C:\Program Files (x86)");
+        assert!(super::is_trusted_elevation_path(
+            std::path::Path::new(r"C:\Program Files\Todnet\Todnet.exe"),
+            Some(pf),
+            Some(pf86),
+        ));
+        assert!(super::is_trusted_elevation_path(
+            std::path::Path::new(r"c:/program files (x86)/todnet/Todnet.exe"),
+            Some(pf),
+            Some(pf86),
+        ));
+        assert!(!super::is_trusted_elevation_path(
+            std::path::Path::new(r"C:\Users\alice\Downloads\Todnet.exe"),
+            Some(pf),
+            Some(pf86),
+        ));
+        assert!(!super::is_trusted_elevation_path(
+            std::path::Path::new(r"C:\Program Files Evil\Todnet.exe"),
+            Some(pf),
+            Some(pf86),
+        ));
     }
 }

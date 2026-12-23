@@ -1396,6 +1396,11 @@ impl Drop for PinGuard {
     }
 }
 
+/// RES-A-06 / RES-W-09: hard cap on concurrent TUN flow tasks so a runaway
+/// local app cannot exhaust memory with unbounded spawned streams.
+#[cfg(target_os = "windows")]
+const MAX_CONCURRENT_FLOWS: usize = 512;
+
 /// Accepts the flows the stack terminates and hands each one to its own task.
 #[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)] // explicit shutdown / drain / closing flags
@@ -1485,6 +1490,15 @@ async fn forward_loop(
                 while children.try_join_next().is_some() {}
                 match res {
                     Ok(ipstack::IpStackStream::Tcp(tcp)) => {
+                        if children.len() >= MAX_CONCURRENT_FLOWS {
+                            tod_core::log::throttled_at(
+                                tod_core::log::Layer::Transport,
+                                "tun:max-flows",
+                                format!("tun: flow cap reached ({MAX_CONCURRENT_FLOWS}), dropping TCP flow"),
+                            );
+                            drop(tcp);
+                            continue;
+                        }
                         let dialer = dialer.clone();
                         let stats = stats.clone();
                         let dns = dns.clone();
@@ -1494,6 +1508,15 @@ async fn forward_loop(
                         });
                     }
                     Ok(ipstack::IpStackStream::Udp(udp)) => {
+                        if children.len() >= MAX_CONCURRENT_FLOWS {
+                            tod_core::log::throttled_at(
+                                tod_core::log::Layer::Transport,
+                                "tun:max-flows",
+                                format!("tun: flow cap reached ({MAX_CONCURRENT_FLOWS}), dropping UDP flow"),
+                            );
+                            drop(udp);
+                            continue;
+                        }
                         let dns = dns.clone();
                         let raw = raw.clone();
                         children.spawn(async move { handle_udp(udp, dns, raw).await; });
@@ -1540,7 +1563,7 @@ async fn forward_loop(
 /// Carries one TCP connection from the adapter into the tunnel.
 #[cfg(target_os = "windows")]
 async fn handle_tcp(
-    tcp: ipstack::IpStackTcpStream,
+    mut tcp: ipstack::IpStackTcpStream,
     dialer: Arc<Dialer>,
     stats: Arc<Stats>,
     dns: Arc<dns::DnsRelay>,
@@ -1609,6 +1632,10 @@ async fn handle_tcp(
         None
     };
     let mut pin_guard = None;
+    // The sniff-retry dialer sniffs SNI/Host concurrently with the IP
+    // CONNECT and accumulates the first chunk for replay (see
+    // dial_tunnel_sniff_retry). It is also replayed on bypass dials.
+    let mut first_chunk: Vec<u8> = Vec::new();
     let dial_result = match bypass_exe.as_deref() {
         Some(exe) => match ip_v4(dest.ip()).and_then(|ip| pins.acquire(ip).map(|g| (g, ip))) {
             Some((guard, _)) => {
@@ -1627,24 +1654,64 @@ async fn handle_tcp(
                          off the tunnel; using the tunnel"
                     ),
                 );
-                tokio::time::timeout(
-                    Duration::from_secs(40),
-                    dialer.dial_tunnel_flow(authority.clone(), flow_id),
-                )
-                .await
+                if let Some(host) = dns.hostname_for(dest.ip()) {
+                    let host_auth = format!("{host}:{}", dest.port());
+                    tod_core::log::debug_at(
+                        tod_core::log::Layer::Transport,
+                        format!("flow={flow_id} tun: CONNECT by dns-hostname {host_auth} (dest {authority})"),
+                    );
+                    tokio::time::timeout(
+                        Duration::from_secs(40),
+                        dialer.dial_tunnel_flow(host_auth, flow_id),
+                    )
+                    .await
+                } else {
+                    tokio::time::timeout(
+                        Duration::from_secs(40),
+                        dial_tunnel_sniff_retry(
+                            &dialer,
+                            flow_id,
+                            &authority,
+                            dest.port(),
+                            &mut tcp,
+                            &mut first_chunk,
+                        ),
+                    )
+                    .await
+                }
             }
         },
         None => {
-            tokio::time::timeout(
-                Duration::from_secs(40),
-                dialer.dial_tunnel_flow(authority.clone(), flow_id),
-            )
-            .await
+            if let Some(host) = dns.hostname_for(dest.ip()) {
+                let host_auth = format!("{host}:{}", dest.port());
+                tod_core::log::debug_at(
+                    tod_core::log::Layer::Transport,
+                    format!("flow={flow_id} tun: CONNECT by dns-hostname {host_auth} (dest {authority})"),
+                );
+                tokio::time::timeout(
+                    Duration::from_secs(40),
+                    dialer.dial_tunnel_flow(host_auth, flow_id),
+                )
+                .await
+            } else {
+                tokio::time::timeout(
+                    Duration::from_secs(40),
+                    dial_tunnel_sniff_retry(
+                        &dialer,
+                        flow_id,
+                        &authority,
+                        dest.port(),
+                        &mut tcp,
+                        &mut first_chunk,
+                    ),
+                )
+                .await
+            }
         }
     };
     // Held until the splice below finishes, then dropped (unpins).
     let _pin_guard = pin_guard;
-    let upstream = match dial_result {
+    let mut upstream = match dial_result {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             if e.contains("Prohibited") {
@@ -1679,6 +1746,20 @@ async fn handle_tcp(
             return;
         }
     };
+
+    // Replay the sniffed first chunk (ClientHello / request head) that the
+    // tunnel CONNECT consumed as authority, then splice the rest.
+    if !first_chunk.is_empty() {
+        use tokio::io::AsyncWriteExt as _;
+        let mut w = crate::stats::CountingWriter::new(
+            &mut upstream,
+            &stats,
+            crate::stats::ByteDirection::Up,
+        );
+        if w.write_all(&first_chunk).await.is_err() {
+            return;
+        }
+    }
 
     // RAII guard: cancelling the flow task mid-splice must not leave the
     // active-connection counter permanently elevated.
@@ -1825,6 +1906,285 @@ fn authority_of(addr: std::net::SocketAddr) -> String {
     match addr.ip() {
         std::net::IpAddr::V4(ip) => format!("{ip}:{}", addr.port()),
         std::net::IpAddr::V6(ip) => format!("[{ip}]:{}", addr.port()),
+    }
+}
+
+/// Read (consume) one chunk from the client stream within `budget`. The
+/// caller MUST replay returned bytes into the upstream before splicing.
+#[cfg(any(target_os = "windows", target_os = "android"))]
+async fn read_chunk_within(
+    stream: &mut ipstack::IpStackTcpStream,
+    budget: std::time::Duration,
+) -> Vec<u8> {
+    use tokio::io::AsyncReadExt as _;
+    let mut buf = vec![0u8; 4096];
+    match tokio::time::timeout(budget, stream.read(&mut buf)).await {
+        Ok(Ok(n)) => {
+            buf.truncate(n);
+            buf
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn authority_is_ip(authority: &str) -> bool {
+    let host = authority
+        .trim_start_matches('[')
+        .split(']')
+        .next()
+        .unwrap_or(authority);
+    let host = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+    host.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Sniff the client's first bytes (TLS SNI / HTTP Host) by slice-polling
+/// the stream, then dial the tunnel by hostname when one was found,
+/// falling back to the IP authority; on an edge `connection_timeout`
+/// failure, accumulate more bytes and retry the CONNECT by hostname once.
+///
+/// Why this exists (device-verified 2026-12-23, moto g84): Fastly's
+/// MASQUE egress accepts hostname CONNECTs in ~100 ms but IP-literal
+/// CONNECTs to many destinations stall until the edge's 10 s
+/// `connection_timeout` (same destination/session: name 200/115 ms vs
+/// IP 502/10170 ms; Cloudflare/GitHub IPs answer by IP too). ipstack
+/// delivers the first client segment 1–3 s after accept on Android, so
+/// the peek polls in 100 ms slices (stopping as soon as SNI/Host parses,
+/// or when the first flight is complete, or at the 4 s budget for
+/// server-first protocols). `first_chunk` accumulates every consumed
+/// byte for replay after a successful dial.
+#[cfg(any(target_os = "windows", target_os = "android"))]
+async fn dial_tunnel_sniff_retry(
+    dialer: &crate::engine::Dialer,
+    flow_id: u64,
+    ip_authority: &str,
+    port: u16,
+    tcp: &mut ipstack::IpStackTcpStream,
+    first_chunk: &mut Vec<u8>,
+) -> Result<crate::engine::AnyStream, String> {
+    let is_ip = authority_is_ip(ip_authority);
+    if is_ip {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let mut saw_data = false;
+        while sniff_hostname(first_chunk).is_none()
+            && std::time::Instant::now() < deadline
+        {
+            let chunk =
+                read_chunk_within(tcp, std::time::Duration::from_millis(100)).await;
+            if chunk.is_empty() {
+                if saw_data {
+                    break; // first flight complete, no SNI/Host in it
+                }
+                continue;
+            }
+            saw_data = true;
+            first_chunk.extend_from_slice(&chunk);
+        }
+    }
+    let authority = match sniff_hostname(first_chunk) {
+        Some(host) => {
+            tod_core::log::debug_at(
+                tod_core::log::Layer::Transport,
+                format!("flow={flow_id} tun: CONNECT by hostname {host} (dest {ip_authority})"),
+            );
+            format!("{host}:{port}")
+        }
+        None => ip_authority.to_string(),
+    };
+    let dialed_ip = authority == ip_authority;
+    match dialer.dial_tunnel_flow(authority, flow_id).await {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            if !dialed_ip || !e.contains("connection_timeout") {
+                return Err(e);
+            }
+            // IP dial timed out at the edge; the client's first bytes have
+            // had the whole dial to arrive — accumulate until SNI/Host
+            // parses (bounded), then retry by hostname once.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while sniff_hostname(first_chunk).is_none()
+                && std::time::Instant::now() < deadline
+            {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let chunk = read_chunk_within(tcp, remaining.min(std::time::Duration::from_millis(100))).await;
+                if chunk.is_empty() {
+                    continue;
+                }
+                first_chunk.extend_from_slice(&chunk);
+            }
+            match sniff_hostname(first_chunk) {
+                Some(host) => {
+                    tod_core::log::debug_at(
+                        tod_core::log::Layer::Transport,
+                        format!(
+                            "flow={flow_id} tun: CONNECT by hostname {host} after IP-authority timeout (dest {ip_authority})"
+                        ),
+                    );
+                    dialer
+                        .dial_tunnel_flow(format!("{host}:{port}"), flow_id)
+                        .await
+                }
+                None => Err(e),
+            }
+        }
+    }
+}
+
+/// Recover a hostname for the CONNECT authority from the first client
+/// bytes: TLS ClientHello SNI, else the HTTP Host header.
+#[cfg(any(target_os = "windows", target_os = "android"))]
+fn sniff_hostname(bytes: &[u8]) -> Option<String> {
+    tls_sni(bytes).or_else(|| http_host(bytes)).filter(|h| valid_hostname(h))
+}
+
+#[cfg(any(target_os = "windows", target_os = "android"))]
+fn valid_hostname(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+        && s.parse::<std::net::IpAddr>().is_err()
+}
+
+/// Minimal bounds-checked TLS ClientHello SNI extraction. Any structural
+/// anomaly yields None (caller falls back to the IP authority).
+#[cfg(any(target_os = "windows", target_os = "android"))]
+fn tls_sni(bytes: &[u8]) -> Option<String> {
+    fn u16be(b: &[u8], at: usize) -> Option<usize> {
+        Some(u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?]) as usize)
+    }
+    // Record header: type(1)=22 handshake, version(2), length(2).
+    if bytes.first() != Some(&22) {
+        return None;
+    }
+    let mut p = 5usize;
+    if bytes.get(p) != Some(&1) {
+        return None; // not a ClientHello
+    }
+    p += 1; // handshake type
+    p += 3; // handshake length
+    p += 2 + 32; // client version + random
+    let sid_len = *bytes.get(p)? as usize;
+    p += 1 + sid_len;
+    let suites_len = u16be(bytes, p)?;
+    p += 2 + suites_len;
+    let comp_len = *bytes.get(p)? as usize;
+    p += 1 + comp_len;
+    let ext_total = u16be(bytes, p)?;
+    p += 2;
+    let ext_end = p.checked_add(ext_total)?.min(bytes.len());
+    while p + 4 <= ext_end {
+        let etype = u16be(bytes, p)?;
+        let elen = u16be(bytes, p + 2)?;
+        p += 4;
+        let body_end = p.checked_add(elen)?.min(ext_end);
+        if etype == 0 {
+            // server_name list: u16 len, then entries type(1)+len(2)+name.
+            let mut q = p;
+            let _list_len = u16be(bytes, q)?;
+            q += 2;
+            let name_type = *bytes.get(q)?;
+            let name_len = u16be(bytes, q + 1)?;
+            q += 3;
+            if name_type != 0 {
+                return None;
+            }
+            let name = bytes.get(q..q.checked_add(name_len)?)?;
+            return String::from_utf8(name.to_vec()).ok();
+        }
+        p = body_end;
+    }
+    None
+}
+
+/// HTTP Host header extraction from a request head buffered in one chunk.
+#[cfg(any(target_os = "windows", target_os = "android"))]
+fn http_host(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lines = text.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_ascii_whitespace();
+    let method = parts.next()?;
+    let version = parts.nth(1)?;
+    if !method.bytes().all(|b| b.is_ascii_uppercase()) || !version.starts_with("HTTP/1.") {
+        return None;
+    }
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("host") {
+                let v = value.trim();
+                // Strip a trailing :port (bracketed IPv6 hosts are left to
+                // the IP-authority fallback — valid_hostname rejects them).
+                let host = match v.rsplit_once(':') {
+                    Some((h, port))
+                        if port.bytes().all(|b| b.is_ascii_digit()) && !port.is_empty() =>
+                    {
+                        h
+                    }
+                    _ => v,
+                };
+                return Some(host.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(test, any(target_os = "windows", target_os = "android")))]
+mod sniff_tests {
+    use super::{http_host, tls_sni, valid_hostname};
+
+    fn client_hello(sni: &str) -> Vec<u8> {
+        // Minimal ClientHello: record + handshake + versions/random,
+        // empty session id, one cipher suite, null compression, one SNI ext.
+        let mut ext = Vec::new();
+        let mut list = Vec::new();
+        list.push(0); // name type host_name
+        list.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        list.extend_from_slice(sni.as_bytes());
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        entry.extend_from_slice(&list);
+        ext.extend_from_slice(&0u16.to_be_bytes());
+        ext.extend_from_slice(&(entry.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&entry);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // client version
+        body.extend_from_slice(&[0u8; 32]); // random
+        body.push(0); // session id len
+        body.extend_from_slice(&2u16.to_be_bytes()); // suites len
+        body.extend_from_slice(&[0x13, 0x01]); // one suite
+        body.push(1); // compression len
+        body.push(0); // null compression
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+
+        let mut hs = vec![1u8];
+        hs.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        hs.extend_from_slice(&body);
+        let mut rec = vec![22u8, 0x03, 0x01];
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
+    #[test]
+    fn sni_and_host_extraction() {
+        assert_eq!(tls_sni(&client_hello("www.example.com")).as_deref(), Some("www.example.com"));
+        assert_eq!(tls_sni(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), None);
+        assert_eq!(tls_sni(&client_hello("x")[..12]), None);
+        assert_eq!(
+            http_host(b"GET /a HTTP/1.1\r\nHost: example.com:8080\r\n\r\n").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(http_host(b"GET /a HTTP/1.1\r\nX-A: 1\r\n\r\n"), None);
+        assert!(valid_hostname("a-b.example.com"));
+        assert!(!valid_hostname("93.184.215.14"));
+        assert!(!valid_hostname("bad host"));
+        assert!(!valid_hostname(""));
     }
 }
 

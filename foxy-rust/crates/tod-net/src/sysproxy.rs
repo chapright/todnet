@@ -25,6 +25,9 @@ pub struct SystemProxy {
 struct SystemProxyInner {
     snapshot: Option<ProxySnapshot>,
     applied: bool,
+    /// PLT-W-05: the exact `ProxyServer` value Todnet wrote, so restore()
+    /// skips overwriting a mid-session external/GPO change.
+    applied_server: Option<String>,
 }
 
 impl SystemProxy {
@@ -33,6 +36,7 @@ impl SystemProxy {
             inner: Mutex::new(SystemProxyInner {
                 snapshot: None,
                 applied: false,
+                applied_server: None,
             }),
         }
     }
@@ -157,6 +161,7 @@ impl SystemProxy {
         match write_proxy(host, port, &proxy_override) {
             Ok(()) => {
                 inner.applied = true;
+                inner.applied_server = Some(format!("{host}:{port}"));
                 tod_core::log::info_at(
                     tod_core::log::Layer::Platform,
                     format!("system proxy applied at {host}:{port}"),
@@ -193,6 +198,23 @@ impl SystemProxy {
             return;
         }
         let snap = inner.snapshot.clone();
+        // PLT-W-05: if a third party (user, GPO, another app) changed
+        // ProxyServer while Todnet was connected, do not overwrite their
+        // newer setting on disconnect.
+        if let Some(expected) = inner.applied_server.as_deref() {
+            if let Some(current) = read_current_proxy_server() {
+                if current != expected {
+                    tod_core::log::warn_at(
+                        tod_core::log::Layer::Platform,
+                        "system ProxyServer changed externally during session; keeping the newer value instead of restoring snapshot",
+                    );
+                    inner.applied = false;
+                    inner.applied_server = None;
+                    let _ = std::fs::remove_file(tod_core::appdir::path("proxy-restore.json"));
+                    return;
+                }
+            }
+        }
         let restored = snap.as_ref().is_some_and(restore_snapshot);
         if !restored {
             tod_core::log::error_at(
@@ -202,6 +224,7 @@ impl SystemProxy {
             return;
         }
         inner.applied = false;
+        inner.applied_server = None;
         let path = tod_core::appdir::path("proxy-restore.json");
         if let Err(e) = std::fs::remove_file(&path) {
             if e.kind() != std::io::ErrorKind::NotFound {
@@ -222,6 +245,11 @@ impl Default for SystemProxy {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_current_proxy_server() -> Option<String> {
+    None
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -257,6 +285,17 @@ fn build_proxy_override(bypass_domains: &[String]) -> String {
         }
     }
     parts.join(";")
+}
+
+#[cfg(target_os = "windows")]
+fn read_current_proxy_server() -> Option<String> {
+    let key = open_key(false).ok()?;
+    let mut found = None;
+    let _ = with_key(&key, |k| {
+        found = get_str(k, "ProxyServer");
+        Ok(())
+    });
+    found
 }
 
 #[cfg(target_os = "windows")]

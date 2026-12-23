@@ -120,6 +120,9 @@ const ROW_SIZE: usize = 24;
 /// the flow being attributed may be younger than the cached table.
 const TABLE_FRESH: Duration = Duration::from_millis(300);
 const TABLE_RETRY_AFTER: Duration = Duration::from_millis(50);
+/// RES-W-07: reuse PID -> (creation stamp, exe) across flows for this long
+/// before re-running OpenProcess + GetProcessTimes.
+const PID_STAMP_TTL: Duration = Duration::from_secs(5);
 
 #[cfg(target_os = "windows")]
 #[link(name = "iphlpapi")]
@@ -216,11 +219,11 @@ fn snapshot_owner_pids() -> HashMap<TupleKey, u32> {
     HashMap::new()
 }
 
-/// (PID, process creation stamp) -> exe path, plus the attribution table.
+/// PID -> (process creation stamp, exe path, fetched_at), plus the table.
 #[derive(Default)]
 pub struct ProcessResolver {
     table: Mutex<Option<(Instant, HashMap<TupleKey, u32>)>>,
-    exe_cache: Mutex<HashMap<(u32, u64), String>>,
+    exe_cache: Mutex<HashMap<u32, (u64, String, Instant)>>,
 }
 
 impl ProcessResolver {
@@ -276,24 +279,37 @@ impl ProcessResolver {
     }
 
     fn exe_for_pid(&self, pid: u32) -> Option<String> {
-        // Check the cache before the image-name syscall: the creation stamp
-        // (cheap-ish) keys the cache, and only a miss pays for
-        // QueryFullProcessImageNameW.
-        let created = process_created_stamp(pid)?;
-        {
+        // RES-W-07: serve hot PID lookups directly within PID_STAMP_TTL so
+        // every flow does not pay OpenProcess + GetProcessTimes before checking
+        // the cache. On TTL expiry, re-verify the creation stamp to catch PID
+        // reuse before querying the full image name.
+        let now = Instant::now();
+        let prev = {
             let cache = self.exe_cache.lock();
-            if let Some(cached) = cache.get(&(pid, created)) {
-                return Some(cached.clone());
+            if let Some((created, path, fetched_at)) = cache.get(&pid) {
+                if now.duration_since(*fetched_at) < PID_STAMP_TTL {
+                    return Some(path.clone());
+                }
+                Some((*created, path.clone()))
+            } else {
+                None
+            }
+        };
+        let created = process_created_stamp(pid)?;
+        if let Some((prev_created, path)) = prev {
+            if prev_created == created {
+                let mut cache = self.exe_cache.lock();
+                cache.insert(pid, (created, path.clone(), now));
+                return Some(path);
             }
         }
         let path = process_image_path(pid)?;
         let mut cache = self.exe_cache.lock();
-        cache.insert((pid, created), path.clone());
         // Bound growth: a long session must not accumulate every dead PID.
         if cache.len() > 4096 {
             cache.clear();
-            cache.insert((pid, created), path.clone());
         }
+        cache.insert(pid, (created, path.clone(), now));
         Some(path)
     }
 }

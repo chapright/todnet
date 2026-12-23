@@ -236,6 +236,15 @@ public class TodnetVpnService extends VpnService {
 
     /** Establishes a fresh tunnel fd and returns it detached (-1 on failure). */
     public synchronized int establishTunnel() {
+        // PLT-A-03: warn loudly when Android lockdown ("Block connections
+        // without VPN") is enabled. Unprotected control-plane sockets (FxA /
+        // Guardian / DNS lookups) may be blocked by the OS while lockdown is
+        // active; the edge socket itself is explicitly protected.
+        if (Build.VERSION.SDK_INT >= 29 && isLockdownEnabled()) {
+            android.util.Log.w("TodnetVpn",
+                    "Android VPN lockdown mode is enabled; unprotected control-plane "
+                            + "fetches may be blocked until a protected connector is wired");
+        }
         if (tunnel != null) {
             try {
                 tunnel.close();
@@ -600,6 +609,14 @@ public class TodnetVpnService extends VpnService {
                 networkCallback = new android.net.ConnectivityManager.NetworkCallback() {
                     @Override
                     public void onAvailable(android.net.Network network) {
+                        // Never set a VPN network (including our own tun0!) as
+                        // our underlying network — that creates a self-loop in
+                        // ConnectivityService (underlying=[self]) and stalls DNS/egress.
+                        android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                        if (caps != null && caps.hasTransport(
+                                android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                            return;
+                        }
                         underlyingNetwork = network;
                         // Capabilities have not been delivered for this
                         // network yet: hold (budget pause), don't claim up.
@@ -654,20 +671,28 @@ public class TodnetVpnService extends VpnService {
                         }
                     }
                 };
-                cm.registerDefaultNetworkCallback(networkCallback);
+                // Track only physical (non-VPN) internet networks so our own
+                // tun0 is never delivered as an underlying network.
+                android.net.NetworkRequest physicalReq = new android.net.NetworkRequest.Builder()
+                        .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                        .build();
+                cm.registerNetworkCallback(physicalReq, networkCallback);
                 // Seed from the current default network: registration alone
                 // fires nothing while offline (flag would boot "available"
                 // over a dead network), and caps may lag onAvailable.
                 android.net.Network active = cm.getActiveNetwork();
                 if (active != null) {
-                    underlyingNetwork = active;
-                    updateUnderlyingNetworks();
                     android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
-                    networkValidated = caps != null
-                            && caps.hasCapability(
+                    if (caps != null && !caps.hasTransport(
+                            android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                        underlyingNetwork = active;
+                        updateUnderlyingNetworks();
+                        networkValidated = caps.hasCapability(
                                     android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                            && caps.hasCapability(
+                                && caps.hasCapability(
                                     android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                    }
                 }
                 pushAvailability();
             }
@@ -694,6 +719,17 @@ public class TodnetVpnService extends VpnService {
     private void updateUnderlyingNetworks() {
         try {
             android.net.Network n = underlyingNetwork;
+            if (n != null) {
+                android.net.ConnectivityManager cm =
+                        (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+                    if (caps != null && caps.hasTransport(
+                            android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                        n = null;
+                    }
+                }
+            }
             // null = "system default underlying network", not "none"
             // (platform semantics) — safe while no network is tracked.
             setUnderlyingNetworks(n == null ? null : new android.net.Network[]{n});

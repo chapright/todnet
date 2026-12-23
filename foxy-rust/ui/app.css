@@ -61,9 +61,9 @@
     --text: #111827;
     --text-2: #4b5563;
     --text-3: #4f5664;
-    --accent: #d9480f;
-    --accent-hover: #ea580c;
-    --accent-soft: rgba(217, 72, 15, .1);
+    --accent: #b83c0c;
+    --accent-hover: #9a320a;
+    --accent-soft: rgba(184, 60, 12, .1);
     --ok: #15803d;
     --ok-soft: rgba(21, 128, 61, .1);
     --warn: #b45309;
@@ -96,9 +96,9 @@
   --text: #111827;
   --text-2: #4b5563;
   --text-3: #4f5664;
-  --accent: #d9480f;
-  --accent-hover: #ea580c;
-  --accent-soft: rgba(217, 72, 15, .1);
+  --accent: #b83c0c;
+  --accent-hover: #9a320a;
+  --accent-soft: rgba(184, 60, 12, .1);
   --ok: #15803d;
   --ok-soft: rgba(21, 128, 61, .1);
   --warn: #b45309;
@@ -1260,12 +1260,20 @@ body.is-android .input {
   font-size: 16px;
 }
 /* Touch targets on Android regardless of viewport width (tablets and
-   landscape phones exceed the 600px media query above). */
+   landscape phones exceed the 600px media query above) — UX-A-05. */
+body.is-android .tab { min-height: 44px; padding-inline: 12px; }
+body.is-android .acct-pill { min-height: 44px; }
+body.is-android .brand { min-height: 44px; }
+body.is-android .exit-pill { min-height: 44px; padding: 8px 12px; }
+body.is-android .input { min-height: 44px; }
+body.is-android .cta { min-height: 48px; }
 body.is-android .switch { min-width: 48px; min-height: 28px; }
 body.is-android .seg button { min-height: 44px; }
 body.is-android .star-btn { min-width: 44px; min-height: 44px; }
-body.is-android .btn.is-sm { min-height: 44px; }
+body.is-android .btn.is-sm { min-height: 44px; min-width: 44px; }
 body.is-android .chip button { min-width: 44px; min-height: 44px; }
+body.is-android .pw-toggle { min-width: 44px; min-height: 44px; }
+body.is-android .link-btn { min-height: 44px; display: inline-flex; align-items: center; }
 /* While typing, the tab bar would float above the soft keyboard
    (adjustResize shrinks the WebView); hide it until focus leaves. */
 body.input-focused .tabs { display: none; }

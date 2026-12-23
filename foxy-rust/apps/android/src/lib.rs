@@ -773,6 +773,9 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
     // overhead for this workload. Two workers are plenty alongside them.
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        // RES-A-06: cap the blocking pool so bursty establish/protect calls
+        // cannot leave hundreds of parked threads behind on a phone.
+        .max_blocking_threads(16)
         .thread_name("todnet-rt")
         .enable_all()
         .build()
