@@ -598,8 +598,10 @@ async fn connect_tls_attempt(
     let _ = tcp.set_nodelay(true);
     {
         let sock_ref = socket2::SockRef::from(&tcp);
+        // RES-A-04: TCP keepalive is a dead-peer backstop only — H2 PINGs
+        // reset the idle timer long before this fires (period + 30 s).
         let keepalive = socket2::TcpKeepalive::new()
-            .with_time(Duration::from_secs(30))
+            .with_time(tcp_keepalive_idle())
             .with_interval(Duration::from_secs(10));
         let _ = sock_ref.set_tcp_keepalive(&keepalive);
         // 1 MiB socket buffers: the H2 connection window advertises 32 MiB
@@ -637,6 +639,26 @@ async fn connect_tls_attempt(
         ),
     );
     Ok(tls)
+}
+
+/// RES-A-04: periodic H2 PING cadence per platform. Android's cellular
+/// radio tails make a 30 s ping (~120 promotions/hour idle) the dominant
+/// idle-drain cost; 90 s stays well under the edge's few-minutes idle
+/// reap while cutting promotions by 3x. Desktop keeps the faster
+/// dead-peer detection of 30 s.
+fn periodic_ping_for_android(android: bool) -> Duration {
+    Duration::from_secs(if android { 90 } else { 30 })
+}
+
+fn periodic_ping_period() -> Duration {
+    periodic_ping_for_android(cfg!(target_os = "android"))
+}
+
+/// RES-A-04: kernel TCP keepalive idle time sits one ping period + 30 s
+/// out, so H2 traffic always resets the timer first and the kernel layer
+/// only ever probes a genuinely dead peer.
+fn tcp_keepalive_idle() -> Duration {
+    periodic_ping_period() + Duration::from_secs(30)
 }
 
 pub async fn dial_h2(
@@ -851,6 +873,11 @@ pub async fn dial_h2(
     // minutes. A protocol-level PING keeps the session alive without opening
     // a fake CONNECT stream and without sending the proxy-pass bearer
     // anywhere except the already selected Mozilla edge.
+    // RES-A-04: on Android (cellular radio tails) the periodic ping is
+    // 90 s instead of 30 s — a third of the idle radio promotions
+    // (120/hour → 40/hour) while staying well under the edge's
+    // few-minutes idle reap. Desktop keeps 30 s for faster dead-peer
+    // detection on wired/Wi-Fi.
     let keepalive_alive = alive.clone();
     let keepalive_conn_abort = conn_abort.clone();
     let probe_notify = Arc::new(tokio::sync::Notify::new());
@@ -868,7 +895,7 @@ pub async fn dial_h2(
         const PERIODIC_PING_TIMEOUT: Duration = Duration::from_secs(25);
         const PROBE_PING_TIMEOUT: Duration = Duration::from_secs(8);
         const PROBE_DEBOUNCE: Duration = Duration::from_secs(5);
-        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        let mut interval = tokio::time::interval(periodic_ping_period());
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         let mut last_ping_ok: Option<std::time::Instant> = None;
@@ -1539,6 +1566,26 @@ impl tokio::io::AsyncWrite for TunnelConn {
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn periodic_ping_cadence_is_platform_adaptive() {
+        // RES-A-04: Android 90 s (well under the edge's few-minutes idle
+        // reap, 1/3 the radio promotions), desktop 30 s; TCP keepalive
+        // idle always sits one period + 30 s out (backstop only).
+        assert_eq!(
+            periodic_ping_for_android(true),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            periodic_ping_for_android(false),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            tcp_keepalive_idle(),
+            periodic_ping_period() + Duration::from_secs(30)
+        );
+        assert!(tcp_keepalive_idle() > periodic_ping_period());
+    }
 
     #[tokio::test]
     async fn tunnel_conn_does_not_wait_when_send_capacity_is_available() {
