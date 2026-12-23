@@ -1374,6 +1374,7 @@ impl Engine {
     /// came back; on failure it stays for the next launch's recovery.
     fn restore_blocked_routes(&self) {
         let routes = std::mem::take(&mut *self.blocked_routes.lock());
+        #[cfg_attr(not(target_os = "windows"), allow(unused_variables, unused_assignments))]
         let mut all_restored = true;
         for route in &routes {
             all_restored &= crate::tun::restore_suppressed_route(route);
