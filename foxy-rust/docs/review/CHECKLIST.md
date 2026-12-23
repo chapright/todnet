@@ -158,6 +158,8 @@ Statuses: TODO / DONE / DONE-NEEDS-DEVICE-TEST / NOT-REPRODUCED / BLOCKED / NEED
 
 ## Notes / engineering choices
 
+- **P0 clean-Windows fix (2026-12-23, caught in Windows Sandbox):** `Todnet.exe` dynamically linked `VCRUNTIME140_1.dll`, failing on clean Windows 10/11 machines without the VC++ Redistributable. Added `foxy-rust/.cargo/config.toml` with `rustflags = ["-C", "target-feature=+crt-static"]` for `x86_64-pc-windows-msvc` (PE check: `VCRUNTIME140.dll=False`, `VCRUNTIME140_1.dll=False`; `+216 KB`; live GUI + `--quit` `57ms` exit `0`).
+
 - (recorded as work proceeds)
 - **Gate #40 (after SEC-A-03):** `cargo test --workspace --locked` — 125 passed
   (26 tod-api incl. windows-crate tests counted separately: tod-api 26,

@@ -1,0 +1,5 @@
+# Statically link the MSVC C runtime so Todnet.exe runs on clean Windows 10/11
+# machines without requiring the Visual C++ Redistributable
+# (fixes "VCRUNTIME140_1.dll was not found" caught in Windows Sandbox).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
