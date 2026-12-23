@@ -38,10 +38,7 @@ fn notice_expired(until: Option<std::time::Instant>, now: std::time::Instant) ->
 /// PLT-W-08: tray art per state (was binary: bright only for Connected).
 /// Blocked — arguably the most "protected" state — no longer reuses the
 /// disconnected art; Connecting and Error are distinct at a glance too.
-fn tray_art_for(
-    state: tod_core::ConnState,
-    blocked: bool,
-) -> crate::icons::TrayArtKind {
+fn tray_art_for(state: tod_core::ConnState, blocked: bool) -> crate::icons::TrayArtKind {
     use crate::icons::TrayArtKind;
     if blocked {
         return TrayArtKind::Blocked;
@@ -104,19 +101,39 @@ fn tray_label_and_tip_for(
     }
     match state {
         tod_core::ConnState::Connected => {
-            if fa { ("قطع اتصال", "Todnet — متصل شد") } else { ("Disconnect", "Todnet — Connected") }
+            if fa {
+                ("قطع اتصال", "Todnet — متصل شد")
+            } else {
+                ("Disconnect", "Todnet — Connected")
+            }
         }
         tod_core::ConnState::Connecting => {
-            if fa { ("لغو", "Todnet — در حال اتصال…") } else { ("Cancel", "Todnet — Connecting…") }
+            if fa {
+                ("لغو", "Todnet — در حال اتصال…")
+            } else {
+                ("Cancel", "Todnet — Connecting…")
+            }
         }
         tod_core::ConnState::Disconnecting => {
-            if fa { ("در حال قطع…", "Todnet — در حال قطع…") } else { ("Disconnecting…", "Todnet — Disconnecting…") }
+            if fa {
+                ("در حال قطع…", "Todnet — در حال قطع…")
+            } else {
+                ("Disconnecting…", "Todnet — Disconnecting…")
+            }
         }
         tod_core::ConnState::Error => {
-            if fa { ("اتصال", "Todnet — خطا") } else { ("Connect", "Todnet — Error") }
+            if fa {
+                ("اتصال", "Todnet — خطا")
+            } else {
+                ("Connect", "Todnet — Error")
+            }
         }
         tod_core::ConnState::Disconnected => {
-            if fa { ("اتصال", "Todnet — قطع‌شده") } else { ("Connect", "Todnet — Disconnected") }
+            if fa {
+                ("اتصال", "Todnet — قطع‌شده")
+            } else {
+                ("Connect", "Todnet — Disconnected")
+            }
         }
     }
 }
@@ -152,7 +169,11 @@ fn tray_failure_text(error: &str, fa: bool) -> (String, String) {
 pub fn create_tray(engine: &Arc<Engine>, _url: &str, fa: bool) -> anyhow::Result<Tray> {
     let menu = Menu::new();
     let show = MenuItem::new(
-        if fa { "باز کردن Todnet" } else { "Open Todnet" },
+        if fa {
+            "باز کردن Todnet"
+        } else {
+            "Open Todnet"
+        },
         true,
         None,
     );
@@ -161,7 +182,11 @@ pub fn create_tray(engine: &Arc<Engine>, _url: &str, fa: bool) -> anyhow::Result
     let (toggle_label, tooltip) = tray_label_and_tip_for(st.state, st.blocked, fa);
     let toggle = MenuItem::new(toggle_label, true, None);
     let quit = MenuItem::new(
-        if fa { "خروج از Todnet" } else { "Quit Todnet" },
+        if fa {
+            "خروج از Todnet"
+        } else {
+            "Quit Todnet"
+        },
         true,
         None,
     );
@@ -362,9 +387,7 @@ pub fn notify(tray: &Tray, title: &str, text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        notice_expired, tray_art_for, tray_failure_text, tray_label_and_tip_for,
-    };
+    use super::{notice_expired, tray_art_for, tray_failure_text, tray_label_and_tip_for};
     use tod_core::ConnState;
 
     #[test]
@@ -372,13 +395,28 @@ mod tests {
         // PLT-W-08: blocked/connecting/error must not reuse disconnected art.
         use crate::icons::TrayArtKind;
         assert_eq!(tray_art_for(ConnState::Connected, false), TrayArtKind::On);
-        assert_eq!(tray_art_for(ConnState::Disconnected, false), TrayArtKind::Off);
-        assert_eq!(tray_art_for(ConnState::Disconnecting, false), TrayArtKind::Off);
-        assert_eq!(tray_art_for(ConnState::Connecting, false), TrayArtKind::Connecting);
+        assert_eq!(
+            tray_art_for(ConnState::Disconnected, false),
+            TrayArtKind::Off
+        );
+        assert_eq!(
+            tray_art_for(ConnState::Disconnecting, false),
+            TrayArtKind::Off
+        );
+        assert_eq!(
+            tray_art_for(ConnState::Connecting, false),
+            TrayArtKind::Connecting
+        );
         assert_eq!(tray_art_for(ConnState::Error, false), TrayArtKind::Error);
         // Blocked wins over every state, incl. Connected/Error.
-        assert_eq!(tray_art_for(ConnState::Connected, true), TrayArtKind::Blocked);
-        assert_eq!(tray_art_for(ConnState::Disconnected, true), TrayArtKind::Blocked);
+        assert_eq!(
+            tray_art_for(ConnState::Connected, true),
+            TrayArtKind::Blocked
+        );
+        assert_eq!(
+            tray_art_for(ConnState::Disconnected, true),
+            TrayArtKind::Blocked
+        );
         assert_eq!(tray_art_for(ConnState::Error, true), TrayArtKind::Blocked);
     }
 
@@ -409,12 +447,18 @@ mod tests {
             tray_label_and_tip_for(ConnState::Connected, true, false),
             ("Disconnect", "Todnet — Kill switch blocking")
         );
-        assert_eq!(tray_label_and_tip_for(ConnState::Connecting, false, false).0, "Cancel");
+        assert_eq!(
+            tray_label_and_tip_for(ConnState::Connecting, false, false).0,
+            "Cancel"
+        );
         assert_eq!(
             tray_label_and_tip_for(ConnState::Disconnected, false, false),
             ("Connect", "Todnet — Disconnected")
         );
-        assert_eq!(tray_label_and_tip_for(ConnState::Error, false, false).0, "Connect");
+        assert_eq!(
+            tray_label_and_tip_for(ConnState::Error, false, false).0,
+            "Connect"
+        );
     }
 
     #[test]
@@ -429,8 +473,7 @@ mod tests {
             tray_label_and_tip_for(ConnState::Disconnected, false, true).0,
             "اتصال"
         );
-        let (title, body) =
-            tray_failure_text("TUN mode requires administrator rights", false);
+        let (title, body) = tray_failure_text("TUN mode requires administrator rights", false);
         assert!(title.contains("Administrator"));
         assert!(body.contains("administrator rights"));
         let (fa_title, _) = tray_failure_text("TUN mode requires administrator rights", true);

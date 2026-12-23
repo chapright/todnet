@@ -445,8 +445,7 @@ fn push(level: Level, message: String) {
     }
     let flush_now = matches!(level, Level::WARN | Level::ERROR) || s.records_since_stat == 0;
     if let Some(f) = &mut s.file {
-        let line_bytes =
-            (entry.time.len() + 1 + 5 + 1 + entry.message.len() + 1) as u64;
+        let line_bytes = (entry.time.len() + 1 + 5 + 1 + entry.message.len() + 1) as u64;
         let write_res = writeln!(f, "{} {} {}", entry.time, entry.level, entry.message)
             .and_then(|_| if flush_now { f.flush() } else { Ok(()) });
         if let Err(e) = write_res {
@@ -577,7 +576,11 @@ mod tests {
             .iter()
             .any(|r| r.entry.message.contains("after poison")));
         // Throttle map is poison-tolerant too.
-        throttled_info_at(Layer::Platform, "probe", "after poison throttle".to_string());
+        throttled_info_at(
+            Layer::Platform,
+            "probe",
+            "after poison throttle".to_string(),
+        );
     }
 
     #[test]
@@ -590,7 +593,10 @@ mod tests {
             called = true;
             "should not evaluate".to_string()
         });
-        assert!(!called, "debug_at_lazy must not evaluate closure when verbose is off");
+        assert!(
+            !called,
+            "debug_at_lazy must not evaluate closure when verbose is off"
+        );
         set_verbose(true);
         debug_at_lazy(Layer::Transport, || {
             called = true;

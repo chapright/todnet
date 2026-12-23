@@ -1059,9 +1059,8 @@ pub fn set_tunnel_closed_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
 /// foreground *at connect initiation*, not seconds later at establish
 /// (or up to a poll cycle later) — the pre-tunnel window is killable.
 #[cfg(target_os = "android")]
-static CONNECTING_HOOK: std::sync::OnceLock<
-    std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-> = std::sync::OnceLock::new();
+static CONNECTING_HOOK: std::sync::OnceLock<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> =
+    std::sync::OnceLock::new();
 
 #[cfg(target_os = "android")]
 pub fn set_connecting_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
@@ -1965,11 +1964,8 @@ async fn dial_tunnel_sniff_retry(
     if is_ip {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
         let mut saw_data = false;
-        while sniff_hostname(first_chunk).is_none()
-            && std::time::Instant::now() < deadline
-        {
-            let chunk =
-                read_chunk_within(tcp, std::time::Duration::from_millis(100)).await;
+        while sniff_hostname(first_chunk).is_none() && std::time::Instant::now() < deadline {
+            let chunk = read_chunk_within(tcp, std::time::Duration::from_millis(100)).await;
             if chunk.is_empty() {
                 if saw_data {
                     break; // first flight complete, no SNI/Host in it
@@ -2001,11 +1997,11 @@ async fn dial_tunnel_sniff_retry(
             // had the whole dial to arrive — accumulate until SNI/Host
             // parses (bounded), then retry by hostname once.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while sniff_hostname(first_chunk).is_none()
-                && std::time::Instant::now() < deadline
-            {
+            while sniff_hostname(first_chunk).is_none() && std::time::Instant::now() < deadline {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                let chunk = read_chunk_within(tcp, remaining.min(std::time::Duration::from_millis(100))).await;
+                let chunk =
+                    read_chunk_within(tcp, remaining.min(std::time::Duration::from_millis(100)))
+                        .await;
                 if chunk.is_empty() {
                     continue;
                 }
@@ -2033,7 +2029,9 @@ async fn dial_tunnel_sniff_retry(
 /// bytes: TLS ClientHello SNI, else the HTTP Host header.
 #[cfg(any(target_os = "windows", target_os = "android"))]
 fn sniff_hostname(bytes: &[u8]) -> Option<String> {
-    tls_sni(bytes).or_else(|| http_host(bytes)).filter(|h| valid_hostname(h))
+    tls_sni(bytes)
+        .or_else(|| http_host(bytes))
+        .filter(|h| valid_hostname(h))
 }
 
 #[cfg(any(target_os = "windows", target_os = "android"))]
@@ -2173,8 +2171,14 @@ mod sniff_tests {
 
     #[test]
     fn sni_and_host_extraction() {
-        assert_eq!(tls_sni(&client_hello("www.example.com")).as_deref(), Some("www.example.com"));
-        assert_eq!(tls_sni(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), None);
+        assert_eq!(
+            tls_sni(&client_hello("www.example.com")).as_deref(),
+            Some("www.example.com")
+        );
+        assert_eq!(
+            tls_sni(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"),
+            None
+        );
         assert_eq!(tls_sni(&client_hello("x")[..12]), None);
         assert_eq!(
             http_host(b"GET /a HTTP/1.1\r\nHost: example.com:8080\r\n\r\n").as_deref(),

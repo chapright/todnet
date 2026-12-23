@@ -32,17 +32,17 @@ static QUIT_MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 
 fn show_msg() -> u32 {
     *SHOW_MSG.get_or_init(|| unsafe {
-        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(
-            windows::core::w!("Todnet.Show.v1"),
-        )
+        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(windows::core::w!(
+            "Todnet.Show.v1"
+        ))
     })
 }
 
 fn quit_msg() -> u32 {
     *QUIT_MSG.get_or_init(|| unsafe {
-        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(
-            windows::core::w!("Todnet.Quit.v1"),
-        )
+        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(windows::core::w!(
+            "Todnet.Quit.v1"
+        ))
     })
 }
 
@@ -84,9 +84,9 @@ static TASKBAR_CREATED_MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new(
 
 fn taskbar_created_msg() -> u32 {
     *TASKBAR_CREATED_MSG.get_or_init(|| unsafe {
-        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(
-            windows::core::w!("TaskbarCreated"),
-        )
+        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(windows::core::w!(
+            "TaskbarCreated"
+        ))
     })
 }
 
@@ -989,17 +989,9 @@ pub fn launch_at_startup_registered() -> bool {
     }
     let n: Vec<u16> = "Todnet".encode_utf16().chain(std::iter::once(0)).collect();
     let mut size: u32 = 0;
-    let found = unsafe {
-        RegQueryValueExW(
-            out,
-            PCWSTR(n.as_ptr()),
-            None,
-            None,
-            None,
-            Some(&mut size),
-        )
-    }
-    .is_ok();
+    let found =
+        unsafe { RegQueryValueExW(out, PCWSTR(n.as_ptr()), None, None, None, Some(&mut size)) }
+            .is_ok();
     unsafe {
         let _ = RegCloseKey(out);
     }
@@ -1032,9 +1024,11 @@ pub fn install_headless_power_watcher(engine: &Arc<Engine>) {
     }
     unsafe {
         let class_name = windows::core::w!("TodnetPowerWatch");
-        let mut wc = WNDCLASSW::default();
-        wc.lpfnWndProc = Some(watcher_wndproc);
-        wc.lpszClassName = class_name;
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(watcher_wndproc),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
         let _ = RegisterClassW(&wc);
         let hwnd = match CreateWindowExW(
             windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
@@ -1059,13 +1053,12 @@ pub fn install_headless_power_watcher(engine: &Arc<Engine>) {
                 return;
             }
         };
-        let _ = windows::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(lifecycle_subclass_proc), 2, 0);
-        if let Err(e) =
-            windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(
-                hwnd,
-                windows::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION,
-            )
-        {
+        let _ =
+            windows::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(lifecycle_subclass_proc), 2, 0);
+        if let Err(e) = windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(
+            hwnd,
+            windows::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION,
+        ) {
             tod_core::log::warn_at(
                 tod_core::log::Layer::Platform,
                 format!("headless session notification registration failed: {e}"),
@@ -1372,7 +1365,10 @@ fn parse_window_geometry(data: &str) -> Option<(i32, i32, u32, u32, bool)> {
     if w < 480 || h < 360 || w > 16384 || h > 16384 {
         return None;
     }
-    let maximized = value.get("maximized").and_then(|v| v.as_bool()).unwrap_or(false);
+    let maximized = value
+        .get("maximized")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     Some((x, y, w, h, maximized))
 }
 
@@ -1423,21 +1419,20 @@ fn persist_throttled(window: &tao::window::Window, last: &mut std::time::Instant
 /// which used to clobber the real geometry on minimize-then-close.
 fn persist_window_geometry(window: &tao::window::Window) {
     let hwnd = windows::Win32::Foundation::HWND(window.hwnd() as *mut _);
-    let iconic = unsafe {
-        windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool()
-    };
+    let iconic = unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() };
     if iconic {
         return;
     }
-    let maximized = unsafe {
-        windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd).as_bool()
-    };
+    let maximized = unsafe { windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd).as_bool() };
     let path = tod_core::appdir::path("window-geometry.json");
     let (x, y, w, h) = if maximized {
         // Keep the last normal rect so un-maximizing after a relaunch
         // lands where the user left it; fall back to the current rect only
         // when no previous geometry exists.
-        match std::fs::read_to_string(&path).ok().and_then(|d| parse_window_geometry(&d)) {
+        match std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|d| parse_window_geometry(&d))
+        {
             Some((x, y, w, h, _)) => (x, y, w, h),
             None => {
                 let Ok(pos) = window.outer_position() else {
@@ -1519,8 +1514,7 @@ pub fn run_window(
             .with_inner_size(tao::dpi::PhysicalSize::new(geom.w, geom.h))
             .with_maximized(geom.maximized);
         if let Some((x, y)) = geom.pos {
-            window_builder =
-                window_builder.with_position(tao::dpi::PhysicalPosition::new(x, y));
+            window_builder = window_builder.with_position(tao::dpi::PhysicalPosition::new(x, y));
         }
     }
     let window = window_builder.build(&event_loop).map_err(|e| {
@@ -1536,9 +1530,8 @@ pub fn run_window(
     // tray later in `tray::create_tray` share the one embedded fox.
     // PLT-W-14: size them at this window's monitor DPI instead of fixed
     // 32/16 px, so they stay sharp on scaled displays.
-    let window_dpi = unsafe {
-        windows::Win32::UI::HiDpi::GetDpiForWindow(HWND(window.hwnd() as *mut _))
-    };
+    let window_dpi =
+        unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(HWND(window.hwnd() as *mut _)) };
     let big = crate::icons::icon_size_for_dpi(32, window_dpi);
     let small = crate::icons::icon_size_for_dpi(16, window_dpi);
     if let Some(icon) = crate::icons::window_icon(crate::icons::APP_ICON, big) {
@@ -1609,7 +1602,8 @@ pub fn run_window(
     // SAFETY: set before the webview is created, on the main thread.
     unsafe {
         std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &profile);
-        let args = disk_cache_browser_args(std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok());
+        let args =
+            disk_cache_browser_args(std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok());
         std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args);
     }
 
@@ -2035,7 +2029,10 @@ mod tests {
         // cache size or other args are preserved untouched.
         use super::disk_cache_browser_args;
         assert_eq!(disk_cache_browser_args(None), "--disk-cache-size=67108864");
-        assert_eq!(disk_cache_browser_args(Some("  ".into())), "--disk-cache-size=67108864");
+        assert_eq!(
+            disk_cache_browser_args(Some("  ".into())),
+            "--disk-cache-size=67108864"
+        );
         assert_eq!(
             disk_cache_browser_args(Some("--force-dark-mode".into())),
             "--force-dark-mode --disk-cache-size=67108864"
@@ -2105,8 +2102,14 @@ mod tests {
             parse_window_geometry(r#"{"x":-5,"y":20,"w":1000,"h":720,"maximized":true}"#),
             Some((-5, 20, 1000, 720, true))
         );
-        assert_eq!(parse_window_geometry(r#"{"x":0,"y":0,"w":100,"h":720}"#), None);
-        assert_eq!(parse_window_geometry(r#"{"x":0,"y":0,"w":1000,"h":99999}"#), None);
+        assert_eq!(
+            parse_window_geometry(r#"{"x":0,"y":0,"w":100,"h":720}"#),
+            None
+        );
+        assert_eq!(
+            parse_window_geometry(r#"{"x":0,"y":0,"w":1000,"h":99999}"#),
+            None
+        );
         assert_eq!(parse_window_geometry("not json"), None);
         assert_eq!(parse_window_geometry(r#"{"x":0,"y":0}"#), None);
     }

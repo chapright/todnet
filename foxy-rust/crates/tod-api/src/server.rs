@@ -749,8 +749,9 @@ async fn handle_state(
         // RES-W-02: omit the ~33-entry list on the 1 Hz poll when the
         // client already holds this exact revision (never at revision 0,
         // where "empty" is also the legitimately-unknown state).
-        let omitted =
-            q.rev.is_some_and(|rev| rev != 0 && rev == snapshot.revision);
+        let omitted = q
+            .rev
+            .is_some_and(|rev| rev != 0 && rev == snapshot.revision);
         (
             if omitted {
                 Vec::new()
@@ -2122,8 +2123,7 @@ async fn handle_settings_post(
     }
     // Settings fields at top level (existing clients read them directly),
     // plus the REL-W-12 reconnect flag.
-    let mut body = serde_json::to_value(s.settings.get())
-        .unwrap_or_else(|_| serde_json::json!({}));
+    let mut body = serde_json::to_value(s.settings.get()).unwrap_or_else(|_| serde_json::json!({}));
     if let Some(obj) = body.as_object_mut() {
         obj.insert(
             "requireReconnect".to_string(),
@@ -2929,16 +2929,12 @@ async fn serve_static(
             // SEC-A-06: hand the credential to the WebView as an httpOnly
             // cookie (subresources + same-origin API fetches carry it);
             // the HTML itself stays token-less.
-            headers.insert(
-                axum::http::header::SET_COOKIE,
-                boot_cookie_header(&token),
-            );
+            headers.insert(axum::http::header::SET_COOKIE, boot_cookie_header(&token));
         }
         return (StatusCode::OK, headers, body).into_response();
     }
     api_err(StatusCode::NOT_FOUND, "not found")
 }
-
 
 /// Ensure a valid auth for the active (or given) account, refreshing when
 /// needed. Returns the auth to use for Guardian calls.
@@ -3026,8 +3022,7 @@ where
                 );
                 s.engine.update_status(|st| {
                     st.error = Some(
-                        "could not save your sign-in; you may need to sign in again"
-                            .to_string(),
+                        "could not save your sign-in; you may need to sign in again".to_string(),
                     );
                 });
             }
@@ -3330,7 +3325,10 @@ mod tests {
         // throttled client gets 429 locally without touching FxA.
         let state = test_state(HostHooks::default());
         let app = router(state.clone());
-        let big = format!("{{\"email\":\"a@b.c\",\"password\":\"{}\"}}", "x".repeat(300 * 1024));
+        let big = format!(
+            "{{\"email\":\"a@b.c\",\"password\":\"{}\"}}",
+            "x".repeat(300 * 1024)
+        );
         let resp = app
             .clone()
             .oneshot(
@@ -3358,9 +3356,7 @@ mod tests {
                     .uri("/api/login")
                     .header("content-type", "application/json")
                     .header(API_TOKEN_HEADER, "test-token")
-                    .body(Body::from(
-                        r#"{"email":"a@b.c","password":"pw"}"#,
-                    ))
+                    .body(Body::from(r#"{"email":"a@b.c","password":"pw"}"#))
                     .unwrap(),
             )
             .await
@@ -3377,11 +3373,20 @@ mod tests {
         assert!(value.contains("HttpOnly"));
         assert!(value.contains("SameSite=Strict"));
         let mut headers = HeaderMap::new();
-        headers.insert("cookie", axum::http::HeaderValue::from_static("other=1; todnet_boot=abc123; x=y"));
+        headers.insert(
+            "cookie",
+            axum::http::HeaderValue::from_static("other=1; todnet_boot=abc123; x=y"),
+        );
         assert_eq!(boot_cookie_value(&headers), "abc123");
-        headers.insert("cookie", axum::http::HeaderValue::from_static("todnet_bootx=zzz"));
+        headers.insert(
+            "cookie",
+            axum::http::HeaderValue::from_static("todnet_bootx=zzz"),
+        );
         assert_eq!(boot_cookie_value(&headers), "");
-        headers.insert("cookie", axum::http::HeaderValue::from_static("todnet_boot="));
+        headers.insert(
+            "cookie",
+            axum::http::HeaderValue::from_static("todnet_boot="),
+        );
         assert_eq!(boot_cookie_value(&headers), "");
     }
 
@@ -3479,16 +3484,10 @@ mod tests {
         let email = "slow-save@example.invalid";
         {
             let mut inner = state.inner.lock();
-            inner
-                .accounts
-                .accounts
-                .push(stored_account(email, 5, 100));
+            inner.accounts.accounts.push(stored_account(email, 5, 100));
             inner.accounts.active = email.to_string();
         }
-        let gate = std::sync::Arc::new((
-            std::sync::Mutex::new(false),
-            std::sync::Condvar::new(),
-        ));
+        let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
         let started_tx = std::sync::Mutex::new(Some(started_tx));
         let gate_for_hook = gate.clone();
@@ -3580,7 +3579,10 @@ mod tests {
             .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["code"], "save-failed");
-        assert!(value["error"].as_str().unwrap().contains("could not save your sign-in"));
+        assert!(value["error"]
+            .as_str()
+            .unwrap()
+            .contains("could not save your sign-in"));
     }
 
     #[tokio::test]
@@ -3669,9 +3671,7 @@ mod tests {
         // REL-W-12: kill-switch/TUN/port changes made while connected must
         // say so; the same change while disconnected must not.
         let state = test_state(HostHooks::default());
-        state
-            .engine
-            .set_state(tod_core::ConnState::Connected, None);
+        state.engine.set_state(tod_core::ConnState::Connected, None);
         let app = router(state.clone());
         let post_settings = |app: Router, body: &'static str| async move {
             let response = app
@@ -3699,8 +3699,7 @@ mod tests {
         state
             .engine
             .set_state(tod_core::ConnState::Disconnected, None);
-        let while_disconnected =
-            post_settings(app, r#"{"killSwitch":false}"#).await;
+        let while_disconnected = post_settings(app, r#"{"killSwitch":false}"#).await;
         assert_ne!(while_disconnected["requireReconnect"], true);
     }
 
@@ -3757,7 +3756,10 @@ mod tests {
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();
-            assert!(!String::from_utf8_lossy(&body).contains("test-token"), "uri={uri}");
+            assert!(
+                !String::from_utf8_lossy(&body).contains("test-token"),
+                "uri={uri}"
+            );
         }
 
         let response = app
@@ -3780,7 +3782,10 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        assert!(set_cookie.starts_with("todnet_boot=test-token;"), "{set_cookie}");
+        assert!(
+            set_cookie.starts_with("todnet_boot=test-token;"),
+            "{set_cookie}"
+        );
         assert!(set_cookie.contains("HttpOnly"));
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -4022,7 +4027,10 @@ mod tests {
         };
         save_location_snapshot_to(&path, &snapshot);
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("latencyMs"), "saved file leaked latency: {text}");
+        assert!(
+            !text.contains("latencyMs"),
+            "saved file leaked latency: {text}"
+        );
         let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert!(saved["locations"][0].get("latencyMs").is_none());
 
@@ -4136,7 +4144,10 @@ mod tests {
             ("already connecting", "already-running"),
             ("not signed in", "not-signed-in"),
             ("no locations available", "server-list"),
-            ("the proxy pass expired before the edge could be reached", "tunnel"),
+            (
+                "the proxy pass expired before the edge could be reached",
+                "tunnel",
+            ),
         ] {
             let response = connect_error_response(StatusCode::CONFLICT, msg.to_string());
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)

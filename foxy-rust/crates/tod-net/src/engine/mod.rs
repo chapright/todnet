@@ -27,9 +27,8 @@ use crate::stats::Stats;
 /// CQ-W-16: rebuild-budget/renewal helpers extracted to a submodule.
 pub(crate) mod rebuild;
 pub(crate) use rebuild::{
-    cap_phase_timeout, jittered_rebuild_delay, next_renewal_at, rebuild_remaining,
-    REBUILD_BUDGET, REBUILD_FIRST_DELAY, REBUILD_MAX_DELAY, REBUILD_MIN_ATTEMPT_REMAINING,
-    REBUILD_SLEEP_SLICE,
+    cap_phase_timeout, jittered_rebuild_delay, next_renewal_at, rebuild_remaining, REBUILD_BUDGET,
+    REBUILD_FIRST_DELAY, REBUILD_MAX_DELAY, REBUILD_MIN_ATTEMPT_REMAINING, REBUILD_SLEEP_SLICE,
 };
 
 pub trait TunnelStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
@@ -73,9 +72,11 @@ pub struct Dialer {
     prohibited: Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>,
     prohibited_until: Mutex<std::collections::HashMap<String, std::time::Instant>>,
     /// (authority, reason) surfacing hook for prohibited refusals.
+    #[allow(clippy::type_complexity)]
     prohibited_hook: Mutex<Option<Arc<dyn Fn(String, String) + Send + Sync>>>,
     /// SEC-W-05: invoked with the authority whenever direct fallback
     /// actually egresses physically.
+    #[allow(clippy::type_complexity)]
     fallback_hook: Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>,
 }
 
@@ -224,9 +225,10 @@ impl Dialer {
     }
 
     fn note_prohibited(&self, authority: &str, reason: String) {
-        self.prohibited_until
-            .lock()
-            .insert(authority.to_string(), std::time::Instant::now() + PROHIBITED_CACHE_TTL);
+        self.prohibited_until.lock().insert(
+            authority.to_string(),
+            std::time::Instant::now() + PROHIBITED_CACHE_TTL,
+        );
         if let Some(hook) = self.prohibited_hook.lock().clone() {
             hook(authority.to_string(), reason);
         }
@@ -916,7 +918,12 @@ fn write_intended_marker_at(dir: &std::path::Path, kill_switch: bool) -> anyhow:
 fn read_intended_marker_at(dir: &std::path::Path) -> Option<bool> {
     let data = std::fs::read(dir.join(INTENDED_MARKER_FILE)).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&data).ok()?;
-    Some(value.get("killSwitch").and_then(|v| v.as_bool()).unwrap_or(false))
+    Some(
+        value
+            .get("killSwitch")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    )
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -947,7 +954,9 @@ fn clear_intended_marker() {
 /// (Android boot honours it regardless of the auto-connect preference).
 #[cfg(target_os = "android")]
 pub fn intended_marker() -> Option<bool> {
-    tod_core::appdir::dir().ok().and_then(|dir| read_intended_marker_at(&dir))
+    tod_core::appdir::dir()
+        .ok()
+        .and_then(|dir| read_intended_marker_at(&dir))
 }
 
 fn clear_stale_exit_fields(status: &mut tod_core::Status) {
@@ -976,13 +985,11 @@ impl Engine {
         }));
         // SEC-W-05: surface actual direct-fallback egress in status.
         let weak_fb = Arc::downgrade(&engine);
-        engine
-            .dialer
-            .set_fallback_hook(Arc::new(move |_authority| {
-                if let Some(engine) = weak_fb.upgrade() {
-                    engine.update_status(|st| st.unprotected = true);
-                }
-            }));
+        engine.dialer.set_fallback_hook(Arc::new(move |_authority| {
+            if let Some(engine) = weak_fb.upgrade() {
+                engine.update_status(|st| st.unprotected = true);
+            }
+        }));
         // REL-W-06: surface the last egress-policy refusal in status
         // (renders as degraded while Connected via UX-W-01's path).
         let weak = Arc::downgrade(&engine);
@@ -1067,9 +1074,8 @@ impl Engine {
         // rebuilds burned their budget against a dead network. Derive it
         // from the raw physical default route: no gateway ⇒ unavailable
         // (rebuilds pause), gateway back ⇒ available (they resume).
-        let available = crate::tun::netcfg::has_physical_default_route(
-            crate::tun::netcfg::ADAPTER_NAME,
-        );
+        let available =
+            crate::tun::netcfg::has_physical_default_route(crate::tun::netcfg::ADAPTER_NAME);
         self.set_network_available(available);
         if available {
             self.request_probe();
@@ -1374,7 +1380,10 @@ impl Engine {
     /// came back; on failure it stays for the next launch's recovery.
     fn restore_blocked_routes(&self) {
         let routes = std::mem::take(&mut *self.blocked_routes.lock());
-        #[cfg_attr(not(target_os = "windows"), allow(unused_variables, unused_assignments))]
+        #[cfg_attr(
+            not(target_os = "windows"),
+            allow(unused_variables, unused_assignments)
+        )]
         let mut all_restored = true;
         for route in &routes {
             all_restored &= crate::tun::restore_suppressed_route(route);
@@ -1507,26 +1516,24 @@ impl Engine {
         self.stop_pass_renewal();
         self.rapid_deaths.store(0, Ordering::Relaxed);
 
-        let result = match tokio::time::timeout(
-            CONNECT_BUDGET,
-            self.connect_inner(cfg, gen, cancel_rx),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                let phase = self
-                    .status
-                    .lock()
-                    .phase
-                    .clone()
-                    .unwrap_or_else(|| "unknown".to_string());
-                Err(format!(
-                    "connect timed out after {}s (phase: {phase})",
-                    CONNECT_BUDGET.as_secs()
-                ))
-            }
-        };
+        let result =
+            match tokio::time::timeout(CONNECT_BUDGET, self.connect_inner(cfg, gen, cancel_rx))
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    let phase = self
+                        .status
+                        .lock()
+                        .phase
+                        .clone()
+                        .unwrap_or_else(|| "unknown".to_string());
+                    Err(format!(
+                        "connect timed out after {}s (phase: {phase})",
+                        CONNECT_BUDGET.as_secs()
+                    ))
+                }
+            };
         {
             let mut pending = self.connect_cancel.lock();
             if pending
@@ -2167,7 +2174,12 @@ impl Engine {
         *self.last_pass.lock() = Some(pass.clone());
         self.rapid_deaths.store(0, Ordering::Relaxed);
         self.watch_session(gen, session.clone());
-        self.spawn_pass_renewal(gen, pass.clone(), cfg.auth.access_token.clone(), cfg.tun_mode);
+        self.spawn_pass_renewal(
+            gen,
+            pass.clone(),
+            cfg.auth.access_token.clone(),
+            cfg.tun_mode,
+        );
 
         // System proxy (proxy mode only; TUN captures at L3 instead). Keep
         // the generation lock while applying it so a concurrent disconnect
@@ -2179,9 +2191,8 @@ impl Engine {
                 // REL-W-05: kill switch in Windows proxy mode without the
                 // system proxy is hollow for every proxy-aware app.
                 if cfg.kill_switch {
-                    proxy_apply_error = Some(
-                        "kill switch requires the system proxy in proxy mode".to_string(),
-                    );
+                    proxy_apply_error =
+                        Some("kill switch requires the system proxy in proxy mode".to_string());
                 }
             } else {
                 let generation = self.generation.lock();
@@ -2196,11 +2207,11 @@ impl Engine {
                     .and_then(|a| a.rsplit(':').next().map(|p| p.to_string()))
                     .and_then(|p| p.parse::<u16>().ok())
                     .unwrap_or(cfg.http_port);
-                match self
-                    .sysproxy
-                    .lock()
-                    .apply_with_bypass("127.0.0.1", http_port, &cfg.bypass_domains)
-                {
+                match self.sysproxy.lock().apply_with_bypass(
+                    "127.0.0.1",
+                    http_port,
+                    &cfg.bypass_domains,
+                ) {
                     Ok(()) => self.set_proxy_owned(true),
                     Err(e) => proxy_apply_error = Some(e.to_string()),
                 }
@@ -2220,7 +2231,8 @@ impl Engine {
             // configured apps.
             if cfg.kill_switch {
                 let message = "the system proxy could not be set; traffic is blocked (kill switch)";
-                self.teardown_after_edge_failure(gen, &session, message).await;
+                self.teardown_after_edge_failure(gen, &session, message)
+                    .await;
                 return Err(message.to_string());
             }
         }
@@ -2689,8 +2701,7 @@ impl Engine {
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(0)
                 ^ (attempt as u64).wrapping_mul(0x9e37_79b9);
-            let sleep_for = jittered_rebuild_delay(delay, seed)
-                .min(rebuild_remaining(budget_end));
+            let sleep_for = jittered_rebuild_delay(delay, seed).min(rebuild_remaining(budget_end));
             let sleep_started = std::time::Instant::now();
             while sleep_started.elapsed() < sleep_for {
                 if *self.generation.lock() != gen {
@@ -2718,7 +2729,10 @@ impl Engine {
                 break;
             }
             attempt += 1;
-            match self.dial_edge(gen, &cfg, &location, &mut pass, budget_end).await {
+            match self
+                .dial_edge(gen, &cfg, &location, &mut pass, budget_end)
+                .await
+            {
                 Ok(session) => {
                     let session = Arc::new(session);
                     // Publish the replacement under the generation lock: a
@@ -2953,13 +2967,9 @@ impl Engine {
             }
         };
         if active.expires_at() <= chrono::Utc::now() {
-            return Err(self
-                .last_guardian_error
-                .lock()
-                .clone()
-                .unwrap_or_else(|| {
-                    "the proxy pass expired before the edge could be reached".to_string()
-                }));
+            return Err(self.last_guardian_error.lock().clone().unwrap_or_else(|| {
+                "the proxy pass expired before the edge could be reached".to_string()
+            }));
         }
         // Reuse pinned IPs for this edge host (rotation target first, then
         // the active edge's last resolved IPs) so a TUN rebuild does not
@@ -3024,7 +3034,9 @@ impl Engine {
                         let (host, port) = split_host_port(&location.host);
                         crate::masque::EdgeAddr { host, port, ips }
                     }
-                    _ => return Err("rebuild budget exhausted while resolving the edge".to_string()),
+                    _ => {
+                        return Err("rebuild budget exhausted while resolving the edge".to_string())
+                    }
                 },
             },
         };
@@ -3037,8 +3049,7 @@ impl Engine {
             edge.ips = sinkhole_compatible_edge_ips(edge.ips, self.tun_sinkhole_active());
             edge
         };
-        let dial_timeout =
-            cap_phase_timeout(Duration::from_secs(20), rebuild_remaining(deadline));
+        let dial_timeout = cap_phase_timeout(Duration::from_secs(20), rebuild_remaining(deadline));
         if dial_timeout < REBUILD_MIN_ATTEMPT_REMAINING {
             return Err("rebuild budget exhausted before dialling".to_string());
         }
@@ -3510,8 +3521,7 @@ impl Engine {
         // the same session: after the first one clears last_config below,
         // any repeat computes kill_switch=false and publishes the truth.
         let already_blocked = self.blocked_tun.lock().is_some();
-        let kill_switch =
-            !already_blocked && self.effective_kill_switch() && !revoked_by_os;
+        let kill_switch = !already_blocked && self.effective_kill_switch() && !revoked_by_os;
         let session = self.session.lock().take();
         if let Some(session) = &session {
             session.close();
@@ -3740,11 +3750,7 @@ fn sinkhole_compatible_edge_ips(
     if !sinkhole_active {
         return ips;
     }
-    let v4: Vec<std::net::IpAddr> = ips
-        .iter()
-        .copied()
-        .filter(|ip| ip.is_ipv4())
-        .collect();
+    let v4: Vec<std::net::IpAddr> = ips.iter().copied().filter(|ip| ip.is_ipv4()).collect();
     if v4.is_empty() {
         ips
     } else {
@@ -4292,17 +4298,11 @@ mod tests {
         let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7));
         let both = vec![v6, v4];
         // With the sinkhole active, only IPv4 can reach the physical link.
-        assert_eq!(
-            sinkhole_compatible_edge_ips(both.clone(), true),
-            vec![v4]
-        );
+        assert_eq!(sinkhole_compatible_edge_ips(both.clone(), true), vec![v4]);
         // Without a sinkhole the v6 address remains a dial candidate.
         assert_eq!(sinkhole_compatible_edge_ips(both.clone(), false), both);
         // An IPv6-only answer is kept so the dial still reports its error.
-        assert_eq!(
-            sinkhole_compatible_edge_ips(vec![v6], true),
-            vec![v6]
-        );
+        assert_eq!(sinkhole_compatible_edge_ips(vec![v6], true), vec![v6]);
     }
 
     #[test]
@@ -4317,10 +4317,17 @@ mod tests {
                 d >= Duration::from_millis(960) && d <= Duration::from_millis(1440),
                 "jitter out of ±20% band: {d:?} (seed {seed})"
             );
-            assert_eq!(d, jittered_rebuild_delay(base, seed.wrapping_mul(2654435761)));
+            assert_eq!(
+                d,
+                jittered_rebuild_delay(base, seed.wrapping_mul(2654435761))
+            );
             seen.insert(d);
         }
-        assert!(seen.len() > 50, "jitter barely varies: {} distinct", seen.len());
+        assert!(
+            seen.len() > 50,
+            "jitter barely varies: {} distinct",
+            seen.len()
+        );
         assert_eq!(jittered_rebuild_delay(Duration::ZERO, 7), Duration::ZERO);
     }
 
@@ -4362,7 +4369,10 @@ mod tests {
         let second_handle = second.abort_handle();
         Engine::replace_task(&slot, second_handle.clone());
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(first.is_finished(), "previous task must be aborted on replace");
+        assert!(
+            first.is_finished(),
+            "previous task must be aborted on replace"
+        );
         assert!(!second.is_finished());
         Engine::stop_task(&slot);
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -4540,6 +4550,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
     async fn disconnect_publishes_disconnecting_while_teardown_is_in_flight() {
         // REL-W-07: hold the blocked_tun lock so disconnect() pauses inside
         // release_kill_switch; the published state must already be
@@ -4579,9 +4590,15 @@ mod tests {
         *engine.socks.lock() = Some(server);
         *engine.listeners_gen.lock() = 5;
         engine.teardown_listeners(9).await;
-        assert!(engine.socks.lock().is_some(), "stale teardown closed new slots");
+        assert!(
+            engine.socks.lock().is_some(),
+            "stale teardown closed new slots"
+        );
         engine.teardown_listeners(5).await;
-        assert!(engine.socks.lock().is_none(), "owner teardown did not close");
+        assert!(
+            engine.socks.lock().is_none(),
+            "owner teardown did not close"
+        );
     }
 
     #[test]
@@ -4601,10 +4618,7 @@ mod tests {
             body: String::new(),
         });
         assert!(!http500.terminal);
-        assert_eq!(
-            renewal_retry_delay(Some(120)),
-            Duration::from_secs(120)
-        );
+        assert_eq!(renewal_retry_delay(Some(120)), Duration::from_secs(120));
         assert_eq!(renewal_retry_delay(None), Duration::from_secs(30));
         assert_eq!(
             renewal_retry_delay(Some(999_999)),

@@ -224,9 +224,7 @@ fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
         crate::log::Layer::Security,
         "Android Keystore hooks not registered; refusing to save plaintext secrets",
     );
-    Err(anyhow::anyhow!(
-        "Android Keystore crypto not registered"
-    ))
+    Err(anyhow::anyhow!("Android Keystore crypto not registered"))
 }
 
 #[cfg(target_os = "android")]
@@ -439,13 +437,10 @@ mod tests {
         // cleanly — never UB via a null/zero-length slice. (DPAPI blobs
         // carry a header, so success with an empty decode is expected;
         // an API refusal is equally acceptable.)
-        match protect(b"") {
-            Ok(blob) => {
-                let (plain, legacy) = unprotect(&blob);
-                assert_eq!(plain, Some(Vec::new()));
-                assert!(!legacy);
-            }
-            Err(_) => {}
+        if let Ok(blob) = protect(b"") {
+            let (plain, legacy) = unprotect(&blob);
+            assert_eq!(plain, Some(Vec::new()));
+            assert!(!legacy);
         }
         assert!(dpapi_output_bytes(std::ptr::null_mut(), 0).is_empty());
         assert!(dpapi_output_bytes(std::ptr::null_mut(), 16).is_empty());

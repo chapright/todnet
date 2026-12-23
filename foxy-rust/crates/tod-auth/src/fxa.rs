@@ -567,10 +567,7 @@ pub async fn fxa_revoke_refresh_token(refresh_token: &str) -> Result<(), FxaErro
     })?;
     let status = resp.status();
     if status.is_success() {
-        tod_core::log::info_at(
-            tod_core::log::Layer::Security,
-            "FxA refresh token revoked",
-        );
+        tod_core::log::info_at(tod_core::log::Layer::Security, "FxA refresh token revoked");
         Ok(())
     } else {
         let text = resp.text().await.unwrap_or_default();
@@ -695,8 +692,21 @@ mod tests {
         // SEC-W-13: a construction failure must surface as a local error,
         // never as an empty Authorization header inside the retry closure.
         let key = [7u8; 32];
-        assert!(validate_hawk_construction("https://api.accounts.example/v1/oauth/token", "abcd", &key, "{}").is_ok());
-        assert!(hawk_header("POST", "https://api.accounts.example/v1/oauth/token", "abcd", &key, "{}").is_ok_and(|h| h.starts_with("Hawk ")));
+        assert!(validate_hawk_construction(
+            "https://api.accounts.example/v1/oauth/token",
+            "abcd",
+            &key,
+            "{}"
+        )
+        .is_ok());
+        assert!(hawk_header(
+            "POST",
+            "https://api.accounts.example/v1/oauth/token",
+            "abcd",
+            &key,
+            "{}"
+        )
+        .is_ok_and(|h| h.starts_with("Hawk ")));
         assert!(validate_hawk_construction("not a url", "abcd", &key, "{}").is_err());
         assert!(hawk_header("POST", "not a url", "abcd", &key, "{}").is_err());
     }

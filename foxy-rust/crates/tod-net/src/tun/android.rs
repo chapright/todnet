@@ -197,20 +197,18 @@ impl AsyncWrite for AndroidDevice {
                 )));
             };
             match write_ready.poll_write_ready(cx) {
-                Poll::Ready(Ok(mut guard)) => {
-                    match self.writer.lock().write(buf) {
-                        Ok(n) => return Poll::Ready(Ok(n)),
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            guard.clear_ready();
-                            continue;
-                        }
-                        Err(e) => {
-                            guard.clear_ready();
-                            return Poll::Ready(Err(e));
-                        }
+                Poll::Ready(Ok(mut guard)) => match self.writer.lock().write(buf) {
+                    Ok(n) => return Poll::Ready(Ok(n)),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        guard.clear_ready();
+                        continue;
                     }
-                }
+                    Err(e) => {
+                        guard.clear_ready();
+                        return Poll::Ready(Err(e));
+                    }
+                },
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
@@ -283,9 +281,7 @@ fn ipv4_of(ip: std::net::IpAddr) -> Option<std::net::Ipv4Addr> {
 
 /// REL-A-08: resolve configured bypass domains to IPs for per-flow
 /// matching in the Android TUN handler (flows carry bare IPs).
-async fn resolve_bypass_ips(
-    dialer: &Dialer,
-) -> std::collections::HashSet<std::net::IpAddr> {
+async fn resolve_bypass_ips(dialer: &Dialer) -> std::collections::HashSet<std::net::IpAddr> {
     let mut ips = std::collections::HashSet::new();
     for pattern in dialer.bypass_patterns() {
         let host = pattern.strip_prefix("*.").unwrap_or(&pattern).to_string();
@@ -306,7 +302,10 @@ async fn resolve_bypass_ips(
     if !ips.is_empty() {
         tod_core::log::info_at(
             tod_core::log::Layer::Network,
-            format!("tun(android): {} bypass destination IP(s) pinned", ips.len()),
+            format!(
+                "tun(android): {} bypass destination IP(s) pinned",
+                ips.len()
+            ),
         );
     }
     ips
@@ -558,12 +557,9 @@ async fn handle_tcp_android(
         if let (std::net::IpAddr::V6(client_ip), std::net::IpAddr::V6(server_ip)) =
             (client.ip(), dest.ip())
         {
-            if let Some(packet) = icmp::tcp_syn_unreachable_v6(
-                client_ip,
-                client.port(),
-                server_ip,
-                dest.port(),
-            ) {
+            if let Some(packet) =
+                icmp::tcp_syn_unreachable_v6(client_ip, client.port(), server_ip, dest.port())
+            {
                 raw.emit(&packet);
             }
         }

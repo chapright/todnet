@@ -209,7 +209,11 @@ fn call_service_establish() -> Option<std::os::unix::io::RawFd> {
 fn call_service_secret(encrypt: bool, data: &[u8]) -> Option<Vec<u8>> {
     with_service_env(|env| {
         let service = service_ref();
-        let what = if encrypt { "secretEncrypt" } else { "secretDecrypt" };
+        let what = if encrypt {
+            "secretEncrypt"
+        } else {
+            "secretDecrypt"
+        };
         // CQ-A-08: isolate the fallible JNI sequence; on any failure clear
         // the pending Java exception before this pooled Rust thread returns.
         let result = (|| -> Option<Vec<u8>> {
@@ -498,10 +502,7 @@ pub extern "system" fn Java_org_todnet_rust_TodnetVpnService_nativeBypassPackage
     mut env: jni::JNIEnv,
     _this: jni::objects::JObject,
 ) -> jni::sys::jstring {
-    let state = APP_STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let state = APP_STATE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let joined = state
         .map(|s| s.settings.get().bypass_processes.join(";"))
         .unwrap_or_default();
@@ -600,8 +601,7 @@ pub extern "system" fn Java_org_todnet_rust_TodnetTileService_nativeToggleConnec
                 tod_core::log::Layer::Platform,
                 format!("tile connect failed: {e}"),
             );
-            *TILE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(std::time::Instant::now());
+            *TILE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
         }
     });
     0
@@ -664,12 +664,10 @@ pub extern "system" fn Java_org_todnet_rust_MainActivity_nativeStart(
     // SEC-A-03: register Keystore crypto before any account load/save in
     // this boot (the service instance may not exist yet on the
     // Activity-first path; call_service_secret falls back to statics).
-    tod_core::secrets::set_android_crypto_hooks(Some(
-        tod_core::secrets::AndroidCryptoHooks {
-            encrypt: Arc::new(|data| call_service_secret(true, data)),
-            decrypt: Arc::new(|data| call_service_secret(false, data)),
-        },
-    ));
+    tod_core::secrets::set_android_crypto_hooks(Some(tod_core::secrets::AndroidCryptoHooks {
+        encrypt: Arc::new(|data| call_service_secret(true, data)),
+        decrypt: Arc::new(|data| call_service_secret(false, data)),
+    }));
 
     let _lifecycle = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     // Idempotent: an activity recreation must not spawn a second runtime
@@ -998,8 +996,7 @@ fn app_files_dir(
         return Err("files dir path is empty".to_string());
     }
     let dir = std::path::PathBuf::from(s).join("todnet");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("create_dir_all({}): {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create_dir_all({}): {e}", dir.display()))?;
     Ok(dir)
 }
 

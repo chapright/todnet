@@ -106,7 +106,7 @@ pub fn restrict_path(path: &std::path::Path) {
         SetNamedSecurityInfoW, SE_FILE_OBJECT,
     };
     use windows::Win32::Security::{
-        DACL_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        TokenUser, DACL_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     unsafe {
@@ -172,7 +172,11 @@ pub fn restrict_path(path: &std::path::Path) {
                 let _ = LocalFree(Some(HLOCAL(sd.0.cast())));
             }
             if rc.0 != 0 {
-                return Err(format!("SetNamedSecurityInfoW({}): {}", target.display(), rc.0));
+                return Err(format!(
+                    "SetNamedSecurityInfoW({}): {}",
+                    target.display(),
+                    rc.0
+                ));
             }
             Ok(())
         };
@@ -196,7 +200,10 @@ fn restrict_appdir_once(d: &std::path::Path) {
     use std::sync::Mutex as StdMutex;
     static DONE: OnceLock<StdMutex<HashSet<PathBuf>>> = OnceLock::new();
     let set = DONE.get_or_init(|| StdMutex::new(HashSet::new()));
-    let fresh = set.lock().map(|mut g| g.insert(d.to_path_buf())).unwrap_or(false);
+    let fresh = set
+        .lock()
+        .map(|mut g| g.insert(d.to_path_buf()))
+        .unwrap_or(false);
     if fresh {
         restrict_path(d);
         let token_file = d.join("api-token");

@@ -1105,8 +1105,7 @@ pub fn unblock_ipv6() {
 /// interface, silently leaking IPv6.
 fn set_ipv6_interface_metric(if_index: u32, metric: u32) -> Result<(), String> {
     use windows::Win32::NetworkManagement::IpHelper::{
-        ConvertInterfaceIndexToLuid, GetIpInterfaceEntry, SetIpInterfaceEntry,
-        MIB_IPINTERFACE_ROW,
+        ConvertInterfaceIndexToLuid, GetIpInterfaceEntry, SetIpInterfaceEntry, MIB_IPINTERFACE_ROW,
     };
     let mut luid = windows::Win32::NetworkManagement::Ndis::NET_LUID_LH::default();
     let rc = unsafe { ConvertInterfaceIndexToLuid(if_index, &mut luid) };
@@ -1140,9 +1139,8 @@ fn ipv6_sinkhole_wins(if_index: u32) -> Result<bool, String> {
     use windows::Win32::NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2};
     let destination = sock6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888));
     let mut best = MIB_IPFORWARD_ROW2::default();
-    let mut source = unsafe {
-        std::mem::zeroed::<windows::Win32::Networking::WinSock::SOCKADDR_INET>()
-    };
+    let mut source =
+        unsafe { std::mem::zeroed::<windows::Win32::Networking::WinSock::SOCKADDR_INET>() };
     let rc = unsafe { GetBestRoute2(None, 0, None, &destination, 0, &mut best, &mut source) };
     if rc.0 != 0 {
         return Err(format!("GetBestRoute2(v6): {}", rc.0));
@@ -1245,14 +1243,7 @@ pub fn add_ipv6_sinkhole(if_index: u32) -> Result<(), String> {
                     // below decides whether the sinkhole actually wins.
                     let _ = run_hidden(
                         "netsh",
-                        &[
-                            "interface",
-                            "ipv6",
-                            "set",
-                            "interface",
-                            iface,
-                            "metric=1",
-                        ],
+                        &["interface", "ipv6", "set", "interface", iface, "metric=1"],
                     );
                     installed = true;
                     break;
@@ -1626,8 +1617,7 @@ pub async fn pin_bypass_hosts(hosts: &[String], gateway: Ipv4Addr, if_index: u32
     if hostnames.is_empty() {
         return Vec::new();
     }
-    let resolved =
-        map_concurrent(hostnames, BYPASS_RESOLVE_FANOUT, resolve_bypass_host).await;
+    let resolved = map_concurrent(hostnames, BYPASS_RESOLVE_FANOUT, resolve_bypass_host).await;
     let mut addresses: Vec<(String, Ipv4Addr)> = Vec::new();
     let mut seen_addrs = std::collections::HashSet::new();
     for (host, result) in resolved {
@@ -1793,8 +1783,14 @@ mod tests {
             &mk(ADAPTER_NAME, true, 131, gw),
             ADAPTER_NAME
         ));
-        assert!(!adapter_counts_as_physical(&mk("Loopback", true, 24, gw), ADAPTER_NAME));
-        assert!(!adapter_counts_as_physical(&mk("Wi-Fi", false, 71, gw), ADAPTER_NAME));
+        assert!(!adapter_counts_as_physical(
+            &mk("Loopback", true, 24, gw),
+            ADAPTER_NAME
+        ));
+        assert!(!adapter_counts_as_physical(
+            &mk("Wi-Fi", false, 71, gw),
+            ADAPTER_NAME
+        ));
         assert!(!adapter_counts_as_physical(
             &mk("Wi-Fi", true, 71, None),
             ADAPTER_NAME
@@ -1816,10 +1812,10 @@ mod tests {
         assert_eq!(routes[0].gateway, Ipv4Addr::new(192, 168, 1, 1));
         assert_eq!(routes[0].metric, 25);
         assert!(parse_persisted_routes(b"not json").is_err());
-        assert!(parse_persisted_routes(
-            br#"[{"if_index":7,"gateway":"999.1.1.1","metric":25}]"#
-        )
-        .is_err());
+        assert!(
+            parse_persisted_routes(br#"[{"if_index":7,"gateway":"999.1.1.1","metric":25}]"#)
+                .is_err()
+        );
         assert!(parse_persisted_routes(b"[]").expect("empty").is_empty());
     }
 
@@ -1856,10 +1852,7 @@ mod tests {
         ];
         assert_eq!(
             bypass_hostnames(&raw),
-            vec![
-                "Example.COM".to_string(),
-                "cdn.example.org".to_string()
-            ]
+            vec!["Example.COM".to_string(), "cdn.example.org".to_string()]
         );
     }
 

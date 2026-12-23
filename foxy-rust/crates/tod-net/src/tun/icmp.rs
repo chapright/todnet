@@ -46,6 +46,12 @@ impl RefusalThrottle {
     }
 }
 
+impl Default for RefusalThrottle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 const ICMP_DEST_UNREACHABLE: u8 = 3;
 const ICMP_PORT_UNREACHABLE: u8 = 3;
 const IP_PROTO_ICMP: u8 = 1;

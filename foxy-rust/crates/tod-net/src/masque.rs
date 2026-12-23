@@ -365,7 +365,10 @@ async fn acquire_stream_slot(
             TryAcquire::Acquired(permit) => return Ok(permit),
             TryAcquire::NoStreams => return Err(SlotError::NoStreams),
             TryAcquire::Full { active, limit } => {
-                if tokio::time::timeout_at(wait_deadline, notified).await.is_err() {
+                if tokio::time::timeout_at(wait_deadline, notified)
+                    .await
+                    .is_err()
+                {
                     return Err(SlotError::Full { active, limit });
                 }
             }
@@ -852,7 +855,7 @@ pub async fn dial_h2(
         let started = std::time::Instant::now();
         let result = drive_h2_connection(connection, conn_gate, conn_host).await;
         // h2's Debug/Display representations may contain raw remote debug
-                                       // bytes. Log only the protocol reason, never the opaque payload.
+        // bytes. Log only the protocol reason, never the opaque payload.
         let outcome = match &result {
             Ok(()) => "ok".to_string(),
             Err(error) => format!("reason={:?}", error.reason()),
@@ -1572,14 +1575,8 @@ mod tests {
         // RES-A-04: Android 90 s (well under the edge's few-minutes idle
         // reap, 1/3 the radio promotions), desktop 30 s; TCP keepalive
         // idle always sits one period + 30 s out (backstop only).
-        assert_eq!(
-            periodic_ping_for_android(true),
-            Duration::from_secs(90)
-        );
-        assert_eq!(
-            periodic_ping_for_android(false),
-            Duration::from_secs(30)
-        );
+        assert_eq!(periodic_ping_for_android(true), Duration::from_secs(90));
+        assert_eq!(periodic_ping_for_android(false), Duration::from_secs(30));
         assert_eq!(
             tcp_keepalive_idle(),
             periodic_ping_period() + Duration::from_secs(30)
@@ -1749,11 +1746,7 @@ mod tests {
         ));
         let gate2 = gate.clone();
         let waiter = tokio::spawn(async move {
-            acquire_stream_slot(
-                &gate2,
-                tokio::time::Instant::now() + Duration::from_secs(2),
-            )
-            .await
+            acquire_stream_slot(&gate2, tokio::time::Instant::now() + Duration::from_secs(2)).await
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         drop(second);

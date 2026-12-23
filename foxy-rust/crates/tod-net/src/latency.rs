@@ -540,7 +540,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let host_port = format!("127.0.0.1:{}", addr.port());
-        let measured = measure_edge_latency(&host_port).await.expect("probe result");
+        let measured = measure_edge_latency(&host_port)
+            .await
+            .expect("probe result");
         assert!(measured >= 1, "measured={measured}");
     }
 

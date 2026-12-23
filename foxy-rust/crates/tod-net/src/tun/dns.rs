@@ -349,7 +349,7 @@ impl Drop for DnsRelay {
         let mut slot = ACTIVE_RELAY.lock();
         if slot
             .as_ref()
-            .is_some_and(|weak| weak.as_ptr() == self as *const DnsRelay)
+            .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), self))
         {
             *slot = None;
         }
@@ -436,10 +436,7 @@ impl DnsRelay {
                         }
                         tod_core::log::debug_at(
                             tod_core::log::Layer::Network,
-                            format!(
-                                "DNS-over-HTTPS warmup failed host={host}: {}",
-                                e.message()
-                            ),
+                            format!("DNS-over-HTTPS warmup failed host={host}: {}", e.message()),
                         );
                     }
                 }

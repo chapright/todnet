@@ -1,4 +1,4 @@
-﻿//! HTTP proxy on 127.0.0.1: `CONNECT` for TLS and absolute-form for plain
+//! HTTP proxy on 127.0.0.1: `CONNECT` for TLS and absolute-form for plain
 //! HTTP. Matches Go `internal/engine/httpproxy.go` while keeping request
 //! framing and end-to-end headers intact.
 
@@ -401,17 +401,28 @@ async fn handle_plain_http(
         let tun = tunnel.as_mut().expect("tunnel just dialled");
         let client_ka = request_keep_alive(&cur_head);
         let forward_head = build_forward_head(&cur_head, &cur_target, cur_framing, client_ka);
-        if write_counted_dir(tun.get_mut(), forward_head.as_bytes(), &stats, ByteDirection::Up)
-            .await
-            .is_err()
+        if write_counted_dir(
+            tun.get_mut(),
+            forward_head.as_bytes(),
+            &stats,
+            ByteDirection::Up,
+        )
+        .await
+        .is_err()
         {
             break;
         }
         let body_err = match cur_framing {
             BodyFraming::None => Ok(()),
             BodyFraming::ContentLength(length) => {
-                relay_fixed_body(&mut reader, tun.get_mut(), length, &stats, ByteDirection::Up)
-                    .await
+                relay_fixed_body(
+                    &mut reader,
+                    tun.get_mut(),
+                    length,
+                    &stats,
+                    ByteDirection::Up,
+                )
+                .await
             }
             BodyFraming::Chunked => {
                 relay_chunked_body(&mut reader, tun.get_mut(), &stats, ByteDirection::Up).await
@@ -473,9 +484,7 @@ async fn handle_plain_http(
             RespBody::Chunked => {
                 relay_chunked_body(tun, reader.get_mut(), &stats, ByteDirection::Down).await
             }
-            RespBody::Close => {
-                relay_until_eof(tun, reader.get_mut(), &stats).await
-            }
+            RespBody::Close => relay_until_eof(tun, reader.get_mut(), &stats).await,
         };
         if relay_err.is_err() {
             break;
@@ -487,20 +496,16 @@ async fn handle_plain_http(
         }
 
         // Next sequential request on the same client connection.
-        let next_head = match tokio::time::timeout(
-            HEADER_TIMEOUT,
-            read_request_head(&mut reader),
-        )
-        .await
-        {
-            Ok(Ok(h)) => h,
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Ok(Err(_)) => {
-                let _ = reject(&mut reader, "400 Bad Request", "malformed HTTP request").await;
-                break;
-            }
-            Err(_) => break,
-        };
+        let next_head =
+            match tokio::time::timeout(HEADER_TIMEOUT, read_request_head(&mut reader)).await {
+                Ok(Ok(h)) => h,
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Ok(Err(_)) => {
+                    let _ = reject(&mut reader, "400 Bad Request", "malformed HTTP request").await;
+                    break;
+                }
+                Err(_) => break,
+            };
         if next_head.method == "CONNECT" {
             break;
         }
@@ -547,15 +552,15 @@ async fn handle_plain_http(
             .await;
             break;
         }
-        if wants_continue && next_framing != BodyFraming::None {
-            if reader
+        if wants_continue
+            && next_framing != BodyFraming::None
+            && reader
                 .get_mut()
                 .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
                 .await
                 .is_err()
-            {
-                break;
-            }
+        {
+            break;
         }
         cur_head = next_head;
         cur_target = next_target;
@@ -619,15 +624,17 @@ where
         }
     };
     let status = {
-        let text = std::str::from_utf8(&line)
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid status line"))?;
+        let text = std::str::from_utf8(&line).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid status line")
+        })?;
         let mut parts = text.split_ascii_whitespace();
         let _version = parts.next();
-        let code = parts
-            .next()
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing status code"))?;
-        code.parse::<u16>()
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid status code"))?
+        let code = parts.next().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "missing status code")
+        })?;
+        code.parse::<u16>().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid status code")
+        })?
     };
     raw.extend_from_slice(&line);
     let mut headers = Vec::new();
@@ -642,7 +649,10 @@ where
             std::io::Error::new(std::io::ErrorKind::TimedOut, "response headers timed out")
         })??
         .ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated response headers")
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated response headers",
+            )
         })?;
         total = total.saturating_add(raw_line.len());
         if total > MAX_HEADER_BYTES {
@@ -1453,9 +1463,7 @@ mod tests {
         let mut empty = tokio::io::BufReader::new(std::io::Cursor::new(Vec::<u8>::new()));
         assert!(read_response_head(&mut empty).await.unwrap().is_none());
 
-        let mut bad = tokio::io::BufReader::new(std::io::Cursor::new(
-            b"garbage\r\n\r\n".to_vec(),
-        ));
+        let mut bad = tokio::io::BufReader::new(std::io::Cursor::new(b"garbage\r\n\r\n".to_vec()));
         assert!(read_response_head(&mut bad).await.is_err());
     }
 
