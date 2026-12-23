@@ -846,6 +846,10 @@ pub struct Engine {
     live_kill_switch: Mutex<Option<bool>>,
     /// Single-flight guard for the intended-config retry loop.
     intended_retry_running: AtomicBool,
+    /// Captured Tokio runtime handle so non-reactor OS threads (Windows
+    /// netwatch, Android NetworkCallback JNI) can schedule intended-config
+    /// retries without panicking in `tokio::spawn` under `panic = "abort"`.
+    runtime: Mutex<Option<tokio::runtime::Handle>>,
     /// Edge to use for the next rebuild, set by egress-timeout rotation.
     next_rebuild_location: Mutex<Option<Location>>,
     /// IPs resolved for the pending rotation target while the old session
@@ -1214,6 +1218,7 @@ impl Engine {
             last_guardian_error: Mutex::new(None),
             live_kill_switch: Mutex::new(None),
             intended_retry_running: AtomicBool::new(false),
+            runtime: Mutex::new(tokio::runtime::Handle::try_current().ok()),
             next_rebuild_location: Mutex::new(None),
             next_rebuild_ips: Mutex::new(None),
             last_edge_ips: Mutex::new(None),
@@ -2152,6 +2157,9 @@ impl Engine {
         // edge-failure teardown (REL-W-02); cleared on disconnect or a
         // fresh user connect.
         *self.intended_config.lock() = Some(cfg.clone());
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            *self.runtime.lock() = Some(h);
+        }
         // REL-A-01: persist across process death (Android boot honours it).
         #[cfg(target_os = "android")]
         write_intended_marker(cfg.kill_switch);
@@ -3381,14 +3389,31 @@ impl Engine {
     /// Single-flight; stops on disconnect (intended cleared), on leaving
     /// `Error`, on success, or after ~10 minutes of attempts.
     fn maybe_spawn_intended_retry(self: &Arc<Self>) {
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            *self.runtime.lock() = Some(h);
+        }
         if self.intended_config.lock().is_none() {
             return;
         }
         if self.intended_retry_running.swap(true, Ordering::SeqCst) {
             return;
         }
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(h) => h,
+            Err(_) => match self.runtime.lock().clone() {
+                Some(h) => h,
+                None => {
+                    self.intended_retry_running.store(false, Ordering::SeqCst);
+                    tod_core::log::warn_at(
+                        tod_core::log::Layer::Session,
+                        "intended-config auto-retry skipped: no Tokio runtime handle available",
+                    );
+                    return;
+                }
+            },
+        };
         let engine = self.clone();
-        tokio::spawn(async move {
+        handle.spawn(async move {
             let started = std::time::Instant::now();
             loop {
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -4732,5 +4757,21 @@ mod tests {
             "2027-01-01T00:00:00.000Z"
         ));
         assert!(quota_hint_current(Some("2026-01-01T00:00:00+00:00"), ""));
+    }
+
+    #[test]
+    fn maybe_spawn_intended_retry_from_non_tokio_thread_never_panics() {
+        let engine = Engine::new();
+        *engine.intended_config.lock() = Some(minimal_connect_config());
+        let eng = engine.clone();
+        std::thread::spawn(move || {
+            eng.maybe_spawn_intended_retry();
+        })
+        .join()
+        .expect("calling maybe_spawn_intended_retry off-runtime must not panic");
+        assert!(
+            !engine.intended_retry_running.load(Ordering::SeqCst),
+            "guard must reset when no runtime handle is available"
+        );
     }
 }
