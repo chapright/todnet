@@ -97,13 +97,27 @@ jobs:
           cargo clippy --locked -p todnet-android --lib --target aarch64-linux-android -- -D warnings
       - name: Compile Java sources (--release 11)
         run: |
-          mkdir -p /tmp/todnet-classes
+          AAPT2="$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt2"
+          STAGE=/tmp/todnet-stage
+          rm -rf "$STAGE" /tmp/todnet-classes
+          mkdir -p "$STAGE/gen" /tmp/todnet-classes
+          sed -e 's/__VERSION_CODE__/1/g' -e 's/__VERSION_NAME__/0.0.0-ci/g' \
+            apps/android/AndroidManifest.xml > "$STAGE/AndroidManifest.xml"
+          "$AAPT2" compile --dir apps/android/res -o "$STAGE/res.zip"
+          "$AAPT2" link -o "$STAGE/unsigned.apk" \
+            -I "$ANDROID_SDK_ROOT/platforms/android-35/android.jar" \
+            --manifest "$STAGE/AndroidManifest.xml" \
+            --java "$STAGE/gen" \
+            --min-sdk-version 26 --target-sdk-version 35 \
+            "$STAGE/res.zip"
           javac --release 11 -Xlint:all \
             -cp "$ANDROID_SDK_ROOT/platforms/android-35/android.jar" \
-            -sourcepath apps/android/java \
+            -sourcepath "apps/android/java:$STAGE/gen" \
             -d /tmp/todnet-classes \
             apps/android/java/org/todnet/rust/MainActivity.java \
-            apps/android/java/org/todnet/rust/TodnetVpnService.java
+            apps/android/java/org/todnet/rust/TodnetTileService.java \
+            apps/android/java/org/todnet/rust/TodnetVpnService.java \
+            "$STAGE/gen/org/todnet/rust/R.java"
 
   smoke:
     name: Headless control-plane smoke test
