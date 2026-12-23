@@ -21,6 +21,9 @@ jobs:
           workspaces: foxy-rust
       - name: Format
         run: cargo fmt --all -- --check
+      - name: Ensure ipstack examples dir (upstream build.rs workaround)
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path target/debug/examples | Out-Null
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
@@ -133,7 +136,10 @@ jobs:
         with:
           workspaces: foxy-rust
       - name: Build headless-capable binary
-        run: cargo build -p todnet-windows
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path target/debug/examples | Out-Null
+          cargo build -p todnet-windows
       - name: Smoke test
         shell: pwsh
         run: ./tools/smoke-test.ps1
@@ -178,7 +184,9 @@ jobs:
           [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\todnet-cert.pfx", [Convert]::FromBase64String($env:TODNET_CERT_BASE64))
       - name: Build and sign release artifacts
         shell: pwsh
-        run: ./tools/build-release.ps1 -CertificatePath "$env:RUNNER_TEMP\todnet-cert.pfx"
+        run: |
+          New-Item -ItemType Directory -Force -Path target/release/examples | Out-Null
+          ./tools/build-release.ps1 -CertificatePath "$env:RUNNER_TEMP\todnet-cert.pfx"
       - name: Smoke test the signed executable
         shell: pwsh
         run: ./tools/smoke-test.ps1 -Exe ./dist/Todnet.exe
