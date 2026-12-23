@@ -199,7 +199,15 @@ async fn main() -> anyhow::Result<()> {
                         ),
                     }
                 }
-                let _ = std::fs::remove_file(marker_path);
+                if let Err(e) = std::fs::remove_file(marker_path) {
+                    tod_core::log::warn_at(
+                        tod_core::log::Layer::Platform,
+                        format!(
+                            "could not remove installer marker {} (re-run elevated if under Program Files): {e}",
+                            marker_path.display()
+                        ),
+                    );
+                }
             }
         }
         let want = settings.get().launch_at_startup;
@@ -423,7 +431,15 @@ fn request_quit_via_api() -> bool {
     use std::io::{Read, Write};
     let addr = match std::fs::read_to_string(tod_core::appdir::path("port")) {
         Ok(a) => a.trim().to_string(),
-        Err(_) => return false,
+        Err(_) => {
+            // Even without a port file, a GUI instance may still own a window.
+            #[cfg(windows)]
+            {
+                return win32::request_quit_via_window();
+            }
+            #[cfg(not(windows))]
+            return false;
+        }
     };
     let token =
         match std::fs::read_to_string(tod_core::appdir::path(tod_api::server::API_TOKEN_FILE)) {
