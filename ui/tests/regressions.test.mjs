@@ -415,7 +415,7 @@ test('installer waits for old process exit and warns on downgrade (PLT-W-16)', (
   assert.match(iss, /already installed\. This installer is version/);
   assert.match(iss, /MB_YESNO\) = IDNO/);
   const ci = readFileSync(
-    resolve(uiRoot, '../../.github/workflows/ci.yml'),
+    resolve(uiRoot, '../.github/workflows/ci.yml'),
     'utf8',
   );
   assert.match(ci, /autostart Run value remains after uninstall/);

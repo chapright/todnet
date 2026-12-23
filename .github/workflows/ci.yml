@@ -8,17 +8,12 @@ jobs:
   rust:
     name: Rust (fmt, clippy, tests)
     runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: foxy-rust
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: foxy-rust
       - name: Format
         run: cargo fmt --all -- --check
       - name: Ensure ipstack examples dir (upstream build.rs workaround)
@@ -32,9 +27,6 @@ jobs:
   web:
     name: Web UI regressions
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: foxy-rust
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -46,9 +38,6 @@ jobs:
   android:
     name: Android cross-compile & Java checks
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: foxy-rust
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -60,8 +49,6 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: foxy-rust
       - name: Set up Android SDK & NDK
         run: |
           SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
@@ -126,15 +113,10 @@ jobs:
     name: Headless control-plane smoke test
     runs-on: windows-latest
     needs: rust
-    defaults:
-      run:
-        working-directory: foxy-rust
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: foxy-rust
       - name: Build headless-capable binary
         shell: pwsh
         run: |
@@ -147,9 +129,6 @@ jobs:
   audit:
     name: Dependency audit
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: foxy-rust
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -163,9 +142,6 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     needs: [rust, web, smoke, audit]
-    defaults:
-      run:
-        working-directory: foxy-rust
     env:
       TODNET_CERT_PASSWORD: ${{ secrets.TODNET_CERT_PASSWORD }}
       TODNET_CERT_BASE64: ${{ secrets.TODNET_CERT_BASE64 }}
@@ -173,8 +149,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: foxy-rust
       - name: Decode signing certificate
         shell: pwsh
         run: |
@@ -229,28 +203,25 @@ jobs:
         with:
           name: todnet-windows-release
           path: |
-            foxy-rust/dist/Todnet.exe
-            foxy-rust/dist/Todnet-*-windows-x64.zip
-            foxy-rust/dist/Todnet-*-setup.exe
-            foxy-rust/dist/SHA256SUMS.txt
+            dist/Todnet.exe
+            dist/Todnet-*-windows-x64.zip
+            dist/Todnet-*-setup.exe
+            dist/SHA256SUMS.txt
           if-no-files-found: error
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            foxy-rust/dist/Todnet.exe
-            foxy-rust/dist/Todnet-*-windows-x64.zip
-            foxy-rust/dist/Todnet-*-setup.exe
-            foxy-rust/dist/SHA256SUMS.txt
+            dist/Todnet.exe
+            dist/Todnet-*-windows-x64.zip
+            dist/Todnet-*-setup.exe
+            dist/SHA256SUMS.txt
 
   android-release:
     name: Signed Android release
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     needs: release
-    defaults:
-      run:
-        working-directory: foxy-rust
     env:
       TODNET_ANDROID_STORE_PASS: ${{ secrets.TODNET_ANDROID_STORE_PASS }}
       TODNET_ANDROID_KEY_PASS: ${{ secrets.TODNET_ANDROID_KEY_PASS }}
@@ -266,12 +237,23 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: foxy-rust
       - name: Set up Android SDK & NDK
-        uses: android-actions/setup-android@v3
+        shell: bash
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then
+            echo "ANDROID_SDK_ROOT/ANDROID_HOME not found on runner" >&2
+            exit 1
+          fi
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
       - name: Install Android platform 35 & NDK
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+        shell: bash
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
       - name: Decode Android keystore
         shell: pwsh
         run: |

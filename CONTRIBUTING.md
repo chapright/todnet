@@ -5,17 +5,16 @@ workflow so changes stay reviewable and the app stays releasable.
 
 ## Before you start
 
-- Read `foxy-rust/README.md` for the architecture and `foxy-rust/ROADMAP.md`
+- Read `README.md` for the architecture and `ROADMAP.md`
   for the current phase and what is deliberately deferred.
 - The repo is a Cargo workspace (`tod-core`, `tod-auth`, `tod-net`,
-  `tod-api`, two shells). Run all Cargo commands from `foxy-rust/`.
+  `tod-api`, two shells). Run all Cargo commands from the repository root.
 - The web UI is vanilla JS embedded into the binary with `rust_embed`, so a
   web change requires rebuilding the Rust binary to see it in the app.
 
 ## Local checks (run all of them)
 
 ```powershell
-cd foxy-rust
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
