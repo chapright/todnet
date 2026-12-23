@@ -862,6 +862,12 @@ pub struct Engine {
     last_pass: Mutex<Option<tod_auth::ProxyPassInfo>>,
     /// Background task that renews the proxy pass shortly before expiry.
     pass_renewal: Mutex<Option<tokio::task::AbortHandle>>,
+    /// CQ-W-11: stored handles for the other background spawns (previously
+    /// fire-and-forget): abort-before-spawn on replacement, aborted on
+    /// disconnect — a wedged watcher can no longer leak with the Arc<Engine>.
+    session_watch: Mutex<Option<tokio::task::AbortHandle>>,
+    exit_verify: Mutex<Option<tokio::task::AbortHandle>>,
+    edge_rotation: Mutex<Option<tokio::task::AbortHandle>>,
     /// Allowance anchor: (bytes remaining, transferred-bytes counter at
     /// anchor time). Guardian reports the plan ceiling on every pass, not
     /// a decremented remaining figure, so the displayed allowance is this
@@ -1122,8 +1128,12 @@ impl Engine {
     /// rotations are rate-limited so a single dead destination cannot
     /// flap the whole tunnel.
     fn request_edge_rotation(self: &Arc<Self>, authority: String) {
+        // CQ-W-11(b): abort-before-spawn — a second rotation request
+        // supersedes any still-resolving previous one (cooldown re-checks
+        // inside also bound duplicates).
+        Self::stop_task(&self.edge_rotation);
         let engine = self.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let (alternate, tun_mode) = {
                 let Some(cfg) = engine.last_config.lock().clone() else {
                     return;
@@ -1212,6 +1222,7 @@ impl Engine {
                 session.close();
             }
         });
+        Self::replace_task(&self.edge_rotation, handle.abort_handle());
     }
 
     fn new_inner() -> Self {
@@ -1258,6 +1269,9 @@ impl Engine {
             network_available: AtomicBool::new(true),
             last_pass: Mutex::new(None),
             pass_renewal: Mutex::new(None),
+            session_watch: Mutex::new(None),
+            exit_verify: Mutex::new(None),
+            edge_rotation: Mutex::new(None),
             quota_anchor: Mutex::new(None),
         }
     }
@@ -2261,6 +2275,9 @@ impl Engine {
     /// publish the result for `gen`. A probe that finishes after the tunnel
     /// was replaced must not overwrite the newer status.
     fn spawn_exit_verification(self: &Arc<Self>, gen: u64, verify: bool) {
+        // CQ-W-11(b): a superseded probe is aborted, never left to write
+        // (its gen guard also covers this, belt and braces).
+        Self::stop_task(&self.exit_verify);
         if !verify {
             self.update_status(|st| {
                 st.verifying = false;
@@ -2291,7 +2308,7 @@ impl Engine {
             );
             return;
         }
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let result = if use_direct {
                 verify_exit_direct().await
@@ -2330,6 +2347,7 @@ impl Engine {
                 }
             }
         });
+        Self::replace_task(&self.exit_verify, handle.abort_handle());
     }
 
     /// Watch the exact HTTP/2 session that was published for this
@@ -2337,10 +2355,12 @@ impl Engine {
     /// the pointer and generation checks ensure it cannot tear down the
     /// newer connection.
     fn watch_session(self: &Arc<Self>, gen: u64, session: Arc<MasqueSession>) {
+        // CQ-W-11(b): abort-before-spawn for the previous session's watcher.
+        Self::stop_task(&self.session_watch);
         let mut dead = session.dead_receiver();
         let engine = self.clone();
         let born = std::time::Instant::now();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             loop {
                 if *dead.borrow_and_update() {
                     break;
@@ -2353,6 +2373,7 @@ impl Engine {
                 .handle_session_death(gen, session, born.elapsed())
                 .await;
         });
+        Self::replace_task(&self.session_watch, handle.abort_handle());
     }
 
     async fn handle_session_death(
@@ -3072,6 +3093,10 @@ impl Engine {
     ) {
         #[cfg(not(target_os = "windows"))]
         let _ = tun_mode;
+        // CQ-W-11(a): abort-before-spawn — the previous renewal task is
+        // stopped before the new one starts, so the two never race a
+        // Guardian fetch/update_token for the same generation.
+        self.stop_pass_renewal();
         let engine = self.clone();
         let handle = tokio::spawn(async move {
             let mut expires = pass.expires_at();
@@ -3257,11 +3282,7 @@ impl Engine {
                 }
             }
         });
-        let mut slot = self.pass_renewal.lock();
-        if let Some(previous) = slot.take() {
-            previous.abort();
-        }
-        *slot = Some(handle.abort_handle());
+        *self.pass_renewal.lock() = Some(handle.abort_handle());
     }
 
     /// Stop the background pass renewal (disconnect and hard failures).
@@ -3269,6 +3290,33 @@ impl Engine {
         if let Some(handle) = self.pass_renewal.lock().take() {
             handle.abort();
         }
+    }
+
+    /// CQ-W-11: abort the previous task in `slot` BEFORE storing its
+    /// replacement (abort-before-spawn ordering at the call sites), so two
+    /// same-purpose tasks are never live together.
+    fn replace_task(
+        slot: &Mutex<Option<tokio::task::AbortHandle>>,
+        handle: tokio::task::AbortHandle,
+    ) {
+        if let Some(previous) = slot.lock().take() {
+            previous.abort();
+        }
+        *slot.lock() = Some(handle);
+    }
+
+    fn stop_task(slot: &Mutex<Option<tokio::task::AbortHandle>>) {
+        if let Some(handle) = slot.lock().take() {
+            handle.abort();
+        }
+    }
+
+    /// CQ-W-11: abort every stored background task (disconnect path).
+    fn stop_background_tasks(&self) {
+        self.stop_pass_renewal();
+        Self::stop_task(&self.session_watch);
+        Self::stop_task(&self.exit_verify);
+        Self::stop_task(&self.edge_rotation);
     }
 
     pub async fn disconnect(&self) {
@@ -3321,7 +3369,9 @@ impl Engine {
         self.next_rebuild_location.lock().take();
         self.next_rebuild_ips.lock().take();
         self.last_edge_ips.lock().take();
-        self.stop_pass_renewal();
+        // CQ-W-11: abort renewal + session watcher + exit probe + rotation
+        // (past the generation guard, so a newer connect's tasks survive).
+        self.stop_background_tasks();
         self.rapid_deaths.store(0, Ordering::Relaxed);
         self.stats.reset();
         *self.quota_anchor.lock() = None;
@@ -4315,6 +4365,30 @@ mod tests {
             rebuild_remaining(std::time::Instant::now() - Duration::from_secs(1)),
             Duration::ZERO
         );
+    }
+
+    #[tokio::test]
+    async fn replace_task_aborts_previous_and_stop_clears() {
+        // CQ-W-11: abort-before-spawn semantics — storing a replacement
+        // aborts the previous task; stopping leaves the slot empty.
+        let slot: Mutex<Option<tokio::task::AbortHandle>> = Mutex::new(None);
+        let first = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+        });
+        let first_handle = first.abort_handle();
+        Engine::replace_task(&slot, first_handle);
+        let second = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+        });
+        let second_handle = second.abort_handle();
+        Engine::replace_task(&slot, second_handle.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(first.is_finished(), "previous task must be aborted on replace");
+        assert!(!second.is_finished());
+        Engine::stop_task(&slot);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(second.is_finished(), "stop_task must abort the stored task");
+        assert!(slot.lock().is_none());
     }
 
     #[test]
