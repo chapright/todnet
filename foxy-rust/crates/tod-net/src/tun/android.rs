@@ -198,12 +198,17 @@ impl AsyncWrite for AndroidDevice {
             };
             match write_ready.poll_write_ready(cx) {
                 Poll::Ready(Ok(mut guard)) => {
-                    guard.clear_ready();
                     match self.writer.lock().write(buf) {
                         Ok(n) => return Poll::Ready(Ok(n)),
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                        Err(e) => return Poll::Ready(Err(e)),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            guard.clear_ready();
+                            continue;
+                        }
+                        Err(e) => {
+                            guard.clear_ready();
+                            return Poll::Ready(Err(e));
+                        }
                     }
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),

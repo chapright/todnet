@@ -170,12 +170,10 @@ where
     // release_capacity/WINDOW_UPDATE traffic per 8KB chunk adds noticeable
     // overhead at high RTT. Counting still happens in the writer, after
     // successful writes only.
-    // 16KiB on Android (128KiB->32KiB per flow pair on phones); 64KiB desktop.
-    const COPY_BUF: usize = if cfg!(target_os = "android") {
-        16 * 1024
-    } else {
-        64 * 1024
-    };
+    // 64KiB on both desktop and Android: avoids 4x extra HTTP/2 WINDOW_UPDATE
+    // and lock/syscall cycles per MiB on mobile downloads (each flow pair is
+    // 128KiB, negligible on modern phones).
+    const COPY_BUF: usize = 64 * 1024;
     let mut buffer = vec![0u8; COPY_BUF];
     let mut total: u64 = 0;
     let result = loop {
