@@ -1,4 +1,4 @@
-//! HTTP proxy on 127.0.0.1: `CONNECT` for TLS and absolute-form for plain
+﻿//! HTTP proxy on 127.0.0.1: `CONNECT` for TLS and absolute-form for plain
 //! HTTP. Matches Go `internal/engine/httpproxy.go` while keeping request
 //! framing and end-to-end headers intact.
 
@@ -344,97 +344,354 @@ async fn handle_plain_http(
     started: std::time::Instant,
     client_exe: Option<String>,
 ) -> std::io::Result<()> {
-    let authority = target.authority.clone();
-    let mut tunnel = match dialer
-        .dial_for_process(authority.clone(), flow_id, client_exe)
-        .await
-    {
-        Ok(tunnel) => tunnel,
-        Err(error) => {
-            tod_core::log::warn_at(
-                tod_core::log::Layer::Session,
-                format!("flow={flow_id} HTTP proxy target={authority} failed: {error}"),
-            );
-            reject(
-                &mut reader,
-                "502 Bad Gateway",
-                "the upstream connection could not be opened",
-            )
-            .await?;
-            return Ok(());
-        }
-    };
-
-    let forward_head = build_forward_head(&head, &target, framing);
+    // SPD-W-07: sequential requests on one client connection reuse the
+    // tunnel (and the client socket) when both sides keep the connection
+    // alive and the response framing is known â€” previously every plain
+    // HTTP request paid Connection: close + a fresh MASQUE CONNECT.
+    // Any framing surprise (close-delimited body, Connection: close,
+    // origin EOF) ends the loop after that response, exactly as before.
     let _connection = stats.connection();
-    write_counted(&mut tunnel, forward_head.as_bytes(), &stats).await?;
-    match framing {
-        BodyFraming::None => {}
-        BodyFraming::ContentLength(length) => {
-            relay_fixed_body(&mut reader, &mut tunnel, length, &stats).await?;
-        }
-        BodyFraming::Chunked => {
-            relay_chunked_body(&mut reader, &mut tunnel, &stats).await?;
-        }
-    }
+    let mut tunnel: Option<BufReader<crate::engine::AnyStream>> = None;
+    let mut tunnel_authority = String::new();
+    let mut cur_head = head;
+    let mut cur_target = target;
+    let mut cur_framing = framing;
+    let mut served: u64 = 0;
 
-    // Exactly one request has been relayed. Nothing more is read from the
-    // client, so a pipelined second request stays in the local buffer and
-    // can never reach the origin.
-    //
-    // The upstream write side is deliberately left open: the MASQUE tunnel
-    // carries the TCP stream in both directions and ending the request
-    // stream would tear the whole tunnel down before the response arrived.
-    // The forwarded request already carries `Connection: close`, so the
-    // origin ends the response and the copy below finishes on EOF.
-    let mut client = reader.into_inner();
-    // Copy with a per-read idle timeout rather than a total cap: a steady
-    // download may run for minutes, but a stalled origin must not hold the
-    // task forever.
-    let mut writer = crate::stats::CountingWriter::new(&mut client, &stats, ByteDirection::Down);
-    let mut buffer = vec![0u8; COPY_BUFFER];
-    let mut down: u64 = 0;
     loop {
-        match tokio::time::timeout(RESPONSE_IDLE_TIMEOUT, tunnel.read(&mut buffer)).await {
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => {
-                down += n as u64;
-                if let Err(e) = writer.write_all(&buffer[..n]).await {
-                    tod_core::log::debug_at(
-                        tod_core::log::Layer::Transport,
-                        format!("flow={flow_id} HTTP response copy stopped: {e}"),
+        let authority = cur_target.authority.clone();
+        if tunnel.is_none() || tunnel_authority != authority {
+            drop(tunnel.take());
+            match dialer
+                .dial_for_process(authority.clone(), flow_id, client_exe.clone())
+                .await
+            {
+                Ok(t) => {
+                    tunnel = Some(BufReader::new(t));
+                    tunnel_authority = authority.clone();
+                }
+                Err(error) => {
+                    tod_core::log::warn_at(
+                        tod_core::log::Layer::Session,
+                        format!("flow={flow_id} HTTP proxy target={authority} failed: {error}"),
                     );
-                    break;
+                    reject(
+                        &mut reader,
+                        "502 Bad Gateway",
+                        "the upstream connection could not be opened",
+                    )
+                    .await?;
+                    return Ok(());
                 }
             }
-            Ok(Err(e)) => {
+        }
+        let tun = tunnel.as_mut().expect("tunnel just dialled");
+        let client_ka = request_keep_alive(&cur_head);
+        let forward_head = build_forward_head(&cur_head, &cur_target, cur_framing, client_ka);
+        if write_counted_dir(tun.get_mut(), forward_head.as_bytes(), &stats, ByteDirection::Up)
+            .await
+            .is_err()
+        {
+            break;
+        }
+        let body_err = match cur_framing {
+            BodyFraming::None => Ok(()),
+            BodyFraming::ContentLength(length) => {
+                relay_fixed_body(&mut reader, tun.get_mut(), length, &stats, ByteDirection::Up)
+                    .await
+            }
+            BodyFraming::Chunked => {
+                relay_chunked_body(&mut reader, tun.get_mut(), &stats, ByteDirection::Up).await
+            }
+        };
+        if body_err.is_err() {
+            break;
+        }
+
+        // Response: parse the head so the body boundary (and therefore
+        // tunnel reuse) is known instead of copying blindly to EOF.
+        let resp = match read_response_head(tun).await {
+            Ok(Some(resp)) => resp,
+            Ok(None) => break,
+            Err(e) => {
                 tod_core::log::debug_at(
                     tod_core::log::Layer::Transport,
-                    format!("flow={flow_id} HTTP response read stopped: {e}"),
+                    format!("flow={flow_id} HTTP response head read stopped: {e}"),
                 );
                 break;
             }
-            Err(_) => {
-                tod_core::log::debug_at(
-                    tod_core::log::Layer::Transport,
-                    format!(
-                        "flow={flow_id} HTTP response idle for {:?}; closing target={authority}",
-                        RESPONSE_IDLE_TIMEOUT
-                    ),
-                );
+        };
+        let (raw_head, status, resp_headers) = resp;
+        if write_counted_dir(reader.get_mut(), &raw_head, &stats, ByteDirection::Down)
+            .await
+            .is_err()
+        {
+            break;
+        }
+        served += 1;
+
+        enum RespBody {
+            None,
+            Len(u64),
+            Chunked,
+            Close,
+        }
+        let no_body = cur_head.method == "HEAD"
+            || ((100..200).contains(&status) && status != 101)
+            || status == 204
+            || status == 304;
+        let resp_body = if no_body {
+            RespBody::None
+        } else {
+            match body_framing(&resp_headers) {
+                Ok(BodyFraming::ContentLength(len)) => RespBody::Len(len),
+                Ok(BodyFraming::Chunked) => RespBody::Chunked,
+                // No length framing (or an ambiguous head): the body runs
+                // to EOF, so this tunnel cannot be reused afterwards.
+                _ => RespBody::Close,
+            }
+        };
+        let close_delimited = matches!(resp_body, RespBody::Close);
+        let relay_err = match resp_body {
+            RespBody::None => Ok(()),
+            RespBody::Len(len) => {
+                relay_fixed_body(tun, reader.get_mut(), len, &stats, ByteDirection::Down).await
+            }
+            RespBody::Chunked => {
+                relay_chunked_body(tun, reader.get_mut(), &stats, ByteDirection::Down).await
+            }
+            RespBody::Close => {
+                relay_until_eof(tun, reader.get_mut(), &stats).await
+            }
+        };
+        if relay_err.is_err() {
+            break;
+        }
+
+        let resp_close = connection_has_token(&resp_headers, "close");
+        if !client_ka || resp_close || close_delimited || served >= 1000 {
+            break;
+        }
+
+        // Next sequential request on the same client connection.
+        let next_head = match tokio::time::timeout(
+            HEADER_TIMEOUT,
+            read_request_head(&mut reader),
+        )
+        .await
+        {
+            Ok(Ok(h)) => h,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Ok(Err(_)) => {
+                let _ = reject(&mut reader, "400 Bad Request", "malformed HTTP request").await;
+                break;
+            }
+            Err(_) => break,
+        };
+        if next_head.method == "CONNECT" {
+            break;
+        }
+        let mut wants_continue = false;
+        let mut expect_ok = true;
+        for header in &next_head.headers {
+            if header.name.eq_ignore_ascii_case("expect") {
+                if header.value.eq_ignore_ascii_case("100-continue") {
+                    wants_continue = true;
+                } else {
+                    expect_ok = false;
+                }
+            }
+        }
+        if !expect_ok {
+            let _ = reject(
+                &mut reader,
+                "417 Expectation Failed",
+                "the requested expectation is not supported",
+            )
+            .await;
+            break;
+        }
+        let next_framing = match body_framing(&next_head.headers) {
+            Ok(f) => f,
+            Err(message) => {
+                let _ = reject(&mut reader, "400 Bad Request", message).await;
+                break;
+            }
+        };
+        let next_target = match resolve_target(&next_head) {
+            Ok(t) => t,
+            Err(message) => {
+                let _ = reject(&mut reader, "400 Bad Request", message).await;
+                break;
+            }
+        };
+        if crate::bypass::is_private_destination(&next_target.authority) {
+            let _ = reject(
+                &mut reader,
+                "403 Forbidden",
+                "private destinations are not carried by the tunnel",
+            )
+            .await;
+            break;
+        }
+        if wants_continue && next_framing != BodyFraming::None {
+            if reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .await
+                .is_err()
+            {
                 break;
             }
         }
+        cur_head = next_head;
+        cur_target = next_target;
+        cur_framing = next_framing;
     }
-    let _ = writer.shutdown().await;
+
     tod_core::log::debug_at(
         tod_core::log::Layer::Transport,
         format!(
-            "flow={flow_id} HTTP request target={authority} closed duration_ms={} response_bytes={down}",
+            "flow={flow_id} HTTP requests target={} closed duration_ms={} requests_served={served}",
+            tunnel_authority,
             started.elapsed().as_millis()
         ),
     );
     Ok(())
+}
+
+/// True when the client wants the connection kept alive for a next request
+/// (HTTP/1.1 default unless `Connection: close`; HTTP/1.0 only with an
+/// explicit `Connection: keep-alive` token).
+fn request_keep_alive(head: &RequestHead) -> bool {
+    if head.version == "HTTP/1.0" {
+        connection_has_token(&head.headers, "keep-alive")
+    } else {
+        !connection_has_token(&head.headers, "close")
+    }
+}
+
+fn connection_has_token(headers: &[Header], token: &str) -> bool {
+    headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("connection"))
+        .flat_map(|h| h.value.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case(token))
+}
+
+/// Reads a response head (status line + headers) from the tunnel,
+/// returning the verbatim bytes to forward, the status code, and the
+/// parsed headers. `Ok(None)` is a clean EOF before any byte.
+async fn read_response_head<R>(
+    reader: &mut R,
+) -> std::io::Result<Option<(Vec<u8>, u16, Vec<Header>)>>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let mut raw: Vec<u8> = Vec::new();
+    let line = match tokio::time::timeout(
+        RESPONSE_IDLE_TIMEOUT,
+        read_bounded_line(reader, MAX_HEADER_LINE),
+    )
+    .await
+    {
+        Ok(Ok(Some(line))) => line,
+        Ok(Ok(None)) => return Ok(None),
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "response head timed out",
+            ));
+        }
+    };
+    let status = {
+        let text = std::str::from_utf8(&line)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid status line"))?;
+        let mut parts = text.split_ascii_whitespace();
+        let _version = parts.next();
+        let code = parts
+            .next()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing status code"))?;
+        code.parse::<u16>()
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid status code"))?
+    };
+    raw.extend_from_slice(&line);
+    let mut headers = Vec::new();
+    let mut total = line.len();
+    loop {
+        let raw_line = tokio::time::timeout(
+            RESPONSE_IDLE_TIMEOUT,
+            read_bounded_line(reader, MAX_HEADER_LINE),
+        )
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "response headers timed out")
+        })??
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated response headers")
+        })?;
+        total = total.saturating_add(raw_line.len());
+        if total > MAX_HEADER_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "response headers too large",
+            ));
+        }
+        raw.extend_from_slice(&raw_line);
+        if raw_line == b"\r\n" || raw_line == b"\n" {
+            break;
+        }
+        let text = std::str::from_utf8(&raw_line)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid header"))?
+            .trim_end_matches(['\r', '\n']);
+        let (name, value) = text.split_once(':').ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid header")
+        })?;
+        let name = name.trim();
+        if !is_token(name) || has_ctl(value.as_bytes()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid response header",
+            ));
+        }
+        headers.push(Header {
+            name: name.to_string(),
+            value: value.trim_matches([' ', '\t']).to_string(),
+        });
+        if headers.len() > MAX_HEADERS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "too many response headers",
+            ));
+        }
+    }
+    Ok(Some((raw, status, headers)))
+}
+
+/// Close-delimited response copy (origin ends the body by closing): per-read
+/// idle timeout, counted downstream, ends at EOF.
+async fn relay_until_eof<R, W>(reader: &mut R, writer: &mut W, stats: &Stats) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut buffer = vec![0u8; COPY_BUFFER];
+    loop {
+        match tokio::time::timeout(RESPONSE_IDLE_TIMEOUT, reader.read(&mut buffer)).await {
+            Ok(Ok(0)) => return Ok(()),
+            Ok(Ok(n)) => {
+                write_counted_dir(writer, &buffer[..n], stats, ByteDirection::Down).await?;
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "response idle timeout",
+                ));
+            }
+        }
+    }
 }
 
 async fn reject(
@@ -568,7 +825,7 @@ where
             ));
         }
         // Lines are split on LF only, so a bare CR inside a value would
-        // survive trimming and be forwarded verbatim — becoming a second
+        // survive trimming and be forwarded verbatim â€” becoming a second
         // header line at the origin, past this proxy's hop-by-hop and
         // Content-Length sanitization. Reject control bytes (except HTAB,
         // the legal whitespace) anywhere in the value.
@@ -749,7 +1006,12 @@ fn body_framing(headers: &[Header]) -> Result<BodyFraming, &'static str> {
     })
 }
 
-fn build_forward_head(head: &RequestHead, target: &ResolvedTarget, framing: BodyFraming) -> String {
+fn build_forward_head(
+    head: &RequestHead,
+    target: &ResolvedTarget,
+    framing: BodyFraming,
+    keep_alive: bool,
+) -> String {
     let connection_tokens: Vec<String> = head
         .headers
         .iter()
@@ -800,11 +1062,30 @@ fn build_forward_head(head: &RequestHead, target: &ResolvedTarget, framing: Body
         }
         BodyFraming::Chunked => out.push_str("Transfer-Encoding: chunked\r\n"),
     }
-    out.push_str("Connection: close\r\n\r\n");
+    // SPD-W-07: keep-alive only when the client asked for it and the
+    // caller will relay a framed response it can reuse the tunnel after.
+    out.push_str(if keep_alive {
+        "Connection: keep-alive\r\n\r\n"
+    } else {
+        "Connection: close\r\n\r\n"
+    });
     out
 }
 
 async fn write_counted<W>(writer: &mut W, data: &[u8], stats: &Stats) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    write_counted_dir(writer, data, stats, ByteDirection::Up).await
+}
+
+/// SPD-W-07: direction-aware counted write (response relay counts Down).
+async fn write_counted_dir<W>(
+    writer: &mut W,
+    data: &[u8],
+    stats: &Stats,
+    dir: ByteDirection,
+) -> std::io::Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin + ?Sized,
 {
@@ -813,7 +1094,11 @@ where
         .map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream write timed out")
         })??;
-    stats.add_up(data.len().min(i64::MAX as usize) as i64);
+    let n = data.len().min(i64::MAX as usize) as i64;
+    match dir {
+        ByteDirection::Up => stats.add_up(n),
+        ByteDirection::Down => stats.add_down(n),
+    }
     Ok(())
 }
 
@@ -822,6 +1107,7 @@ async fn relay_fixed_body<R, W>(
     writer: &mut W,
     mut remaining: u64,
     stats: &Stats,
+    dir: ByteDirection,
 ) -> std::io::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -841,7 +1127,7 @@ where
                 "request body ended early",
             ));
         }
-        write_counted(writer, &buffer[..read], stats).await?;
+        write_counted_dir(writer, &buffer[..read], stats, dir).await?;
         remaining -= read as u64;
     }
     Ok(())
@@ -851,6 +1137,7 @@ async fn relay_chunked_body<R, W>(
     reader: &mut R,
     writer: &mut W,
     stats: &Stats,
+    dir: ByteDirection,
 ) -> std::io::Result<()>
 where
     R: tokio::io::AsyncBufRead + Unpin,
@@ -871,7 +1158,7 @@ where
                     std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated chunked body")
                 })?;
         let size = parse_chunk_size(&line)?;
-        write_counted(writer, &line, stats).await?;
+        write_counted_dir(writer, &line, stats, dir).await?;
         if size == 0 {
             let mut trailer_bytes = 0usize;
             loop {
@@ -911,7 +1198,7 @@ where
                         "chunked trailers too large",
                     ));
                 }
-                write_counted(writer, &trailer, stats).await?;
+                write_counted_dir(writer, &trailer, stats, dir).await?;
                 if trailer == b"\r\n" || trailer == b"\n" {
                     break;
                 }
@@ -933,7 +1220,7 @@ where
                     "chunk ended early",
                 ));
             }
-            write_counted(writer, &buffer[..read], stats).await?;
+            write_counted_dir(writer, &buffer[..read], stats, dir).await?;
             remaining -= read as u64;
         }
 
@@ -949,7 +1236,7 @@ where
                 "chunk does not end with CRLF",
             ));
         }
-        write_counted(writer, &terminator, stats).await?;
+        write_counted_dir(writer, &terminator, stats, dir).await?;
     }
 }
 
@@ -1086,13 +1373,17 @@ mod tests {
         );
         let target = resolve_target(&request).unwrap();
         let framing = body_framing(&request.headers).unwrap();
-        let forwarded = build_forward_head(&request, &target, framing);
+        let forwarded = build_forward_head(&request, &target, framing, false);
         assert!(forwarded.starts_with("POST /upload HTTP/1.1\r\nHost: example.com:80\r\n"));
         assert!(forwarded.contains("Authorization: Bearer secret\r\n"));
         assert!(forwarded.contains("Cookie: a=b\r\n"));
         assert!(forwarded.contains("Content-Type: text/plain\r\n"));
         assert!(forwarded.contains("Content-Length: 5\r\n"));
         assert!(forwarded.contains("Connection: close\r\n"));
+        // SPD-W-07: keep-alive forwarding swaps the hop header, never both.
+        let reused = build_forward_head(&request, &target, framing, true);
+        assert!(reused.contains("Connection: keep-alive\r\n"));
+        assert!(!reused.contains("Connection: close\r\n"));
         assert!(!forwarded.contains("X-Remove"));
         assert!(!forwarded.contains("Proxy-Authorization"));
     }
@@ -1127,6 +1418,55 @@ mod tests {
             body_framing(&max).unwrap(),
             BodyFraming::ContentLength(u64::MAX)
         );
+    }
+
+    #[tokio::test]
+    async fn response_head_parses_status_headers_and_eof() {
+        // SPD-W-07: framed response heads parse (status/headers/raw), and a
+        // clean EOF before any byte is None (origin closed the tunnel).
+        let mut cur = tokio::io::BufReader::new(std::io::Cursor::new(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello".to_vec(),
+        ));
+        let (raw, status, headers) = read_response_head(&mut cur).await.unwrap().unwrap();
+        assert_eq!(status, 200);
+        assert!(raw.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(raw.ends_with(b"\r\n\r\n"));
+        assert_eq!(
+            body_framing(&headers).unwrap(),
+            BodyFraming::ContentLength(5)
+        );
+        assert!(!connection_has_token(&headers, "close"));
+
+        let mut empty = tokio::io::BufReader::new(std::io::Cursor::new(Vec::<u8>::new()));
+        assert!(read_response_head(&mut empty).await.unwrap().is_none());
+
+        let mut bad = tokio::io::BufReader::new(std::io::Cursor::new(
+            b"garbage\r\n\r\n".to_vec(),
+        ));
+        assert!(read_response_head(&mut bad).await.is_err());
+    }
+
+    #[test]
+    fn keep_alive_predicates_follow_http_defaults() {
+        // SPD-W-07: HTTP/1.1 defaults keep-alive, HTTP/1.0 defaults close;
+        // explicit Connection tokens win either way.
+        let mk = |version: &str, conn: Option<&str>| RequestHead {
+            method: "GET".into(),
+            target: "/".into(),
+            version: version.into(),
+            headers: match conn {
+                Some(c) => vec![Header {
+                    name: "connection".into(),
+                    value: c.into(),
+                }],
+                None => vec![],
+            },
+        };
+        assert!(request_keep_alive(&mk("HTTP/1.1", None)));
+        assert!(!request_keep_alive(&mk("HTTP/1.1", Some("close"))));
+        assert!(!request_keep_alive(&mk("HTTP/1.0", None)));
+        assert!(request_keep_alive(&mk("HTTP/1.0", Some("keep-alive"))));
+        assert!(!request_keep_alive(&mk("HTTP/1.0", Some("close"))));
     }
 
     #[tokio::test]
@@ -1171,7 +1511,7 @@ mod tests {
         let mut reader = BufReader::new(server);
         let stats = Stats::new();
 
-        relay_fixed_body(&mut reader, &mut upstream, 5, &stats)
+        relay_fixed_body(&mut reader, &mut upstream, 5, &stats, ByteDirection::Up)
             .await
             .unwrap();
         drop(upstream);
@@ -1200,7 +1540,7 @@ mod tests {
         let mut reader = BufReader::new(server);
         let stats = Stats::new();
 
-        relay_chunked_body(&mut reader, &mut upstream, &stats)
+        relay_chunked_body(&mut reader, &mut upstream, &stats, ByteDirection::Up)
             .await
             .unwrap();
         drop(upstream);

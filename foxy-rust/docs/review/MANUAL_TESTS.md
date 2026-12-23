@@ -565,3 +565,8 @@ build-release.ps1 now prints Artifact sizes for all three on every run.
 ## CQ-A-14 - Tile toggle latency regression check (Android device)
 
 1. Toggle from QS tile with tunnel up/down: latency unchanged, no ANR; protect() path exercised via connect/bypass dials.
+
+## SPD-W-07 - Plain-HTTP tunnel reuse timing (device + desktop)
+
+1. Through the system proxy / Android proxy mode, load an HTTP (port 80) page vs HTTPS page: same-host sequential requests should reuse one tunnel (log: requests_served > 1 per flow; second requests must not pay a fresh CONNECT).
+2. Verify correctness: chunked + Content-Length + close-delimited responses all render intact; mismatched-host sequential requests redial cleanly.
