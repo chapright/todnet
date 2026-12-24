@@ -206,8 +206,9 @@ jobs:
           if ($null -ne $runValue) { throw "autostart Run value remains after uninstall" }
           $proxyValue = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name ProxyServer -ErrorAction SilentlyContinue
           if ($proxyValue -and $proxyValue.ProxyServer -match '127\.0\.0\.1') { throw "system proxy still points at a Todnet listener after uninstall" }
-          $nrpt = & netsh namespace show type=NAMESPACE 2>&1 | Out-String
-          if ($nrpt -match 'TodnetDnsAll') { throw "NRPT TodnetDnsAll rule remains after uninstall" }
+          $nrpt = Get-DnsClientNrptRule -ErrorAction SilentlyContinue |
+            Where-Object { "$($_.Name) $($_.Comment) $($_.DisplayName)" -match 'TodnetDnsAll' }
+          if ($nrpt) { throw "NRPT TodnetDnsAll rule remains after uninstall" }
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
