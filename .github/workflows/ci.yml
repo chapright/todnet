@@ -224,6 +224,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: |
             dist/Todnet.exe
             dist/Todnet-*-windows-x64.zip
@@ -253,22 +254,23 @@ jobs:
           java-version: 17
       - uses: Swatinem/rust-cache@v2
       - name: Set up Android SDK & NDK
-        shell: bash
+        shell: pwsh
         run: |
-          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then
-            echo "ANDROID_SDK_ROOT/ANDROID_HOME not found on runner" >&2
-            exit 1
-          fi
-          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-          echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
-          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          $sdk = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { $env:ANDROID_HOME }
+          if (-not $sdk -or -not (Test-Path $sdk)) { throw "ANDROID_SDK_ROOT/ANDROID_HOME not found on runner" }
+          $sm = Get-ChildItem -Path (Join-Path $sdk 'cmdline-tools') -Filter 'sdkmanager.bat' -Recurse -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $sm) { throw "sdkmanager.bat not found under $sdk\cmdline-tools" }
+          "ANDROID_SDK_ROOT=$sdk" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "ANDROID_HOME=$sdk" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "SDKMANAGER=$($sm.FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          (Join-Path $sdk 'platform-tools') | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
       - name: Install Android platform 35 & NDK
-        shell: bash
+        shell: pwsh
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          cmd /c "echo y| `"$env:SDKMANAGER`" --licenses >nul 2>&1"
+          & $env:SDKMANAGER "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          if ($LASTEXITCODE -ne 0) { throw "sdkmanager install failed with exit code $LASTEXITCODE" }
       - name: Decode Android keystore
         shell: pwsh
         run: |
