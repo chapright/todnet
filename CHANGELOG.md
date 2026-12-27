@@ -22,9 +22,9 @@ Firefox account and Mozilla's free 50 GB/month VPN allowance.
 
 Main features:
 - Sign in with a Firefox account and connect to locations worldwide.
-- All-apps (TUN) protection on Windows and Android with a kill switch that
-  blocks traffic when the tunnel drops, plus a proxy mode for browsers and
-  manually configured apps.
+- All-apps (TUN) protection on Windows and Android, with an optional kill switch
+  (on Android, bypassed apps are not blocked), plus a proxy mode for browsers
+  and manually configured apps.
 - Split tunneling for selected domains and apps, with a searchable app picker
   and real app icons.
 - Animated dot-matrix flag background, English and Persian (RTL) interface,
