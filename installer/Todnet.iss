@@ -1,5 +1,5 @@
 ; Todnet installer (Inno Setup)
-; Build: iscc /DMyAppVersion=1.0.0 installer\Todnet.iss
+; Build: iscc /DMyAppVersion=<version from Cargo.toml> installer\Todnet.iss
 ; (tools\build-release.ps1 does this for you)
 
 #ifndef MyAppVersion

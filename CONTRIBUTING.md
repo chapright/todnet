@@ -49,6 +49,28 @@ and **signs** the Windows artifacts. Release jobs fail without the
 `TODNET_CERT_BASE64` and `TODNET_CERT_PASSWORD` secrets — unsigned builds are
 for local development only (`tools/build-release.ps1 -AllowUnsigned`).
 
+## Versioning and releases
+
+Follow [VERSIONING.md](VERSIONING.md) on every session:
+
+- `Cargo.toml` `[workspace.package] version` is the **single source of truth**.
+  Windows VERSIONINFO, installer, Android `versionName`/`versionCode`,
+  `/api/state`, diagnostics and artifact names all derive from it. Never
+  hardcode the current version elsewhere.
+- **PATCH** for fixes, **MINOR** for features, **MAJOR** for breaking changes.
+- **Every user-visible change adds a line under `## Unreleased` in
+  [CHANGELOG.md](CHANGELOG.md)** (`Added` / `Changed` / `Fixed` / `Security`),
+  in plain user words without exploit details.
+- The version changes **only when releasing**. Never reuse, move, or retag a
+  published version or tag; Android `versionCode` must always increase over
+  any APK already released or installed.
+- To release, run `tools/release.ps1 -Version X.Y.Z` on a clean `main` tree.
+  It checks formatting, clippy, unit/UI/smoke tests and monotonic
+  `versionCode`, updates `Cargo.toml` and the changelog date, commits and tags
+  `vX.Y.Z`. It **never pushes** — push the commit and tag only after explicit
+  approval. CI has a tag check that fails if the tag does not match
+  `Cargo.toml` and the dated changelog section.
+
 ## Security issues
 
 Report security problems privately rather than in a public issue. Do not

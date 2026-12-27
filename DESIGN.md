@@ -1350,7 +1350,8 @@ covering only this release's artifacts.
 ### 15.3 Android release (`tools/build-apk.ps1`)
 
 Requires `ANDROID_HOME`, JDK 17+ and a **release keystore** (debug fallback removed).
-`versionCode = major*1000 + minor*10 + patch`. Per-ABI clang wrapper mapping for
+`versionCode = major*10000 + minor*100 + patch` (see `VERSIONING.md`; must
+always increase over released APKs). Per-ABI clang wrapper mapping for
 `arm64-v8a`, `armeabi-v7a`, `x86_64`; builds the `.so`, generates the manifest, `aapt2
 link`, injects the library, `zipalign`, `apksigner sign`, then `apksigner verify` and
 `zipalign -c`.

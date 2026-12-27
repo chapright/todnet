@@ -137,11 +137,38 @@ jobs:
       - name: Audit dependencies
         run: cargo audit
 
+  tag-check:
+    name: Tag matches Cargo.toml
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag version and changelog
+        shell: bash
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          CARGO_VERSION="$(awk '
+            /^\[workspace\.package\]/ { in_pkg=1; next }
+            /^\[/ { in_pkg=0 }
+            in_pkg && /^version[[:space:]]*=/ {
+              split($0, parts, "\""); print parts[2]; exit
+            }' Cargo.toml)"
+          echo "tag=$TAG_VERSION cargo=$CARGO_VERSION"
+          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
+            echo "::error::Tag v$TAG_VERSION does not match Cargo.toml version $CARGO_VERSION"
+            exit 1
+          fi
+          if ! grep -Eq "^## ${TAG_VERSION} - [0-9]{4}-[0-9]{2}-[0-9]{2}" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no dated section for $TAG_VERSION"
+            exit 1
+          fi
+
   release:
     name: Signed Windows release
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Disabled in the public repo: signing secrets and releases live only in the private repo.
+    if: false
     runs-on: windows-latest
-    needs: [rust, web, smoke, audit]
+    needs: [rust, web, smoke, audit, tag-check]
     permissions:
       contents: write
     env:
@@ -233,9 +260,10 @@ jobs:
 
   android-release:
     name: Signed Android release
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Disabled in the public repo: signing secrets and releases live only in the private repo.
+    if: false
     runs-on: windows-latest
-    needs: release
+    needs: [release, tag-check]
     permissions:
       contents: write
     env:

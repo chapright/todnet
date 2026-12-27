@@ -4,7 +4,7 @@
 #           keystore. The old debug-key fallback has been removed: a debug
 #           signed APK must never be shipped as a release.
 # Usage:
-#   powershell -ExecutionPolicy Bypass -File tools/build-apk.ps1 [-Version 1.0.0] [-Abi arm64-v8a]
+#   powershell -ExecutionPolicy Bypass -File tools/build-apk.ps1 [-Version <version from Cargo.toml>] [-Abi arm64-v8a]
 # Credentials can come from env vars instead of the command line:
 #   TODNET_ANDROID_KEYSTORE, TODNET_ANDROID_STORE_PASS, TODNET_ANDROID_KEY_PASS
 
@@ -80,6 +80,71 @@ $Major = [long]$Parts[0]; $Minor = [long]$Parts[1]; $Patch = [long]$Parts[2]
 if ($Minor -gt 99 -or $Patch -gt 99) { throw "version minor/patch parts must be <= 99 for versionCode derivation" }
 if ($Major -gt 210000) { throw "version major part too large for versionCode (aapt2 limit 2100000000)" }
 $VersionCode = [int]($Major * 10000 + $Minor * 100 + $Patch)
+# Monotonic guard: a released versionCode can never be reused or downgraded,
+# and a local test APK may be rebuilt at the same versionCode only while that
+# version is still unreleased (no vX.Y.Z tag locally or on origin).
+function Get-VersionCode([string]$Semver) {
+    $p = $Semver.Split('.')
+    if ($p.Count -ne 3 -or ($p | Where-Object { $_ -notmatch '^\d+$' }).Count -ne 0) { return $null }
+    $m = [long]$p[0]; $n = [long]$p[1]; $r = [long]$p[2]
+    if ($n -gt 99 -or $r -gt 99 -or $m -gt 210000) { return $null }
+    return [int]($m * 10000 + $n * 100 + $r)
+}
+
+$ReleasedTags = @()
+$InGitRepo = $false
+try {
+    git rev-parse --is-inside-work-tree 2>$null | Out-Null
+    $InGitRepo = ($LASTEXITCODE -eq 0)
+} catch { $InGitRepo = $false }
+if ($InGitRepo) {
+    $ReleasedTags = @(git tag -l 'v*' 2>$null | ForEach-Object { $_.Substring(1) })
+    try {
+        $RemoteTags = @(git ls-remote --tags origin 'refs/tags/v*' 2>$null |
+            ForEach-Object { ($_ -split 'refs/tags/v')[-1].Trim() })
+        $ReleasedTags += $RemoteTags
+    } catch { # offline: local tags still apply
+    }
+}
+$ReleasedCodes = @(10317) # highest historical versionCode shipped in v1.3.17
+$TargetIsReleased = $false
+foreach ($tagVersion in ($ReleasedTags | Where-Object { $_ } | Select-Object -Unique)) {
+    $code = Get-VersionCode $tagVersion
+    if ($null -ne $code) {
+        $ReleasedCodes += $code
+        if ($tagVersion -eq $Version) { $TargetIsReleased = $true }
+    }
+}
+$MinReleasedVersionCode = ($ReleasedCodes | Measure-Object -Maximum).Maximum
+if ($VersionCode -le $MinReleasedVersionCode) {
+    throw "versionCode $VersionCode is not higher than the last released versionCode $MinReleasedVersionCode; bump the Cargo.toml workspace version"
+}
+if ($TargetIsReleased) {
+    throw "version $Version is already tagged as a release; published versions cannot be rebuilt or reused"
+}
+# Local dist/ APKs: reject a lower code (downgrade of an installed build);
+# allow an equal code only for an unreleased version (test rebuild).
+$DistDir = Join-Path $Root 'dist'
+if ($env:ANDROID_HOME -and (Test-Path $DistDir)) {
+    $AaptTool = Get-ChildItem (Join-Path $env:ANDROID_HOME 'build-tools') -Filter 'aapt.exe' -Recurse -ErrorAction SilentlyContinue |
+        Sort-Object -Descending -Property { try { [version](Split-Path (Split-Path $_.FullName -Parent) -Leaf) } catch { [version]'0.0' } } |
+        Select-Object -First 1 -ExpandProperty FullName
+    if ($AaptTool) {
+        foreach ($ExistingApk in Get-ChildItem $DistDir -Filter '*.apk' -File) {
+            $Badging = & $AaptTool dump badging $ExistingApk.FullName 2>$null | Out-String
+            $Match = [regex]::Match($Badging, "versionCode='(\d+)'")
+            if ($Match.Success) {
+                $ExistingCode = [int]$Match.Groups[1].Value
+                if ($VersionCode -lt $ExistingCode) {
+                    throw "versionCode $VersionCode is lower than $ExistingCode in $($ExistingApk.Name); that would downgrade an installed APK"
+                }
+                if ($VersionCode -eq $ExistingCode -and $TargetIsReleased) {
+                    throw "versionCode $VersionCode is already released in $($ExistingApk.Name); published versions cannot be reused"
+                }
+            }
+        }
+    }
+}
 
 $TargetConfig = @{
     "arm64-v8a"   = @{ Target = "aarch64-linux-android"; Clang = "aarch64-linux-android" }

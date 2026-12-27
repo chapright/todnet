@@ -147,7 +147,7 @@ cargo build --release -p todnet-windows
 powershell -ExecutionPolicy Bypass -File tools/build-release.ps1 -CertificatePath cert.pfx -CertificatePassword $env:TODNET_CERT_PASSWORD
 ```
 
-Output: `dist/Todnet-1.0.0-windows-x64.zip` (+ `-setup.exe`) and a
+Output: `dist/Todnet-<version>-windows-x64.zip` (+ `-setup.exe`) and a
 `SHA256SUMS.txt` covering only this release's artifacts (no BOM, so
 `sha256sum -c` works).
 
@@ -177,8 +177,10 @@ a debug-signed build cannot be shipped by mistake. Credentials may come from
 `TODNET_ANDROID_KEY_PASS` instead of the command line. The script verifies the
 result with `apksigner verify` and `zipalign -c`.
 
-Output: `dist/Todnet-1.0.0-android-arm64-v8a.apk`. `versionCode` is derived
-from the manifest version (1.0.0 → 1000), so it increments with each release.
+Output: `dist/Todnet-<version>-android-arm64-v8a.apk`. `versionName` and
+`versionCode` are derived from the workspace version in `Cargo.toml`, and
+`versionCode` must always increase over previously released APKs (see
+[VERSIONING.md](VERSIONING.md)).
 
 On the device the app starts the proxies + control server in-process and
 loads the UI in its own WebView (`http://127.0.0.1:<port>/?native=1`). The

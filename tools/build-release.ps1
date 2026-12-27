@@ -2,7 +2,7 @@
 # Builds Todnet.exe, signs it (when a certificate is supplied), zips it, and
 # runs Inno Setup when available.
 # Usage:
-#   powershell -ExecutionPolicy Bypass -File tools/build-release.ps1 [-Version 1.0.0] [-SkipBuild] -CertificatePath cert.pfx [-CertificatePassword secret]
+#   powershell -ExecutionPolicy Bypass -File tools/build-release.ps1 [-Version <version from Cargo.toml>] [-SkipBuild] -CertificatePath cert.pfx [-CertificatePassword secret]
 #   Local unsigned build (never publish): add -AllowUnsigned
 
 param(
