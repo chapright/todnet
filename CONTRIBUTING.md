@@ -5,8 +5,8 @@ workflow so changes stay reviewable and the app stays releasable.
 
 ## Before you start
 
-- Read `README.md` for the architecture and `ROADMAP.md`
-  for the current phase and what is deliberately deferred.
+- Read `README.md` for the architecture and current layout; see
+  `CHANGELOG.md` for release history and `VERSIONING.md` for versioning rules.
 - The repo is a Cargo workspace (`tod-core`, `tod-auth`, `tod-net`,
   `tod-api`, two shells). Run all Cargo commands from the repository root.
 - The web UI is vanilla JS embedded into the binary with `rust_embed`, so a
@@ -37,7 +37,7 @@ stack completes the handshake locally).
 ## Commits
 
 - One logical change per commit; the message says what changed and why.
-- Prefix with the roadmap item when applicable, e.g. `Phase 5: cap CONNECT streams`.
+- Prefix with the area or finding ID when applicable, e.g. `fix(tod-net): cap CONNECT streams`.
 - Never commit signing certificates, private keys, `target/`, `dist/`, or the
   local `personal/` folder (see `.gitignore`).
 

@@ -6,9 +6,9 @@ core.
 Unofficial client for the free 50 GB/month VPN allowance included with a
 Firefox account. Not affiliated with, endorsed by, or supported by Mozilla.
 
-For a deep architectural walkthrough — every crate, screen, shell, and design
-decision — see **[DESIGN.md](DESIGN.md)**. Development status and remaining work
-are tracked in [ROADMAP.md](ROADMAP.md).
+The source tree (`crates/`, `apps/`, `ui/`) is the authoritative description of
+the current architecture. See [CHANGELOG.md](CHANGELOG.md) for release history
+and [VERSIONING.md](VERSIONING.md) for versioning rules.
 
 ## Layout
 
@@ -199,8 +199,8 @@ Android uses the app-private `files/todnet` directory.
 
 ## Development & verification
 
-`ROADMAP.md` tracks the improvement programme. Phases 0–5 are complete and
-include a **Windows-verified fail-closed TUN kill switch**:
+[CHANGELOG.md](CHANGELOG.md) tracks user-visible releases. The current build
+includes a **Windows-verified fail-closed TUN kill switch**:
 `tools/verify-killswitch.ps1` checks that the adapter and default route survive
 an edge failure and that an HTTP data probe gets no response while blocked.
 
