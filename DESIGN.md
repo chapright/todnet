@@ -96,10 +96,10 @@ tod/                              repository root
 ├── .github/
 │   ├── workflows/ci.yml           fmt, clippy, tests, web tests, smoke, audit, signed release
 │   └── ISSUE_TEMPLATE/            bug_report.md, feature_request.md
-├── .gitignore                     ignores foxy-rust/target, dist, personal/, .opencode/
+├── .gitignore                     ignores target/, dist, personal/, .opencode/
 ├── CONTRIBUTING.md                local checks, commit/PR rules, release process
-├── personal/song-lists/           unrelated personal data (moved out of foxy-rust in Phase 0)
-└── foxy-rust/
+├── personal/song-lists/           unrelated personal data (moved out of the repository in Phase 0)
+└── . (repository root)
     ├── Cargo.toml                 workspace manifest, shared deps, release profile
     ├── Cargo.lock
     ├── README.md                  user guide and verification record

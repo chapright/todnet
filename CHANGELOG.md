@@ -15,43 +15,28 @@ rules live in [VERSIONING.md](VERSIONING.md).
 
 ## 1.4.0 - 2026-12-27
 
-### Added
-- A redesigned way to choose apps to bypass the VPN, with app search, real app
-  icons, a file picker on Windows, installed-app listing on Android, and a
-  reminder to reconnect when rules change.
-- A Quick Settings tile and more informative connection notification on
-  Android, with private lockscreen wording.
-- Keyboard shortcuts and shortcut hints, favorites and recent locations,
-  copyable connection details, and copy/share and haptic feedback on Android.
-- More detailed diagnostics without exposing account credentials or personal
-  details.
+### First public release
 
-### Changed
-- A fresher, calmer look across Windows and Android, with a refined flag
-  background, clearer contrast, and consistent icons and controls.
-- Phone dialogs now slide up as sheets, with better touch targets, keyboard
-  handling and safe-area spacing.
-- Cleaner window layout on small screens and improved high-contrast,
-  reduced-motion and screen-reader support.
-- More reliable location selection and smoother handling of temporary network
-  interruptions.
+Todnet is an unofficial Windows and Android VPN client built in Rust. It uses a
+Firefox account and Mozilla's free 50 GB/month VPN allowance.
 
-### Fixed
-- More accurate connection status, exit details and error messages.
-- More reliable DNS and routing behavior on Windows, and fewer false warnings
-  about other VPN connections.
-- Background system services stay hidden in the bypass app list unless you
-  choose to show them.
-- Many interface fixes for small windows, on-screen keyboards, dialogs and
-  form controls.
-- Cleaner Android app startup with fewer platform warnings.
+Main features:
+- Sign in with a Firefox account and connect to locations worldwide.
+- All-apps (TUN) protection on Windows and Android with a kill switch that
+  blocks traffic when the tunnel drops, plus a proxy mode for browsers and
+  manually configured apps.
+- Split tunneling for selected domains and apps, with a searchable app picker
+  and real app icons.
+- Animated dot-matrix flag background, English and Persian (RTL) interface,
+  light and dark themes, and a Quick Settings tile and private notifications on
+  Android.
+- Favorites, recent locations, connection details and diagnostics.
 
-### Security
-- The app now serves its control interface only to its own built-in window and
-  no longer leaves a session credential file on disk.
-- Windows elevation is restricted to a properly installed copy, and diagnostic
-  mode will not run alongside an active connection.
-- The kill switch now fails closed when protection cannot be applied and
-  requires All-apps mode on Android.
-- Lockscreen notifications keep connection details private, and diagnostics
-  and default logs leave out tokens, email addresses and account IDs.
+Windows files are signed with a self-signed certificate, so Windows may show a
+SmartScreen or Defender warning before installation. Verify the SHA-256 sums
+against `SHA256SUMS.txt` before running them:
+
+- `Todnet.exe` — `027588c28de75e5aa1c02bb005c788eef214a8f180f2ec30bf17d42a7bbad2cc`
+- `Todnet-1.4.0-windows-x64.zip` — `9a31ae6718dc34af0ec9c472c4c1aa3a1b3adeab4b972ec83fb57590e75ffbbe`
+- `Todnet-1.4.0-setup.exe` — `6582a5284abf6071e4d39d379553db80a2041c5b998dd143ae0d2b85deca2f62`
+- `Todnet-1.4.0-android-arm64-v8a.apk` — `e312e95660a19abdbcd6295002a5861c0dda60cbcd2f9075793dc64caefc685a`
