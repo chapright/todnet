@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="flag-icons-ir" viewBox="0 0 640 480">
+  <defs>
+    <pattern id="kufic" width="26" height="22" patternUnits="userSpaceOnUse">
+      <path d="M3 18h20M6 18V9M11 18V4M16 18V11M21 18V7" stroke="#ffffff" stroke-width="3" fill="none"/>
+    </pattern>
+  </defs>
+  <path fill="#239f40" d="M0 0h640v160H0z"/>
+  <path fill="#ffffff" d="M0 160h640v160H0z"/>
+  <path fill="#da0000" d="M0 320h640v160H0z"/>
+  <rect x="0" y="138" width="640" height="22" fill="url(#kufic)"/>
+  <rect x="0" y="320" width="640" height="22" fill="url(#kufic)"/>
+  <g fill="none" stroke="#da0000" stroke-width="11" stroke-linecap="round">
+    <path d="M292 192c-17 15-25 33-25 51 0 20 12 34 28 42"/>
+    <path d="M348 192c17 15 25 33 25 51 0 20-12 34-28 42"/>
+    <path d="M290 254c9 13 19 19 30 19s21-6 30-19"/>
+  </g>
+  <path fill="#da0000" d="M320 170c-13 21-19 36-19 53 0 17 8 29 19 37 11-8 19-20 19-37 0-17-6-32-19-53z"/>
+</svg>

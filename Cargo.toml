@@ -1,0 +1,102 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tod-core",
+    "crates/tod-auth",
+    "crates/tod-net",
+    "crates/tod-api",
+    "apps/windows",
+    "apps/android",
+]
+default-members = [
+    "crates/tod-core",
+    "crates/tod-auth",
+    "crates/tod-net",
+    "crates/tod-api",
+    "apps/windows",
+]
+
+[workspace.package]
+version = "1.3.17"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+anyhow = "1"
+thiserror = "2"
+bytes = "1"
+futures = "0.3"
+http = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "cookies"] }
+rustls = { version = "0.23", features = ["std", "ring"] }
+tokio-rustls = { version = "0.26", features = ["ring"] }
+webpki-roots = "0.26"
+h2 = "0.4"
+pbkdf2 = "0.12"
+hkdf = "0.12"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+base64 = "0.22"
+axum = { version = "0.8", features = ["macros"] }
+rust-embed = "8"
+dirs = "5"
+socket2 = "0.5"
+parking_lot = "0.12"
+uuid = { version = "1", features = ["v4"] }
+# CQ-W-16: single windows-crate declaration (union of the features the four
+# Windows-consuming crates used to list separately; Cargo unified them
+# anyway — this just makes the set reviewable in one place).
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_Dns",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinInet",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+tod-core = { path = "crates/tod-core" }
+tod-auth = { path = "crates/tod-auth" }
+tod-net = { path = "crates/tod-net" }
+tod-api = { path = "crates/tod-api" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+# CQ-W-09: overflow-checks deliberately OFF in release (with panic=abort an
+# arithmetic overflow would abort the process). Audited 2026-12-22: every
+# length accumulation on adversarial input is parse-checked (overflow ->
+# clean error), min-clamped to its buffer, or saturating — httpproxy
+# framing/body relay (chunk sizes <=16 hex digits parse exactly,
+# Content-Length parse rejects >u64::MAX), socks5, TUN packet casts, and
+# u64 byte counters saturate or are unreachable in magnitude. Revisit if a
+# new length site lands without a checked/saturating counterpart.
+# CQ-A-01 deliberate trade-off: panic=abort (smaller binary, no unwind
+# tables in the .so) means any panic in a JNI entry or spawned task kills
+# the process — on Android that also drops the TUN fd. Mitigations that
+# keep this safe: the panic hook is installed at nativeStart entry, the
+# log mutex is poison-tolerant, and JNI-entry panic surface is audited
+# near-zero (no production unwrap/expect on those paths). Revisit
+# unwind+catch_unwind wrappers if that audit ever changes.
+panic = "abort"

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Splash/boot theme: matches the WebView pre-paint background so a
+         light-mode launch does not flash dark (and vice versa at night). -->
+    <style name="Theme.Todnet.Starting" parent="android:Theme.Material.NoActionBar">
+        <!-- UX-A-15: branded splash (mark + themed bg) instead of a blank screen. -->
+        <item name="android:windowBackground">@drawable/splash_background</item>
+        <!-- UI-23: themed system bars + accent from the first frame. -->
+        <item name="android:statusBarColor">@color/todnet_bg_light</item>
+        <item name="android:navigationBarColor">@color/todnet_bg_light</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">@color/todnet_accent</item>
+    </style>
+</resources>

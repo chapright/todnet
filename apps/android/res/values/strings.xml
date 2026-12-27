@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Todnet</string>
+    <string name="notif_channel_name">VPN status</string>
+    <string name="notif_title">Todnet is connected</string>
+    <string name="notif_text_protected">Protected</string>
+    <string name="notif_text_connecting">Connecting…</string>
+    <string name="notif_title_connecting">Todnet connecting</string>
+    <string name="notif_title_blocked">Traffic blocked by Todnet</string>
+    <string name="notif_text_blocked">Traffic blocked (kill switch) — tap to reconnect</string>
+    <string name="notif_title_problem">Todnet connection problem</string>
+    <string name="notif_text_degraded">Connected but degraded — tap to check</string>
+    <string name="notif_text_error">Connection failed — tap to retry</string>
+    <string name="vpn_denied">VPN permission denied — system-wide tunnel unavailable. You can grant it any time from system Settings > VPN.</string>
+    <string name="err_load_title">Cannot load Todnet</string>
+    <string name="err_load_unknown">Unknown error</string>
+    <string name="err_load_hint">Close and reopen the app. If this keeps happening, restart your phone.</string>
+    <string name="err_start_title">Todnet could not start</string>
+    <string name="err_start_text">The background service failed to start. Close and reopen the app.</string>
+    <string name="err_start_toast">Todnet could not start its background service</string>
+    <string name="tile_sub_protected">Protected</string>
+    <string name="tile_sub_connecting">Connecting…</string>
+    <string name="tile_sub_blocked">Blocked</string>
+    <string name="tile_sub_error">Error</string>
+    <string name="tile_state_disconnected">Off</string>
+    <string name="tile_action_hint">Double-tap to toggle VPN</string>
+    <string name="tile_cd_format">%1$s, %2$s. %3$s</string>
+    <string name="notif_text_connected_country">Protected — %1$s</string>
+    <string name="notif_title_connected_country">Connected to %1$s</string>
+    <string name="notif_title_reconnecting">Todnet reconnecting</string>
+    <string name="notif_title_reconnecting_country">Reconnecting to %1$s</string>
+    <string name="notif_text_reconnecting">Reconnecting…</string>
+    <string name="notif_mode_tun">All apps</string>
+    <string name="notif_mode_proxy">Local proxy</string>
+    <string name="notif_action_disconnect">Disconnect</string>
+    <string name="notif_action_change_location">Change location</string>
+</resources>

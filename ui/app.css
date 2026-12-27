@@ -1,0 +1,2209 @@
+@font-face {
+  font-family: "Vazirmatn";
+  src: url("/fonts/Vazirmatn-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --bg: #0e0e11;
+  --surface: #15161b;
+  --surface-2: #1c1e25;
+  --surface-hover: #23262f;
+  --border: rgba(255, 255, 255, .09);
+  --border-strong: rgba(255, 255, 255, .16);
+  /* UI-17: control boundaries measured >= 3:1 on surface and surface-2. */
+  --border-control: rgba(255, 255, 255, .34);
+  --text: #f3f4f6;
+  --text-2: #c5cbd6;
+  --text-3: #949ba8;
+  --accent: #c2410c;
+  --accent-hover: #9a3412;
+  --focus-ring: #ea580c;
+  --accent-soft: rgba(194, 65, 12, .16);
+  --ok: #22c55e;
+  --ok-soft: rgba(34, 197, 94, .14);
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, .14);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, .14);
+  --ok-border: color-mix(in srgb, var(--ok) 36%, transparent);
+  --warn-border: color-mix(in srgb, var(--warn) 38%, transparent);
+  --danger-border: color-mix(in srgb, var(--danger) 42%, transparent);
+  --on-accent: #ffffff;
+  --scrollbar-thumb: rgba(255, 255, 255, .18);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, .18);
+  --flag-scrim: #05060a;
+  --flag-vignette: rgba(5, 6, 10, .30);
+  --flag-base: #0e0e11;
+  --glass-banner: rgba(146, 90, 10, .88);
+  --glass-banner-error: rgba(153, 27, 27, .88);
+  --glass-tint: rgba(13, 16, 26, .82);
+  --glass-tint-hover: rgba(13, 16, 26, .87);
+  --glass-tint-soft: rgba(13, 16, 26, .72);
+  --glass-tint-dense: rgba(13, 16, 26, .92);
+  --glass-tint-dense-hover: rgba(13, 16, 26, .95);
+  /* UI-46: prefers-contrast: more variants (solid, stronger hairline). */
+  --glass-tint-hc: #0d101a;
+  --glass-tint-hover-hc: #151926;
+  --glass-border: rgba(255, 255, 255, .14);
+  --glass-border-hover: rgba(255, 255, 255, .24);
+  --glass-border-hc: rgba(255, 255, 255, .36);
+  --glass-highlight: rgba(255, 255, 255, .045);
+  --glass-shadow: 0 8px 32px rgba(0, 0, 0, .28);
+  --glass-blur: blur(14px) saturate(135%);
+  /* UI-30: single Android blur recipe, applied only while a flag is drawn. */
+  --blur-android: blur(8px) saturate(125%);
+  --flag-scrim-opacity: .22;
+  --scrim: rgba(5, 6, 10, .70);
+  --shadow-modal: 0 20px 50px rgba(0, 0, 0, .55);
+  --shadow: 0 10px 30px rgba(0, 0, 0, .42);
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-fa: "Vazirmatn", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
+  --ease: cubic-bezier(.22, 1, .36, 1);
+  --ease-out: cubic-bezier(.23, 1, .32, 1);
+  --ease-spring: cubic-bezier(.32, .72, 0, 1);
+  --ease-drawer: cubic-bezier(.32, .72, 0, 1);
+  /* UI-24/UI-25: Material 48dp Android touch target. */
+  --h-touch: 48px;
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-full: 999px;
+  /* UI-38 (DS-W-05/DS-W-06): radius, control-height, type and motion scales. */
+  --r-xs: 6px;
+  --r-lg: 16px;
+  --h-ctrl: 32px;
+  --fs-xs: 11px;
+  --fs-sm: 12px;
+  --fs-base: 13px;
+  --fs-md: 14px;
+  --fs-lg: 18px;
+  --fs-xl: 24px;
+  --dur-fast: 140ms;
+  --dur-base: 180ms;
+  --dur-slow: 220ms;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --bg: #f6f6f8;
+    --surface: #ffffff;
+    --surface-2: #f0f1f4;
+    --surface-hover: #e5e7ec;
+    --border: rgba(15, 23, 42, .09);
+    --border-strong: rgba(15, 23, 42, .16);
+    --border-control: rgba(15, 23, 42, .48);
+    --text: #111827;
+    --text-2: #4b5563;
+    --text-3: #4f5664;
+    --accent: #b83c0c;
+    --accent-hover: #9a320a;
+    --focus-ring: #b83c0c;
+    --accent-soft: rgba(184, 60, 12, .1);
+    --ok: #15803d;
+    --ok-soft: rgba(21, 128, 61, .1);
+    --warn: #92400e;
+    --warn-soft: rgba(146, 64, 14, .1);
+    --danger: #b91c1c;
+    --danger-soft: rgba(185, 28, 28, .1);
+    --ok-border: color-mix(in srgb, var(--ok) 36%, transparent);
+    --warn-border: color-mix(in srgb, var(--warn) 38%, transparent);
+    --danger-border: color-mix(in srgb, var(--danger) 42%, transparent);
+    --scrollbar-thumb: rgba(15, 23, 42, .20);
+    --shadow-sm: 0 1px 2px rgba(15, 23, 42, .10);
+    --flag-scrim: #f6f6f8;
+    --flag-vignette: rgba(23, 25, 38, .12);
+    --flag-base: #131a36;
+    --glass-banner: rgba(251, 191, 36, .85);
+    --glass-banner-error: rgba(248, 113, 113, .85);
+    --glass-tint: rgba(248, 249, 252, .88);
+    --glass-tint-hover: rgba(248, 249, 252, .93);
+    --glass-tint-soft: rgba(248, 249, 252, .80);
+    --glass-tint-dense: rgba(248, 249, 252, .94);
+    --glass-tint-dense-hover: rgba(248, 249, 252, .97);
+    --glass-border: rgba(15, 23, 42, .11);
+    --glass-border-hover: rgba(15, 23, 42, .20);
+  --glass-tint-hc: #ffffff;
+  --glass-tint-hover-hc: #f3f4f6;
+  --glass-border-hc: rgba(15, 23, 42, .45);
+    --glass-highlight: rgba(255, 255, 255, .25);
+    --glass-shadow: 0 8px 32px rgba(15, 23, 42, .14);
+    --flag-scrim-opacity: .16;
+    --scrim: rgba(15, 23, 42, .45);
+    --shadow-modal: 0 20px 50px rgba(15, 23, 42, .22);
+    --shadow: 0 10px 28px rgba(15, 23, 42, .12);
+  }
+}
+
+/* UI-42 (DS-W-04): keep in sync with the prefers-color-scheme light block
+   above (pure CSS cannot merge the media query with the attribute selector). */
+:root[data-theme="light"] {
+  --bg: #f6f6f8;
+  --surface: #ffffff;
+  --surface-2: #f0f1f4;
+  --surface-hover: #e5e7ec;
+  --border: rgba(15, 23, 42, .09);
+  --border-strong: rgba(15, 23, 42, .16);
+  --border-control: rgba(15, 23, 42, .48);
+  --text: #111827;
+  --text-2: #4b5563;
+  --text-3: #4f5664;
+  --accent: #b83c0c;
+  --accent-hover: #9a320a;
+  --focus-ring: #b83c0c;
+  --accent-soft: rgba(184, 60, 12, .1);
+  --ok: #15803d;
+  --ok-soft: rgba(21, 128, 61, .1);
+  --warn: #92400e;
+  --warn-soft: rgba(146, 64, 14, .1);
+  --danger: #b91c1c;
+  --danger-soft: rgba(185, 28, 28, .1);
+  --ok-border: color-mix(in srgb, var(--ok) 36%, transparent);
+  --warn-border: color-mix(in srgb, var(--warn) 38%, transparent);
+  --danger-border: color-mix(in srgb, var(--danger) 42%, transparent);
+  --scrollbar-thumb: rgba(15, 23, 42, .20);
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, .10);
+  --flag-scrim: #f6f6f8;
+  --flag-vignette: rgba(23, 25, 38, .12);
+  --flag-base: #131a36;
+  --glass-banner: rgba(251, 191, 36, .85);
+  --glass-banner-error: rgba(248, 113, 113, .85);
+  --glass-tint: rgba(248, 249, 252, .88);
+  --glass-tint-hover: rgba(248, 249, 252, .93);
+  --glass-tint-soft: rgba(248, 249, 252, .80);
+  --glass-tint-dense: rgba(248, 249, 252, .94);
+  --glass-tint-dense-hover: rgba(248, 249, 252, .97);
+  --glass-border: rgba(15, 23, 42, .11);
+  --glass-border-hover: rgba(15, 23, 42, .20);
+  --glass-tint-hc: #ffffff;
+  --glass-tint-hover-hc: #f3f4f6;
+  --glass-border-hc: rgba(15, 23, 42, .45);
+  --glass-highlight: rgba(255, 255, 255, .25);
+  --glass-shadow: 0 8px 32px rgba(15, 23, 42, .14);
+  --flag-scrim-opacity: .16;
+  --scrim: rgba(15, 23, 42, .45);
+  --shadow-modal: 0 20px 50px rgba(15, 23, 42, .22);
+  --shadow: 0 10px 28px rgba(15, 23, 42, .12);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+:root {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+/* WebKit fallback for pre-Chromium-121 WebView2 (no scrollbar-width). */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: var(--r-xs); }
+::-webkit-scrollbar-track { background: transparent; }
+
+html, body {
+  height: 100%;
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: var(--fs-md);
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+  overflow: hidden;
+  user-select: none;
+}
+/* Error copy must stay selectable/copyable even though the app chrome is not. */
+.notice.is-error,
+.banner.is-error,
+.toast.is-error,
+[role="alert"] {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+}
+
+/* Connected-state flag backdrop (see js/flagbg.js): a dimmed dot-matrix
+   flag behind all UI, with a scrim + vignette keeping text at contrast. */
+.flagbg-canvas,
+.flagbg-shade {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 0;
+  pointer-events: none;
+}
+.flagbg-shade {
+  /* One light scrim only (opacity driven by SCRIM_OPACITY in flagbg.js),
+     plus a subtle edge-only vignette; the center stays untouched. */
+  background:
+    linear-gradient(
+      color-mix(in srgb, var(--flag-scrim) calc(var(--flag-scrim-opacity, .22) * 100%), transparent),
+      color-mix(in srgb, var(--flag-scrim) calc(var(--flag-scrim-opacity, .22) * 100%), transparent)
+    ),
+    radial-gradient(115% 90% at 50% 38%, transparent 58%, var(--flag-vignette) 100%);
+}
+.topbar {
+  position: relative;
+  z-index: 30;
+}
+.banner,
+.viewport {
+  position: relative;
+  z-index: 1;
+}
+/* Deeper base behind the flag (navy in light theme) so white flag bands
+   stay visible; glass panels above stay light-tinted for dark text. */
+body.flag-active {
+  background: var(--flag-base);
+}
+body.flag-active .topbar {
+  background: transparent;
+  border-bottom-color: var(--glass-border);
+}
+/* Glass lives on a pseudo-element so .topbar never creates a containing
+   block that traps the position:fixed bottom nav bar on mobile. */
+body.flag-active .topbar::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: var(--glass-tint);
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
+  /* UI-07: tint only over the animated flag (no live backdrop-filter). */
+}
+/* UI-45 (FG-W-07): over bright flag dots the topbar needs a denser wash
+   and full-strength caption glyphs to stay readable. */
+body.flag-active .topbar::before {
+  background: color-mix(in srgb, var(--surface) 90%, transparent);
+}
+body.flag-active .win-btn { color: var(--text); }
+
+button, input {
+  font: inherit;
+  color: inherit;
+}
+/* UI-49 (MO-A-04): no double-tap-zoom delay on controls; pinch-zoom stays
+   available on the viewport/captcha (not listed here). */
+button, a, summary, .loc-item, .row-btn, .tab, .btn, .cta, .seg button, .switch, .star-btn, .acct-pill, .exit-pill, .icon-btn, .win-btn, .brand, .link-btn, .pw-toggle, .chip button, .recent-chip {
+  touch-action: manipulation;
+}
+
+/* Persian text needs its bundled font; system stacks render it inconsistently. */
+html[lang="fa"] body,
+html[lang="fa"] button,
+html[lang="fa"] input {
+  font-family: var(--font-fa);
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* A11Y-W-06: first Tab stop bypasses the topbar; appears only when focused. */
+.skip-link {
+  position: fixed;
+  inset-block-start: 8px;
+  inset-inline-start: 12px;
+  z-index: 70;
+  padding: 8px 12px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  text-decoration: none;
+  box-shadow: var(--shadow-modal);
+  transform: translateY(calc(-100% - 14px));
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+.skip-link:focus-visible {
+  transform: translateY(0);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.num, .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.ltr { direction: ltr; unicode-bidi: isolate; }
+.truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[hidden] { display: none !important; }
+
+/* ---------------- top bar ---------------- */
+
+.topbar {
+  /* LP-W-01: definite height so caption buttons stretch to the top edge. */
+  height: 44px;
+  min-height: 44px;
+  flex: 0 0 44px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-inline: 12px 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+body:not(.native-shell) .topbar { padding-inline: 12px; }
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  gap: 8px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  font-weight: 600;
+  font-size: var(--fs-base);
+  letter-spacing: -.01em;
+  cursor: pointer;
+  transition: background-color var(--dur-base) var(--ease-out), transform var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+}
+@media (hover: hover) and (pointer: fine) {
+  .brand:hover { background: var(--surface-2); }
+}
+/* UI-39 (VD-W-09): fox brand mark (topbar + signed-out hero). */
+.brand-mark { display: block; flex: 0 0 auto; color: var(--accent); }
+.hero-mark { display: flex; justify-content: center; color: var(--accent); margin-bottom: 10px; }
+/* Inline stroke icons sit on the text baseline/optical center. */
+.exit-pill svg, .loc-meta svg, .details-box summary svg { flex: 0 0 auto; vertical-align: -2px; }
+.details-box summary svg { margin-inline-start: 2px; }
+.star-btn svg { display: block; }
+/* Uniform 28px modal close hit box, optically aligned with the title. */
+.btn.is-sm.modal-close {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-xs);
+}
+body.is-android .btn.is-sm.modal-close { min-width: var(--h-touch); min-height: var(--h-touch); }
+
+.brand-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-3);
+  transition: background-color var(--dur-base) var(--ease);
+}
+.brand-dot[data-tone="ok"] { background: var(--ok); }
+.brand-dot[data-tone="warn"] { background: var(--warn); }
+.brand-dot[data-tone="busy"] { background: var(--warn); animation: pulse 1.2s var(--ease) infinite; }
+.brand-dot[data-tone="error"] { background: var(--danger); }
+
+.tabs {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  gap: 2px;
+  max-height: 100%;
+  padding: 3px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+}
+
+.tab {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 28px;
+  padding-inline: 10px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-base);
+  font-weight: 500;
+  line-height: 1.15;
+  text-align: center;
+  cursor: pointer;
+  transition: background-color var(--dur-base) var(--ease-out), color var(--dur-base) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+.tab-icon {
+  display: none;
+  flex: 0 0 auto;
+  transition: transform var(--dur-base) var(--ease-out);
+}
+.tab:active { transform: scale(.93); }
+@media (hover: hover) and (pointer: fine) {
+  .tab:hover { color: var(--text); }
+}
+.tab.is-active { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
+/* UX-W-15: protected tabs read as locked while signed out. */
+.tab.is-locked { opacity: .45; }
+.tabs-indicator {
+  display: none;
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  /* UI-10: physical left origin; JS translates from active-tab geometry. */
+  left: 0;
+  inset-inline-start: auto;
+  width: calc((100% - 16px) / 4);
+  border-radius: var(--r-md);
+  /* UI-40 (VD-A-04): borderless soft wash instead of a bordered box. */
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border: 0;
+  pointer-events: none;
+  z-index: 0;
+  transition: none;
+}
+
+.topbar-right {
+  margin-inline-start: auto;
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  min-width: 0;
+  gap: 6px;
+}
+
+.icon-btn {
+  min-height: 28px;
+  padding-inline: 7px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-xs);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+@media (hover: hover) and (pointer: fine) {
+  .icon-btn:hover { color: var(--text); border-color: var(--text-2); }
+}
+
+.acct-pill {
+  max-width: 190px;
+  min-width: 0;
+  flex: 0 1 auto;
+  min-height: 28px;
+  padding-inline: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: border-color var(--dur-base) var(--ease-out), color var(--dur-base) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+/* UI-25: truncate on an inner label so the Android hit-area ::after is not clipped. */
+.acct-pill-label {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.acct-pill:active { transform: scale(.96); }
+@media (hover: hover) and (pointer: fine) {
+  .acct-pill:hover { border-color: var(--border-strong); color: var(--text); }
+}
+
+.win-controls {
+  display: none;
+  align-items: stretch;
+  align-self: stretch;
+  flex: 0 0 auto;
+  margin-inline-start: 4px;
+}
+body.native-shell .win-controls { display: flex; }
+/* Windows 10 fallback (no DWM rounded corners): 1px hairline instead. */
+body.no-rounded { box-shadow: inset 0 0 0 1px var(--border-strong); }
+
+.win-btn {
+  width: 46px;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-lg);
+  line-height: 1;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  /* UI-49 (MO-W-07): native caption buttons fade, never scale. */
+  transition: background-color 100ms var(--ease-out), color 100ms var(--ease-out);
+}
+.win-btn .icon-restore { display: none; }
+.win-btn.is-maximized .icon-restore { display: block; }
+.win-btn.is-maximized .icon-maximize { display: none; }
+@media (hover: hover) and (pointer: fine) {
+  .win-btn:hover { background: var(--surface-2); color: var(--text); }
+  .win-btn.is-close:hover { background: var(--danger); color: var(--on-accent); }
+}
+
+/* ---------------- main viewport ---------------- */
+
+.viewport {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  /* LP-W-05 / UI-52: reserve the gutter so scrollbar appear/disappear on
+     view switches never shifts the centered container horizontally. */
+  scrollbar-gutter: stable;
+  /* UX-A-14: no overscroll-behavior suppression — native end-of-scroll glow stays. */
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+}
+
+.container {
+  width: 100%;
+  max-width: 680px;
+  margin-inline: auto;
+}
+.container.is-narrow {
+  max-width: 440px;
+  margin-block: auto;
+}
+.container.is-wide {
+  max-width: 820px;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+/* UI-53 (LP-W-06/LP-A-09): Locations mirrors Logs — title + search/filter
+   pinned above an internally scrolling list instead of scrolling away. */
+.container.is-locations {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.container.is-locations .loc-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+/* UI-52 (LP-W-07): on wide windows the data-dense views breathe; the
+   default 1000px window keeps the calm 680/820 caps. */
+@media (min-width: 1200px) {
+  .container.is-locations { max-width: 980px; }
+  .container.is-wide { max-width: 1120px; }
+}
+
+/* ---------------- VPN view ---------------- */
+
+.vpn-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.status-card {
+  padding: 22px 20px;
+  border-radius: var(--r-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.status-card[data-tone="ok"] { border-color: var(--ok-border); }
+.status-card[data-tone="warn"] { border-color: var(--warn-border); }
+.status-card[data-tone="busy"] { border-color: var(--warn-border); }
+.status-card[data-tone="error"] { border-color: var(--danger-border); }
+
+.status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.state-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-2);
+}
+.state-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--text-3);
+  transition: background-color var(--dur-base) var(--ease);
+}
+.status-card[data-tone="ok"] .state-dot { background: var(--ok); }
+.status-card[data-tone="warn"] .state-dot { background: var(--warn); }
+.status-card[data-tone="busy"] .state-dot { background: var(--warn); animation: pulse 1.2s var(--ease) infinite; }
+.status-card[data-tone="error"] .state-dot { background: var(--danger); }
+
+.timer {
+  font-size: var(--fs-sm);
+  color: var(--text-3);
+}
+
+.hero-title {
+  margin: 0;
+  font-size: var(--fs-xl);
+  font-weight: 600;
+  letter-spacing: -.025em;
+  line-height: 1.2;
+}
+.hero-sub {
+  margin: 4px 0 0;
+  font-size: var(--fs-base);
+  color: var(--text-2);
+}
+
+.exit-pill {
+  align-self: flex-start;
+  max-width: 100%;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  background: var(--surface-2);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: border-color var(--dur-base) var(--ease-out), color var(--dur-base) var(--ease-out), transform var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+}
+@media (hover: hover) and (pointer: fine) {
+  .exit-pill:hover { border-color: var(--border-strong); color: var(--text); }
+}
+.exit-pill.is-error { border-color: var(--warn-border); background: var(--warn-soft); color: var(--warn); }
+
+.cta {
+  width: 100%;
+  min-height: 44px;
+  padding-block: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  line-height: 1.2;
+  border: 0;
+  border-radius: var(--r-sm);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--dur-base) var(--ease-out), border-color var(--dur-base) var(--ease-out), color var(--dur-base) var(--ease-out), transform var(--dur-fast) var(--ease-out), opacity var(--dur-base) var(--ease-out);
+}
+.cta:active:not(:disabled) { transform: scale(.975); }
+.cta:disabled { opacity: .55; cursor: not-allowed; }
+.cta.is-primary { background: var(--accent); color: var(--on-accent); }
+.cta.is-secondary { background: var(--surface-2); color: var(--text); border: 1px solid var(--border-control); }
+/* UX-W-04: a connect stuck past ~10 s emphasises its Cancel escape hatch. */
+.cta.is-urgent { border-color: var(--danger); color: var(--danger); }
+.cta.is-ok { background: var(--surface-2); color: var(--text); border: 1px solid var(--border-control); }
+/* UI-52 (LP-W-08): short windows (e.g. the 760x560 minimum) compact Home
+   so Connected fits without a scrollbar. */
+@media (max-height: 620px) {
+  .viewport { padding: 14px 20px; }
+  .vpn-shell { gap: 10px; }
+  .status-card { padding: 16px 18px; gap: 10px; }
+  .cta { min-height: 40px; }
+}
+/* UI-48 (MO-W-06): in-button busy spinner (transform-only rotation). */
+@keyframes spin { to { transform: rotate(360deg); } }
+.cta.is-busy::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  border: 2px solid currentColor;
+  border-inline-end-color: transparent;
+  border-radius: 50%;
+  animation: spin 650ms linear infinite;
+}
+@media (hover: hover) and (pointer: fine) {
+  .cta.is-primary:hover:not(:disabled) { background: var(--accent-hover); }
+  .cta.is-secondary:hover:not(:disabled) { background: var(--surface-hover); }
+  .cta.is-ok:hover:not(:disabled) { border-color: var(--danger); color: var(--danger); }
+}
+
+/* ---------------- unified control card ---------------- */
+
+.card {
+  border-radius: var(--r-lg);
+}
+
+.row-btn, .setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 14px;
+  border: 0;
+  background: transparent;
+  text-align: start;
+}
+.row-btn { cursor: pointer; border-radius: var(--r-md); transition: background-color var(--dur-base) var(--ease-out), transform var(--dur-fast) var(--ease-out); }
+.row-btn:active, .details-box summary:active { background: var(--surface-hover); }
+@media (hover: hover) and (pointer: fine) {
+  .row-btn:hover { background: var(--surface-2); }
+}
+.row-sep { height: 1px; background: var(--border); margin-inline: 14px; }
+
+.row-main { min-width: 0; flex: 1 1 auto; }
+.row-title { font-size: var(--fs-md); font-weight: 500; color: var(--text); }
+.row-sub { font-size: var(--fs-sm); color: var(--text-2); margin-top: 2px; }
+.row-end { display: inline-flex; align-items: center; gap: 8px; flex: 0 0 auto; color: var(--text-2); font-size: var(--fs-base); }
+.account-actions { flex-wrap: wrap; row-gap: 8px; }
+/* UI-31: split-tunneling rule count pill and visible bypass card. */
+.count-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.bypass-body { padding: 0 14px 14px; }
+
+.cc-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 30px;
+  height: 22px;
+  padding-inline: 6px;
+  border-radius: var(--r-xs);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.inline-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px 12px;
+  font-size: var(--fs-sm);
+  color: var(--warn);
+}
+
+/* ---------------- metrics & alerts ---------------- */
+
+/* One glass surface for the whole metrics card; dividers are thin rgba
+   lines inside it (cells themselves stay transparent). */
+.metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-radius: var(--r-lg);
+  overflow: hidden;
+}
+.metric-cell {
+  background: transparent;
+  padding: 11px 12px;
+}
+.metric-cell + .metric-cell {
+  border-inline-start: 1px solid var(--glass-border);
+}
+.metric-label { font-size: var(--fs-xs); color: var(--text-3); }
+.metric-val { margin-top: 2px; font-size: var(--fs-md); font-weight: 600; }
+.metric-sub { margin-top: 2px; font-size: var(--fs-xs); color: var(--text-3); }
+
+.notice {
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--glass-border);
+  /* UI-07: near-opaque tinted banner glass so notices never sit on raw dots. */
+  background: var(--glass-banner);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.notice.is-warn { border-color: var(--warn-border); background: var(--glass-banner); }
+/* UI-31: a rollback action makes the error notice's action row too wide to
+   share a line with the message; stack the message above its actions. */
+.notice.is-switch { flex-direction: column; align-items: stretch; gap: 8px; }
+.notice.is-switch .notice-actions { flex: 0 0 auto; }
+.notice.is-error { border-color: var(--danger-border); background: var(--glass-banner-error); }
+.notice-title { font-size: var(--fs-base); font-weight: 600; }
+.notice-text { font-size: var(--fs-sm); color: var(--text-2); margin-top: 2px; }
+.notice-actions { display: flex; gap: 6px; flex-wrap: wrap; flex: 0 0 auto; }
+/* UI-37 (VD-W-06/VD-A-07): Home error/degraded notices are action strips
+   only (the status card above states the cause once). Ghost actions get
+   a visible tinted surface so every button reads as tappable. */
+.notice.is-actions { align-items: center; justify-content: flex-end; padding: 8px 10px; }
+.notice .btn.is-ghost {
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 35%, transparent);
+  color: inherit;
+  min-height: 40px;
+}
+
+.details-box summary {
+  padding: 10px 14px;
+  font-size: var(--fs-base);
+  color: var(--text-2);
+  cursor: pointer;
+  list-style: none;
+  transition: color var(--dur-base) var(--ease-out), background-color var(--dur-base) var(--ease-out);
+}
+.details-box summary::-webkit-details-marker { display: none; }
+.details-box[open] summary { color: var(--text); }
+@media (hover: hover) and (pointer: fine) {
+  .details-box summary:hover { color: var(--text); }
+}
+.details-dl {
+  margin: 0;
+  padding: 0 14px 12px;
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr);
+  gap: 4px 10px;
+  font-size: var(--fs-sm);
+}
+.details-dl dt { color: var(--text-3); }
+.details-dl dd {
+  margin: 0;
+  color: var(--text-2);
+  word-break: break-all;
+  /* UI-75 (LP-W-12): allow selecting/copying detail values. */
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* ---------------- controls ---------------- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: var(--h-ctrl);
+  padding-block: 4px;
+  padding-inline: 11px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--dur-base) var(--ease-out), border-color var(--dur-base) var(--ease-out), color var(--dur-base) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+.btn:active:not(:disabled) { transform: scale(.96); }
+@media (hover: hover) and (pointer: fine) {
+  .btn:hover:not(:disabled) { background: var(--surface-hover); }
+  .btn.is-primary:hover:not(:disabled) { background: var(--accent-hover); }
+  .btn.is-ghost:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
+}
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn.is-primary { border-color: transparent; background: var(--accent); color: var(--on-accent); }
+.btn.is-danger { border-color: var(--danger-border); color: var(--danger); background: transparent; }
+.btn.is-ghost { border-color: transparent; background: transparent; color: var(--text-2); }
+/* UI-41 (VD-A-08): active Follow state is a tint, not solid orange. */
+.btn.is-following { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 45%, transparent); color: var(--text); }
+.btn.is-sm { min-height: var(--h-ctrl); padding-block: 3px; padding-inline: 9px; font-size: var(--fs-sm); }
+
+.seg {
+  display: inline-flex;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+}
+.seg button {
+  min-height: 26px;
+  padding-block: 4px;
+  padding-inline: 10px;
+  line-height: 1.15;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition: transform var(--dur-fast) var(--ease-out), color var(--dur-base) var(--ease-out), background-color var(--dur-base) var(--ease-out), box-shadow var(--dur-base) var(--ease-out);
+}
+.seg button[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+}
+.seg button:disabled { opacity: .45; cursor: not-allowed; }
+.seg button:active:not(:disabled) { transform: scale(.96); }
+@media (hover: hover) and (pointer: fine) {
+  .seg button:hover:not(:disabled):not([aria-pressed="true"]) { color: var(--text); }
+}
+
+.switch {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-full);
+  background: var(--surface-2);
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  inset-inline-start: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--text-2);
+  transition: transform var(--dur-slow) var(--ease-spring), background-color var(--dur-base) var(--ease-out);
+}
+.switch[aria-checked="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.switch[aria-checked="true"]::after {
+  transform: translateX(16px);
+  background: var(--on-accent);
+}
+[dir="rtl"] .switch[aria-checked="true"]::after { transform: translateX(-16px); }
+.switch:active:not(:disabled)::after { transform: scale(.92); }
+.switch[aria-checked="true"]:active:not(:disabled)::after { transform: translateX(16px) scale(.92); }
+[dir="rtl"] .switch[aria-checked="true"]:active:not(:disabled)::after { transform: translateX(-16px) scale(.92); }
+.switch:disabled { opacity: .45; cursor: not-allowed; }
+@media (hover: hover) and (pointer: fine) {
+  .switch:hover:not(:disabled) { border-color: var(--text-3); }
+}
+
+.input {
+  min-height: var(--h-ctrl);
+  width: 100%;
+  padding-inline: 10px;
+  padding-block: 5px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--fs-base);
+}
+.input:focus { border-color: var(--focus-ring); }
+.input:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; border-color: var(--focus-ring); }
+.input::placeholder { color: var(--text-3); opacity: 1; }
+.input:disabled { opacity: .5; cursor: not-allowed; }
+.input[aria-invalid="true"] { border-color: var(--danger); }
+@media (forced-colors: active) {
+  /* UI-46 (FG-W-05/FG-A-07): no decorative flag behind forced colors. */
+  .flagbg-canvas, .flagbg-shade { display: none; }
+  .card, .status-card, .metric-cell, .modal, .btn, .cta, .tab, .input, .seg, .switch, .banner, .notice {
+    border: 1px solid CanvasText;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  /* UI-63 (A11Y-W-08/09): keep switch thumbs and status dots visible in forced colors. */
+  .switch::after, .brand-dot, .state-dot {
+    border: 1px solid CanvasText;
+    background: CanvasText;
+    forced-color-adjust: none;
+  }
+  .switch[aria-checked="true"] {
+    background: Highlight;
+    border-color: Highlight;
+  }
+  .switch[aria-checked="true"]::after {
+    background: HighlightText;
+    border-color: HighlightText;
+  }
+  .brand-dot[data-tone="ok"], .state-dot[data-tone="ok"] { background: Highlight; border-color: Highlight; }
+  .tab.is-active, .seg button[aria-pressed="true"], .cta.is-primary {
+    border: 2px solid Highlight;
+  }
+}
+/* UI-46 (FG-W-05/FG-A-07): increased-contrast users get solid panels and a
+   stronger flag scrim instead of translucent glass over raw dots. */
+@media (prefers-contrast: more) {
+  :root {
+    --flag-scrim-opacity: .42;
+    --glass-tint: var(--glass-tint-hc);
+    --glass-tint-hover: var(--glass-tint-hover-hc);
+    --glass-border: var(--glass-border-hc);
+  }
+}
+@media (prefers-color-scheme: light) and (prefers-contrast: more) {
+  :root:not([data-theme="dark"]) {
+    --flag-scrim-opacity: .36;
+    --glass-tint: var(--glass-tint-hc);
+    --glass-tint-hover: var(--glass-tint-hover-hc);
+    --glass-border: var(--glass-border-hc);
+  }
+}
+@media (prefers-contrast: more) {
+  :root[data-theme="light"] {
+    --flag-scrim-opacity: .36;
+    --glass-tint: var(--glass-tint-hc);
+    --glass-tint-hover: var(--glass-tint-hover-hc);
+    --glass-border: var(--glass-border-hc);
+  }
+}
+
+.input-sm { width: 92px; height: 30px; }
+
+/* ---------------- views ---------------- */
+
+.view-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--r-lg);
+}
+.view-title { margin: 0; font-size: var(--fs-lg); font-weight: 600; letter-spacing: -.015em; }
+.toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+/* Top-level toolbars are one glass region; toolbars nested inside a card
+   (settings) inherit the card's glass instead of nesting a second blur. */
+.container > .toolbar {
+  padding: 8px;
+  border-radius: var(--r-md);
+}
+.container > .toolbar .input {
+  background: color-mix(in srgb, var(--surface) 60%, transparent);
+}
+.toolbar-locations .input { flex: 1 1 200px; }
+
+.loc-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+  /* The single glass surface for this region: rows inside stay flat
+     translucent fills (no per-row backdrop-filter). */
+  padding: 8px;
+  border-radius: var(--r-lg);
+}
+.loc-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--r-sm);
+  background: var(--glass-tint-soft);
+  cursor: pointer;
+  text-align: start;
+  transition: background-color var(--dur-base) var(--ease), border-color var(--dur-base) var(--ease), transform var(--dur-fast) var(--ease-out);
+}
+.icon-btn:active, .row-btn:active, .loc-item:active { transform: scale(.97); }
+@media (hover: hover) and (pointer: fine) {
+  .loc-item:hover { border-color: var(--glass-border-hover); background: var(--glass-tint); }
+}
+.loc-item:active { border-color: var(--glass-border-hover); background: var(--glass-tint-hover); }
+.loc-item.is-selected {
+  border-color: var(--accent);
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--glass-tint-hover);
+}
+button.loc-item { width: 100%; font: inherit; color: inherit; }
+/* UI-31: Recent quick-pick chips and Favorites group label. */
+.recent-row {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 2px;
+}
+.recent-label {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: var(--text-3);
+  margin-inline-end: 2px;
+}
+.recent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 200px;
+  padding: 4px 10px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--r-full);
+  background: var(--glass-tint-soft);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  transition: background-color var(--dur-base) var(--ease), border-color var(--dur-base) var(--ease), transform var(--dur-fast) var(--ease-out);
+}
+.recent-chip .cc-badge {
+  min-width: 0;
+  height: auto;
+  padding: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+@media (hover: hover) and (pointer: fine) {
+  .recent-chip:hover { border-color: var(--glass-border-hover); background: var(--glass-tint); }
+}
+.recent-chip:active { transform: scale(.97); }
+.loc-group-label {
+  grid-column: 1 / -1;
+  margin: 2px 2px 0;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: var(--text-3);
+}
+/* Real <button> inside the row (the star stays a sibling button). */
+.loc-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  padding: 0;
+}
+
+/* Cross-view safety banner (blocked / IPv6 / settings error / offline). */
+.banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  font-size: var(--fs-base);
+  font-weight: 600;
+  border-bottom: 1px solid var(--glass-border);
+  /* Warning-tinted glass at near-opaque alpha: no dots show through. */
+  background: var(--glass-banner);
+  color: var(--text);
+}
+.banner.is-error { background: var(--glass-banner-error); }
+.loc-ms { font-size: var(--fs-sm); color: var(--ok); margin-inline-start: 6px; }
+.loc-ms.is-mid { color: var(--warn); }
+.loc-ms.is-slow { color: var(--danger); }
+.star-btn {
+  margin-inline-start: auto;
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-size: var(--fs-lg);
+  line-height: 1;
+  padding: 2px 4px;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+}
+/* UI-50 (MO-W-09): newly-starred button pops once, in place. */
+@keyframes star-pop {
+  0% { transform: scale(1); }
+  45% { transform: scale(1.28); }
+  100% { transform: scale(1); }
+}
+.star-btn.is-popping { animation: star-pop var(--dur-slow) var(--ease-out); }
+.star-btn.is-fav { color: var(--warn); }
+@media (hover: hover) and (pointer: fine) {
+  .star-btn:hover { color: var(--text); }
+  .star-btn.is-fav:hover { color: var(--warn); opacity: .85; }
+}
+
+.section-label {
+  margin: 18px 0 8px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: var(--text-3);
+}
+.section-label:first-child { margin-top: 0; }
+/* Subtle frosted pill behind section labels when the halftone flag is
+   active so text stays effortlessly legible over bright flag stars/bands. */
+body.flag-active .section-label {
+  display: inline-block;
+  padding: 2px 10px;
+  border-radius: var(--r-full);
+  background: color-mix(in srgb, var(--glass-tint) 90%, transparent);
+  color: var(--text-2);
+}
+
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  background: var(--surface-2);
+  font-size: var(--fs-sm);
+  font-family: var(--mono);
+}
+.chip button { border: 0; background: transparent; cursor: pointer; color: var(--text-3); padding: 0; font-size: var(--fs-base); transition: color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
+@media (hover: hover) and (pointer: fine) {
+  .chip button:hover { color: var(--danger); }
+}
+
+/* ---------------- logs ---------------- */
+
+.logs-box {
+  flex: 1 1 auto;
+  min-height: 200px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  padding: 8px 0;
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+  direction: ltr;
+  user-select: text;
+}
+.log-row {
+  display: grid;
+  grid-template-columns: 64px 52px minmax(0, 1fr);
+  gap: 8px;
+  padding: 2px 12px;
+  padding-inline-end: 18px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .log-row:hover { background: var(--surface-2); }
+}
+.log-t { color: var(--text-3); }
+.log-lvl { font-weight: 600; }
+.log-lvl.INFO { color: var(--text-2); }
+.log-lvl.DEBUG { color: var(--text-3); }
+.log-lvl.WARN { color: var(--warn); }
+.log-lvl.ERROR { color: var(--danger); }
+.log-msg { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* ---------------- modals & toasts ---------------- */
+
+.backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--scrim);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  z-index: 40;
+  animation: fade-in var(--dur-base) var(--ease-out);
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+.backdrop.is-closing { opacity: 0; pointer-events: none; }
+/* MO-W-01: keyboard-triggered palette (and reduced-motion) open/snap instantly. */
+.backdrop.is-instant,
+.backdrop.is-instant .modal { animation: none; transition: none; }
+.modal {
+  width: 100%;
+  max-width: 400px;
+  max-height: 84vh;
+  overflow-y: auto;
+  /* UI-08: modals are always a solid elevated surface - zero page bleed. */
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-modal);
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  animation: modal-in var(--dur-slow) var(--ease-out);
+  transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+.backdrop.is-closing .modal { opacity: 0; transform: scale(.96) translateY(4px); }
+/* UI-55 (LP-A-06): landscape/short windows get the full height budget. */
+@media (max-height: 460px) {
+  .backdrop { padding: 8px 16px; }
+  .modal {
+    max-height: 94vh;
+    max-height: 94dvh;
+    padding: 12px 16px;
+    gap: 8px;
+  }
+}
+.modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.modal-title { margin: 0; font-size: var(--fs-lg); font-weight: 600; }
+/* UI-13 / VD-W-03: compact command palette with grouped 36px rows. */
+.backdrop.is-command .modal { max-width: 480px; padding: 14px; gap: 8px; }
+.cmd-body { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+.cmd-head { padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+.cmd-input { height: 38px; font-size: var(--fs-md); }
+.cmd-list { display: flex; flex-direction: column; gap: 2px; max-height: 46vh; overflow-y: auto; }
+.cmd-list::-webkit-scrollbar { width: 6px; }
+.cmd-list::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: var(--r-full); }
+.cmd-section { padding: 6px 10px 2px; font-size: var(--fs-xs); font-weight: 600; color: var(--text-3); text-transform: uppercase; }
+[dir="ltr"] .cmd-section { letter-spacing: .04em; }
+.cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex: 0 0 auto;
+  height: 36px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-base);
+  text-align: start;
+  cursor: pointer;
+}
+.cmd-row.is-active { background: var(--surface-2); }
+@media (hover: hover) and (pointer: fine) {
+  .cmd-row:hover { background: var(--surface-2); }
+}
+.cmd-row-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmd-row-hint { flex: 0 0 auto; color: var(--text-3); font-family: var(--mono); font-size: var(--fs-xs); }
+.cmd-empty { padding: 12px 10px; font-size: var(--fs-base); color: var(--text-2); }
+.form-stack { display: flex; flex-direction: column; gap: 10px; }
+.picker-note { margin: -2px 2px 0; font-size: var(--fs-sm); color: var(--text-2); }
+.field-label { display: block; font-size: var(--fs-sm); color: var(--text-2); margin-bottom: 4px; }
+.err-text { font-size: var(--fs-sm); color: var(--danger); }
+.captcha-img { width: 100%; padding: 4px; border-radius: var(--r-xs); border: 1px solid var(--border); background: var(--on-accent); }
+.cc-badge.is-status {
+  background: var(--ok-soft);
+  color: var(--ok);
+  border-color: var(--ok);
+}
+.link-row { display: flex; justify-content: space-between; font-size: var(--fs-sm); }
+.input-wrap { position: relative; display: flex; align-items: center; }
+.input-wrap .input { padding-inline-end: 48px; }
+.pw-toggle {
+  position: absolute;
+  inset-inline-end: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  padding: 4px 8px;
+  border-radius: var(--r-xs);
+  cursor: pointer;
+  transition: background-color var(--dur-base) var(--ease-out), color var(--dur-base) var(--ease-out), transform var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+}
+@media (hover: hover) and (pointer: fine) {
+  .pw-toggle:hover { background: var(--surface-hover); color: var(--text); }
+}
+.pw-toggle[aria-pressed="true"] { background: var(--surface-hover); color: var(--text); font-weight: 600; }
+.signin-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.win-only { display: flex; }
+.win-only-block { display: block; }
+body.is-android .win-only,
+body.is-android .win-only-block {
+  display: none !important;
+}
+.notice.is-warn .notice-text,
+.notice.is-error .notice-text {
+  color: var(--text);
+  opacity: .92;
+}
+.link-btn { border: 0; background: transparent; color: var(--text-2); cursor: pointer; padding: 0; text-decoration: underline; transition: color var(--dur-base) var(--ease-out), transform var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
+@media (hover: hover) and (pointer: fine) {
+  .link-btn:hover { color: var(--text); }
+}
+.brand:active, .exit-pill:active, .star-btn:active, .chip button:active, .pw-toggle:active, .link-btn:active {
+  transform: scale(.96);
+  opacity: .82;
+}
+
+.toasts {
+  position: fixed;
+  bottom: 14px;
+  inset-inline-end: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  z-index: 60;
+  pointer-events: none;
+}
+.toast {
+  pointer-events: auto;
+  padding: 8px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--fs-base);
+  box-shadow: var(--shadow);
+  transition: opacity var(--dur-base) var(--ease-out), transform var(--dur-slow) var(--ease-out);
+  animation: toast-in var(--dur-slow) var(--ease-out);
+}
+.toast.is-leaving {
+  opacity: 0;
+  transform: translateY(8px) scale(.96);
+}
+.toast.is-ok { border-color: var(--ok-border); }
+.toast.is-error { border-color: var(--danger-border); color: var(--danger); }
+
+/* ---------------- single glass material (UI-07) ----------------
+   One recipe over the flag (and plain background): high-opacity tint,
+   hairline border and a crisp 1px inset bevel - no diagonal sheen.
+   Live desktop panels never run backdrop-filter over the animated
+   canvas; blur is scoped to static/reduced-motion frames below. */
+.card,
+.status-card,
+.metrics-grid,
+.view-head,
+.container > .toolbar,
+.loc-list {
+  background: var(--glass-tint);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-highlight);
+  transition: background-color var(--dur-base) var(--ease), border-color var(--dur-base) var(--ease);
+}
+/* Text-heavy panels (Settings, Locations list, Logs) use a denser tint so
+   flag dots never compete with text, while Home keeps the airier glass. */
+.container:not(.is-narrow) .card,
+body.flag-active .loc-list,
+body.flag-active .container.is-wide .log-box,
+body.flag-active .container.is-wide .logs-box {
+  background: var(--glass-tint-dense);
+}
+@media (hover: hover) and (pointer: fine) {
+  .container:not(.is-narrow) .card:hover {
+    background: var(--glass-tint-dense-hover);
+  }
+}
+/* UI-36 (VD-W-05): secondary-view heads and the locations list are
+   typographic/flat unless a flag backdrop sits behind them; the
+   flag-active glass pill/grid above stays. Selected rows keep the
+   accent border, and hover still reveals the hairline. */
+body:not(.flag-active) .view-head {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  padding: 0 2px 2px;
+  margin-bottom: 12px;
+}
+body:not(.flag-active) .loc-list {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  padding: 0;
+}
+body:not(.flag-active) .loc-item {
+  border-color: transparent;
+}
+body:not(.flag-active) .loc-item.is-selected {
+  border-color: var(--accent);
+}
+@media (hover: hover) and (pointer: fine) {
+  body:not(.flag-active) .loc-item:hover {
+    border-color: var(--glass-border-hover);
+  }
+}
+@media (hover: hover) and (pointer: fine) {
+  .card:hover,
+  .status-card:hover {
+    background: var(--glass-tint-hover);
+    border-color: var(--glass-border-hover);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  body.flag-active .topbar::before,
+  body.flag-active .card,
+  body.flag-active .status-card,
+  body.flag-active .metrics-grid,
+  body.flag-active .view-head,
+  body.flag-active .container > .toolbar,
+  body.flag-active .loc-list,
+  body.flag-active .banner,
+  body.flag-active .notice {
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+  }
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .35; }
+}
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes modal-in {
+  from { opacity: 0; transform: scale(.95) translateY(8px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+@keyframes sheet-in {
+  from { transform: translate3d(0, 100%, 0); }
+  to { transform: translate3d(0, 0, 0); }
+}
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(12px) scale(.96); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes surface-in {
+  from { opacity: 0; transform: translate3d(0, 6px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@keyframes banner-in {
+  from { opacity: 0; transform: translate3d(0, -100%, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+/* MO-W-02 / UI-28: Connect/Connected state surfaces cascade in instead of
+   snapping via [hidden]; transform/opacity only, so no layout thrash. */
+.exit-pill:not([hidden]) { animation: surface-in var(--dur-base) var(--ease-out) both; }
+.metrics-grid:not([hidden]) { animation: surface-in var(--dur-slow) var(--ease-out) 45ms both; }
+.details-box:not([hidden]) { animation: surface-in var(--dur-slow) var(--ease-out) 90ms both; }
+.notice:not([hidden]) { animation: surface-in var(--dur-base) var(--ease-out) both; }
+.banner:not([hidden]) { animation: banner-in var(--dur-base) var(--ease-out) both; }
+
+/* UX-W-19: narrow desktop band (601–860px, incl. the 760px minimum window
+   size): icon-only tabs so the topbar fits with margin in EN and FA at
+   larger text sizes — window controls are the worst elements to clip. */
+@media (max-width: 860px) and (min-width: 601px) {
+  .tab-icon { display: block; }
+  .tab-label { display: none; }
+  .tab { padding-inline: 8px; }
+  #cmdBtn { padding-inline: 5px; }
+  .acct-pill { max-width: 140px; }
+}
+/* UI-55 (LP-A-06): Android tabs keep icons at every width (tablets and
+   unfolded foldables included) instead of vanishing above 860px. */
+body.is-android .tab-icon { display: block; }
+
+@media (max-width: 600px) {
+  :where(body.is-android) .topbar { padding-inline: 12px; height: 48px; min-height: 48px; flex-basis: 48px; }
+  :where(body.is-android) .acct-pill { max-width: 180px; flex: 0 1 auto; min-width: 0; }
+  /* Bottom navigation bar on phone widths for one-handed reach and
+     roomier labels (especially Persian). */
+  :where(body.is-android) .tabs {
+    position: fixed;
+    inset-inline: 0;
+    bottom: 0;
+    z-index: 30;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0;
+    overflow: hidden;
+    max-height: none;
+    height: auto;
+    padding: 8px 10px;
+    border-radius: 0;
+    border-top: 1px solid var(--glass-border);
+    background: var(--surface);
+  }
+  /* FG-A-02 / UI-30: only blur the tab bar when the flag canvas is behind it;
+     disconnected and non-flag views keep a solid bar (no scroll-time blur). */
+  body.is-android.flag-active .tabs {
+    background: color-mix(in srgb, var(--surface) 92%, transparent);
+    -webkit-backdrop-filter: var(--blur-android);
+    backdrop-filter: var(--blur-android);
+  }
+  :where(body.is-android) .tab {
+    flex-direction: column;
+    gap: 3px;
+    height: auto;
+    min-height: 48px;
+    padding: 6px 4px;
+    font-size: var(--fs-xs);
+    line-height: 1.15;
+    text-align: center;
+    overflow-wrap: anywhere;
+    border-radius: var(--r-sm);
+  }
+  :where(body.is-android) .tab-icon { display: block; }
+  :where(body.is-android) .tabs-indicator { display: block; }
+  :where(body.is-android) .tab.is-active {
+    background: transparent;
+    color: var(--focus-ring);
+    box-shadow: none;
+  }
+  :where(body.is-android) .tab.is-active .tab-icon {
+    transform: translateY(-1px) scale(1.08);
+  }
+  :where(body.is-android) .toasts {
+    bottom: 74px;
+    inset-inline: 14px;
+  }
+  :where(body.is-android) #viewport .toolbar:not(.toolbar-locations) .input { flex: 1 1 120px !important; }
+  /* UI-12: Locations toolbar stacks full-width search above filter + refresh. */
+  :where(body.is-android) .toolbar-locations .input { flex: 1 1 100%; width: 100%; min-height: var(--h-touch); }
+  :where(body.is-android) .toolbar-locations .seg { flex: 1 1 auto; min-width: 0; }
+  :where(body.is-android) .toolbar-locations .seg button { flex: 1 1 0; }
+  :where(body.is-android) .toolbar-locations .btn { flex: 0 0 auto; min-height: var(--h-touch); }
+  /* UI-11: compact 2-up rates + full-width horizontal allowance row. */
+  :where(body.is-android) .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  :where(body.is-android) .metric-cell.metric-cell-quota {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    border-inline-start: 0;
+    border-top: 1px solid var(--glass-border);
+  }
+  :where(body.is-android) .metric-cell-quota .metric-label { margin: 0; }
+  :where(body.is-android) .metric-cell-quota .metric-vals { text-align: end; }
+  :where(body.is-android) .metric-cell-quota .metric-val,
+  :where(body.is-android) .metric-cell-quota .metric-sub { margin-top: 0; }
+  :where(body.is-android) .viewport { padding: 14px 14px calc(84px + 0.75em); }
+  /* FG-A-03 / UI-29: while a flag is shown, leave a showcase band between the
+     topbar and the status card so the flag reads before the card stack. */
+  body.is-android.flag-active .viewport { padding-top: 88px; }
+  /* UI-40 (VD-A-05): anchor phone Home to the top instead of floating
+     centered in a vertical void; the flag-active showcase padding above
+     still positions the connected card in its band. */
+  :where(body.is-android) .container.is-narrow { margin-block: 8px auto; }
+  /* Phone-only layout; touch sizing lives in the shared Android block so
+     landscape/tablet Android matches portrait (UI-24). */
+  :where(body.is-android) .loc-item { padding: 10px 12px; }
+  :where(body.is-android) .setting-row { flex-wrap: wrap; row-gap: 8px; }
+  :where(body.is-android) .seg { max-width: 100%; flex-wrap: wrap; }
+  :where(body.is-android) .seg button { padding-inline: 12px; }
+  :where(body.is-android) .hero-title { font-size: var(--fs-lg); }
+  :where(body.is-android) .status-card { padding: 16px; }
+  :where(body.is-android) .modal { max-width: calc(100vw - 24px); }
+  :where(body.is-android) .loc-list { grid-template-columns: minmax(0, 1fr); padding: 10px; }
+  :where(body.is-android) .log-row {
+    grid-template-columns: auto 1fr;
+    row-gap: 1px;
+    padding: 5px 12px;
+    font-size: var(--fs-xs);
+  }
+  :where(body.is-android) .log-row .log-msg {
+    grid-column: 1 / -1;
+    font-size: var(--fs-sm);
+    line-height: 1.5;
+  }
+  :where(body.is-android) #viewport .toolbar.logs-toolbar .input { flex: 1 1 100% !important; }
+  :where(body.is-android) .logs-toolbar .btn { flex: 1 1 0; }
+  /* UI-41 (XF-A-07): Logs issue summary stacks so Copy diagnostics /
+     Share keep single-line full-width actions on phones. */
+  :where(body.is-android) .container.is-wide .notice { flex-direction: column; align-items: stretch; gap: 8px; }
+  :where(body.is-android) .container.is-wide .notice .notice-actions .btn { flex: 1 1 0; white-space: nowrap; }
+  :where(body.is-android) .logs-toolbar { gap: 6px; }
+  /* A11Y-A-05 / UI-35: no rigid 5-col grid — buttons keep their content
+     width (min-width: min-content) and wrap at 200% fontScale instead
+     of clipping DEBUG/WARN/ERROR inside ~64px cells. */
+  :where(body.is-android) .logs-toolbar .seg { width: 100%; display: flex; flex-wrap: wrap; }
+  :where(body.is-android) .logs-toolbar .seg button { flex: 1 0 auto; min-width: min-content; padding-inline: 4px; font-size: var(--fs-xs); min-height: var(--h-touch); }
+}
+
+/* LP-W-04: WebView2 zoom can take the Windows desktop CSS width below
+   600px. Keep a compact single-row desktop topbar (icon-only tabs, tighter
+   padding, normal desktop control sizes) instead of Android phone chrome. */
+@media (max-width: 600px) {
+  body:not(.is-android) .tab-icon { display: block; }
+  body:not(.is-android) .tab-label { display: none; }
+  body:not(.is-android) .tab { padding-inline: 8px; }
+  body:not(.is-android) #cmdBtn { padding-inline: 5px; }
+  body:not(.is-android) .brand { padding-inline: 4px; }
+  body:not(.is-android) .brand-name { display: none; }
+  body:not(.is-android) .acct-pill { max-width: 110px; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+}
+
+/* UI-69: form elements inherit app font. */
+button, input, textarea, select { font-family: inherit; }
+/* UI-73: keep toasts tucked near the bottom when the IME hides the tab bar. */
+body.is-android.ime-open .toast-host { bottom: 14px; }
+
+/* Android app: no window chrome, no desktop-only affordances, lighter
+   blur layers so mid-range WebViews stay smooth over the flag canvas. */
+body.is-android .win-controls,
+body.is-android #cmdBtn {
+  display: none;
+}
+body.is-android .topbar {
+  height: var(--h-touch);
+  min-height: var(--h-touch);
+  flex-basis: var(--h-touch);
+  padding-inline: 12px;
+}
+/* FG-A-02 / UI-30: scoped to flag-active so disconnected Home and non-flag
+   views keep only their translucent tint and skip backdrop compositing. */
+body.is-android.flag-active .card,
+body.is-android.flag-active .status-card,
+body.is-android.flag-active .metrics-grid,
+body.is-android.flag-active .view-head,
+body.is-android.flag-active .container > .toolbar,
+body.is-android.flag-active .loc-list,
+body.is-android.flag-active .topbar::before {
+  -webkit-backdrop-filter: var(--blur-android);
+  backdrop-filter: var(--blur-android);
+}
+/* UI-43 (DS-A-04/FG-A-06): banner/notice fills are near-opaque (.85-.88),
+   so on Android they skip the backdrop pass entirely (live and under
+   reduced-motion, where the desktop block above would otherwise apply
+   --glass-blur). One recipe remains: panels + tabs use --blur-android. */
+body.is-android .banner,
+body.is-android .notice {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+/* Touch targets on Android regardless of viewport width (tablets and
+   landscape phones exceed the 600px media query above) — UX-A-05 / UI-24 / UI-25.
+   Every interactive control gets a real 48dp hit box; compact visual controls
+   (34px account pill, 32px small buttons, 48x28 switch track) use a hidden
+   ::before/::after expansion to 48x48dp without bloating their visuals. */
+/* UI-49 (MO-A-04): instant press-in on touch, gentle release glide. */
+body.is-android :is(.btn, .cta, .tab, .acct-pill, .exit-pill, .seg button):active:not(:disabled) {
+  transition-duration: 50ms;
+}
+body.is-android .btn {
+  min-height: var(--h-touch);
+  min-width: var(--h-touch);
+}
+body.is-android .btn.is-sm {
+  position: relative;
+  height: 32px;
+  min-height: 32px;
+  min-width: var(--h-touch);
+  padding-inline: 9px;
+}
+/* Vertical-only expansion avoids hit-area overlap between adjacent buttons. */
+body.is-android .btn.is-sm::after {
+  content: "";
+  position: absolute;
+  inset: -8px 0;
+}
+/* Keep wrapped rows clear of the 8px vertical hit-area expansion. */
+body.is-android .logs-toolbar { row-gap: 12px; }
+body.is-android .input,
+body.is-android textarea,
+body.is-android select {
+  font-size: 16px;
+  min-height: var(--h-touch);
+}
+/* On phone widths the compact bottom nav keeps its own 48px tab height and
+   4px inline padding; only wider Android layouts use desktop-style padding. */
+@media (min-width: 601px) {
+  body.is-android .tab { min-height: var(--h-touch); padding-inline: 12px; }
+}
+body.is-android .tab { min-width: var(--h-touch); }
+body.is-android .acct-pill {
+  position: relative;
+  height: 34px;
+  min-height: 34px;
+}
+/* 34px pill + 7px vertical expansion = 48dp hit box; horizontal expansion
+   keeps short labels >= 48dp wide without a chunky visible pill. */
+body.is-android .acct-pill::after {
+  content: "";
+  position: absolute;
+  inset: -7px -6px;
+}
+body.is-android .brand { min-height: var(--h-touch); }
+body.is-android .exit-pill { min-height: var(--h-touch); padding: 8px 12px; }
+body.is-android .cta { min-height: var(--h-touch); }
+body.is-android .row-btn { min-height: var(--h-touch); }
+body.is-android .details-box summary {
+  min-height: var(--h-touch);
+  display: flex;
+  align-items: center;
+}
+body.is-android .loc-main { min-height: var(--h-touch); }
+/* Complete switch geometry for every Android width, including landscape and tablets.
+   The 48x28 visual track keeps a 60x48 hidden hit area (::before). */
+body.is-android .switch { width: 48px; height: 28px; }
+body.is-android .switch::before {
+  content: "";
+  position: absolute;
+  inset: -10px -6px;
+}
+body.is-android .switch::after { width: 22px; height: 22px; }
+body.is-android .switch[aria-checked="true"]::after { transform: translateX(20px); }
+[dir="rtl"] body.is-android .switch[aria-checked="true"]::after { transform: translateX(-20px); }
+body.is-android .switch[aria-checked="true"]:active:not(:disabled)::after { transform: translateX(20px) scale(.92); }
+[dir="rtl"] body.is-android .switch[aria-checked="true"]:active:not(:disabled)::after { transform: translateX(-20px) scale(.92); }
+body.is-android .seg button { min-height: var(--h-touch); min-width: var(--h-touch); }
+body.is-android .star-btn { min-width: var(--h-touch); min-height: var(--h-touch); display: inline-grid; place-items: center; }
+body.is-android .recent-chip { min-height: var(--h-touch); min-width: var(--h-touch); padding-inline: 12px; }
+body.is-android .chip button { min-width: var(--h-touch); min-height: var(--h-touch); display: inline-grid; place-items: center; }
+body.is-android .pw-toggle { min-width: var(--h-touch); min-height: var(--h-touch); }
+body.is-android .link-btn { min-width: var(--h-touch); min-height: var(--h-touch); display: inline-flex; align-items: center; justify-content: center; }
+/* LP-A-02 Option A: MainActivity.applySystemBarInsets() pads the decor view
+   with system bars + display cutouts, so CSS adds no env() safe-area padding
+   (decor padding is the single safe-area source of truth).
+   MO-A-02 / LP-A-05: while the IME is open, slide the phone bottom tab bar
+   away (GPU transform/opacity, no display snap) and reclaim its 84px padding.
+   Scoped to phone widths so landscape/tablet topbar tabs stay in place. */
+body.is-android .tabs {
+  transition: transform var(--dur-base) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+  will-change: auto;
+}
+@media (max-width: 600px) {
+  body.is-android.ime-open .tabs {
+    transform: translate3d(0, 100%, 0);
+    opacity: 0;
+    pointer-events: none;
+  }
+  body.is-android.ime-open .viewport { padding-bottom: 14px; }
+}
+
+/* MO-A-03 / UI-27: Android portrait-phone modals present as bottom sheets.
+   Width-only media query: IME adjustResize shrinks the WebView below 500px
+   while typing, so a min-height query would flip the sheet back to centered.
+   The command palette keeps its desktop presentation (.is-command). */
+@media (max-width: 600px) {
+  body.is-android .backdrop:not(.is-command) {
+    align-items: end;
+    justify-items: stretch;
+    padding: 0;
+  }
+  body.is-android .backdrop:not(.is-command) .modal {
+    max-width: 100%;
+    max-height: 90vh;
+    max-height: 90dvh;
+    border-radius: var(--r-lg) var(--r-lg) 0 0;
+    border-bottom: 0;
+    padding-bottom: 18px;
+    animation: sheet-in var(--dur-slow) var(--ease-drawer);
+    transition: transform var(--dur-base) var(--ease-out);
+  }
+  body.is-android .backdrop.is-closing:not(.is-command) .modal {
+    opacity: 1;
+    transform: translate3d(0, 100%, 0);
+  }
+  body.is-android .backdrop:not(.is-command) .modal::before {
+    content: "";
+    align-self: center;
+    width: 36px;
+    height: 4px;
+    border-radius: var(--r-full);
+    background: var(--border-strong);
+    margin-bottom: -4px;
+  }
+}
+
+/* UI-42 (DS-W-07): presentational utilities replacing inline styles in app.js. */
+.notice-actions.is-end { justify-content: flex-end; }
+.notice-actions.is-between { justify-content: space-between; }
+.modal-scroll { max-height: 50vh; overflow-y: auto; }
+.toolbar-grow { flex: 1 1 auto; }
+.u-mt-6 { margin-top: 6px; }
+.u-mt-12 { margin-top: 12px; }
+.u-mb-10 { margin-bottom: 10px; }
+.u-toolbar-gap { margin: 6px 0 0; }
+.details-pad { padding: 0 14px 14px; }
+.doh-field { width: min(252px, 48vw); }
+.logs-filter-input { flex: 1 1 180px; }
+.empty-row { padding: 12px; }
+.proc-list { max-height: 240px; overflow: auto; margin-top: 6px; }
+.metric-val.is-danger { color: var(--danger); }
+
+/* MO-W-04 / UI-28: reduced motion removes movement, scaling and looping
+   pulses, but keeps short opacity/color feedback cues instead of stripping
+   every transition. Placed last so it overrides the Android sheet rules. */
+@media (prefers-reduced-motion: reduce) {
+  .brand-dot,
+  .state-dot { animation: none !important; }
+  .star-btn.is-popping { animation: none !important; }
+  .cta.is-busy::before { animation: none; }
+  .tab:active,
+  .btn:active:not(:disabled),
+  .cta:active:not(:disabled),
+  .acct-pill:active,
+  .brand:active,
+  .exit-pill:active,
+  .star-btn:active,
+  .chip button:active,
+  .pw-toggle:active,
+  .link-btn:active,
+  .seg button:active:not(:disabled),
+  .icon-btn:active,
+  .win-btn:active,
+  .row-btn:active,
+  .loc-item:active,
+  .recent-chip:active { transform: none !important; }
+  .switch:active:not(:disabled)::after { transform: none !important; }
+  .switch[aria-checked="true"]:active:not(:disabled)::after { transform: translateX(16px) !important; }
+  [dir="rtl"] .switch[aria-checked="true"]:active:not(:disabled)::after { transform: translateX(-16px) !important; }
+  body.is-android .switch[aria-checked="true"]:active:not(:disabled)::after { transform: translateX(20px) !important; }
+  [dir="rtl"] body.is-android .switch[aria-checked="true"]:active:not(:disabled)::after { transform: translateX(-20px) !important; }
+  .switch::after,
+  .tabs-indicator,
+  .tab-icon { transition-duration: 0ms !important; }
+  .skip-link { transition: none !important; }
+  body.is-android .tabs { transition: opacity var(--dur-fast) ease-out !important; }
+  .backdrop {
+    animation: fade-in var(--dur-fast) ease-out !important;
+    transition: opacity var(--dur-fast) ease-out !important;
+  }
+  .modal {
+    animation: fade-in var(--dur-fast) ease-out !important;
+    transition: opacity var(--dur-fast) ease-out !important;
+  }
+  .backdrop.is-closing .modal { opacity: 0; transform: none !important; }
+  body.is-android .backdrop:not(.is-command) .modal {
+    animation: fade-in var(--dur-fast) ease-out !important;
+    transition: opacity var(--dur-fast) ease-out !important;
+  }
+  body.is-android .backdrop.is-closing:not(.is-command) .modal {
+    opacity: 0 !important;
+    transform: none !important;
+  }
+  /* Ctrl+K command palette still opens and closes synchronously. */
+  .backdrop.is-instant,
+  .backdrop.is-instant .modal { animation: none !important; transition: none !important; }
+  .toast {
+    animation: fade-in var(--dur-fast) ease-out !important;
+    transition: opacity var(--dur-fast) ease-out !important;
+  }
+  .toast.is-leaving { transform: none !important; }
+  .exit-pill:not([hidden]),
+  .metrics-grid:not([hidden]),
+  .details-box:not([hidden]),
+  .notice:not([hidden]),
+  .banner:not([hidden]) { animation: fade-in var(--dur-fast) ease-out both !important; }
+  .flagbg-canvas { transition: opacity var(--dur-fast) var(--ease-out) !important; }
+  body:not(.flag-active) .flagbg-canvas { opacity: 0; }
+}
+
+
+/* --- Redesigned Bypass apps section & picker modal (solid surfaces, RTL-safe) --- */
+.bypass-apps-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 14px;
+  margin-bottom: 6px;
+}
+.bypass-warn {
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  padding: 8px 10px;
+  margin: 6px 0 10px;
+}
+.bypass-empty {
+  font-size: var(--fs-base);
+  color: var(--text-2);
+  padding: 14px 12px;
+  border: 1px dashed var(--border);
+  border-radius: var(--r-md);
+  text-align: center;
+  margin-bottom: 10px;
+}
+.bypass-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.bypass-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  min-width: 0;
+}
+.app-icon-badge {
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--r-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: var(--fs-base);
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  user-select: none;
+}
+.app-picker-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0 10px;
+}
+.app-picker-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-base);
+  color: var(--text-2);
+  cursor: pointer;
+}
+.app-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: min(58vh, 420px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-inline-end: 2px;
+}
+.app-picker-row {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  text-align: start;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease;
+}
+.app-picker-row:focus-visible {
+  border-color: var(--accent);
+  outline: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .app-picker-row:hover { border-color: var(--accent); }
+}
+.app-picker-row.is-added {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.app-picker-pill {
+  flex: 0 0 auto;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  background: transparent;
+}
+.app-picker-row.is-added .app-picker-pill {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.bypass-helpers-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+.bypass-helper-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-base);
+  margin-top: 6px;
+  cursor: pointer;
+}
+.bypass-reconnect-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--accent);
+  background: var(--surface);
+  margin: 8px 0 10px;
+  font-size: var(--fs-base);
+}
+.backdrop.is-app-picker .modal,
+.modal.is-app-picker,
+.modal.is-app-picker .modal-card,
+.modal-card.is-app-picker {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 32px);
+  overflow: hidden;
+  background: var(--surface);
+  backdrop-filter: none;
+}
+:root[data-theme="light"] .backdrop.is-app-picker .modal,
+:root[data-theme="light"] .modal.is-app-picker,
+:root[data-theme="light"] .modal-card.is-app-picker {
+  background: var(--surface);
+}
+.backdrop.is-app-picker .modal > .modal-head,
+.modal.is-app-picker > .modal-head {
+  flex: 0 0 auto;
+}
+.backdrop.is-app-picker .modal > .form-stack,
+.modal.is-app-picker > .form-stack {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+.backdrop.is-app-picker .modal .bypass-warn,
+.backdrop.is-app-picker .modal .input,
+.backdrop.is-app-picker .modal .app-picker-controls,
+.backdrop.is-app-picker .modal .bypass-helpers-box,
+.modal.is-app-picker .bypass-warn,
+.modal.is-app-picker .input,
+.modal.is-app-picker .app-picker-controls,
+.modal.is-app-picker .bypass-helpers-box {
+  flex: 0 0 auto;
+}
+.backdrop.is-app-picker .modal .app-picker-list,
+.modal.is-app-picker .app-picker-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+body.is-android .backdrop.is-app-picker .modal,
+body.is-android .modal.is-app-picker,
+body.is-android .modal-card.is-app-picker {
+  margin-top: auto;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  width: 100%;
+  max-width: 100%;
+  max-height: 88vh;
+}

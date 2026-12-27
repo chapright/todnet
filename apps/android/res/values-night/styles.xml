@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Todnet.Starting" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@drawable/splash_background_night</item>
+        <item name="android:statusBarColor">@color/todnet_bg_dark</item>
+        <item name="android:navigationBarColor">@color/todnet_bg_dark</item>
+        <item name="android:colorAccent">@color/todnet_accent_dark</item>
+        <!-- UI-44 (DS-A-07): explicit dark-bar flags mirror the light theme. -->
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>

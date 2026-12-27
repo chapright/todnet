@@ -1,0 +1,24 @@
+[package]
+name = "todnet-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "todnet_android"
+
+[[bin]]
+name = "todnet-android"
+path = "src/main.rs"
+
+[dependencies]
+tod-core.workspace = true
+tod-auth.workspace = true
+tod-net.workspace = true
+tod-api.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Todnet</string>
+    <string name="notif_channel_name">وضعیت VPN</string>
+    <string name="notif_title">Todnet متصل است</string>
+    <string name="notif_text_protected">محافظت‌شده</string>
+    <string name="notif_text_connecting">در حال اتصال…</string>
+    <string name="notif_title_connecting">Todnet در حال اتصال</string>
+    <string name="notif_title_blocked">ترافیک توسط Todnet مسدود است</string>
+    <string name="notif_text_blocked">کلید قطع اضطراری فعال است — برای اتصال مجدد لمس کنید</string>
+    <string name="notif_title_problem">مشکل اتصال Todnet</string>
+    <string name="notif_text_degraded">متصل است اما با مشکل — برای بررسی لمس کنید</string>
+    <string name="notif_text_error">اتصال ناموفق بود — برای تلاش دوباره لمس کنید</string>
+    <string name="vpn_denied">مجوز VPN رد شد — تونل سراسری در دسترس نیست. هر زمان می‌توانید آن را از تنظیمات سیستم ← VPN فعال کنید.</string>
+    <string name="err_load_title">بارگیری Todnet ناموفق بود</string>
+    <string name="err_load_unknown">خطای ناشناخته</string>
+    <string name="err_load_hint">برنامه را ببندید و دوباره باز کنید. اگر مشکل ادامه داشت، گوشی را راه‌اندازی مجدد کنید.</string>
+    <string name="err_start_title">راه‌اندازی Todnet ناموفق بود</string>
+    <string name="err_start_text">سرویس پس‌زمینه راه‌اندازی نشد. برنامه را ببندید و دوباره باز کنید.</string>
+    <string name="err_start_toast">سرویس پس‌زمینه Todnet راه‌اندازی نشد</string>
+    <string name="tile_sub_protected">محافظت‌شده</string>
+    <string name="tile_sub_connecting">در حال اتصال…</string>
+    <string name="tile_sub_blocked">مسدود</string>
+    <string name="tile_sub_error">خطا</string>
+    <string name="tile_state_disconnected">خاموش</string>
+    <string name="tile_action_hint">برای روشن یا خاموش کردن VPN دو بار لمس کنید</string>
+    <string name="tile_cd_format">%1$s، %2$s. %3$s</string>
+    <string name="notif_text_connected_country">محافظت‌شده — %1$s</string>
+    <string name="notif_title_connected_country">متصل به %1$s</string>
+    <string name="notif_title_reconnecting">در حال اتصال مجدد Todnet</string>
+    <string name="notif_title_reconnecting_country">در حال اتصال مجدد به %1$s</string>
+    <string name="notif_text_reconnecting">در حال اتصال مجدد…</string>
+    <string name="notif_mode_tun">همه برنامه‌ها</string>
+    <string name="notif_mode_proxy">پروکسی محلی</string>
+    <string name="notif_action_disconnect">قطع اتصال</string>
+    <string name="notif_action_change_location">تغییر موقعیت</string>
+</resources>
